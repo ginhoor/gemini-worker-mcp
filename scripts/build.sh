@@ -2,13 +2,16 @@
 set -euo pipefail
 
 # Build and sign Gemini Worker.app (macOS-only menu-bar queue & Accessibility runner).
-# Usage: bash scripts/build.sh [--check-only] [--ad-hoc] [--out DIR] [--sign-identity NAME] [--bundle-id ID]
+# Usage: bash scripts/build.sh [--check-only] [--ad-hoc] [--universal] [--out DIR] [--sign-identity NAME] [--bundle-id ID] [--version VER]
 
 check_only=0
 ad_hoc=0
+universal=0
 dist_dir="${GEMINI_WORKER_DIST_DIR:-$HOME/.local/share/gemini-worker-mcp/dist}"
 sign_identity="${GEMINI_WORKER_SIGN_IDENTITY:-}"
-bundle_id="${GEMINI_WORKER_BUNDLE_ID:-}"
+bundle_id="${GEMINI_WORKER_BUNDLE_ID:-io.github.ginhoor.gemini-worker}"
+app_version="2.8.0"
+app_build="40"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -18,6 +21,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --ad-hoc)
             ad_hoc=1
+            shift
+            ;;
+        --universal)
+            universal=1
             shift
             ;;
         --out)
@@ -32,8 +39,12 @@ while [[ $# -gt 0 ]]; do
             bundle_id="$2"
             shift 2
             ;;
+        --version)
+            app_version="${2#v}"
+            shift 2
+            ;;
         *)
-            echo "Usage: $0 [--check-only] [--ad-hoc] [--out DIR] [--sign-identity NAME] [--bundle-id ID]" >&2
+            echo "Usage: $0 [--check-only] [--ad-hoc] [--universal] [--out DIR] [--sign-identity NAME] [--bundle-id ID] [--version VER]" >&2
             exit 2
             ;;
     esac
@@ -42,14 +53,6 @@ done
 script_dir=$(cd "$(dirname "$0")" && pwd)
 repo_root=$(cd "$script_dir/.." && pwd)
 cd "$repo_root"
-
-# Preserve existing installed bundle ID on upgrade so macOS Accessibility (TCC) trust stays intact.
-if [[ -z "$bundle_id" ]]; then
-    if [[ -f "/Applications/Gemini Worker.app/Contents/Info.plist" ]]; then
-        bundle_id=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "/Applications/Gemini Worker.app/Contents/Info.plist" 2>/dev/null || true)
-    fi
-    bundle_id="${bundle_id:-io.github.ginhoor.gemini-worker}"
-fi
 
 stage=$(mktemp -d "${TMPDIR:-/tmp}/gemini-worker-build.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
@@ -64,7 +67,13 @@ done
 iconutil -c icns "$stage/Worker.iconset" -o "$app/Contents/Resources/Worker.icns"
 cp App/LICENSE "$app/Contents/Resources/GeminiAX-LICENSE"
 
-xcrun swiftc -warnings-as-errors -O Desktop.swift App/*.swift -o "$app/Contents/MacOS/GeminiWorker"
+if [[ "$universal" -eq 1 ]]; then
+    xcrun swiftc -warnings-as-errors -O -target arm64-apple-macos14.0 Desktop.swift App/*.swift -o "$stage/GeminiWorker-arm64"
+    xcrun swiftc -warnings-as-errors -O -target x86_64-apple-macos14.0 Desktop.swift App/*.swift -o "$stage/GeminiWorker-x86_64"
+    lipo -create "$stage/GeminiWorker-arm64" "$stage/GeminiWorker-x86_64" -output "$app/Contents/MacOS/GeminiWorker"
+else
+    xcrun swiftc -warnings-as-errors -O Desktop.swift App/*.swift -o "$app/Contents/MacOS/GeminiWorker"
+fi
 
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -76,8 +85,9 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>CFBundleIdentifier</key><string>$bundle_id</string>
 <key>CFBundleIconFile</key><string>Worker.icns</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>2.7.1</string>
-<key>CFBundleVersion</key><string>39</string>
+<key>CFBundleShortVersionString</key><string>$app_version</string>
+<key>CFBundleVersion</key><string>$app_build</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>LSUIElement</key><true/>
 <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict></plist>

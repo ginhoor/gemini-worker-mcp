@@ -7,7 +7,13 @@ set -euo pipefail
 
 revision="HEAD"
 deploy_root="${GEMINI_WORKER_DEPLOY_ROOT:-$HOME/.local/share/gemini-worker-mcp}"
-data_dir="${GEMINI_WORKER_DATA_DIR:-$HOME/Library/Application Support/Gemini Desktop Worker}"
+default_data_dir="$HOME/Library/Application Support/Gemini Worker"
+legacy_data_dir="$HOME/Library/Application Support/Gemini Desktop Worker"
+data_dir="${GEMINI_WORKER_DATA_DIR:-$default_data_dir}"
+custom_data_dir=0
+if [[ -n "${GEMINI_WORKER_DATA_DIR:-}" ]]; then
+    custom_data_dir=1
+fi
 migrate_settings=""
 sync_skills=0
 
@@ -23,6 +29,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         --data-dir)
             data_dir="$2"
+            custom_data_dir=1
             shift 2
             ;;
         --migrate-settings)
@@ -99,19 +106,23 @@ fi
 
 ln -sfn "releases/$short_rev" "$deploy_root/current"
 
-mkdir -p -m 700 "$data_dir"
-settings_dest="$data_dir/settings.json"
-if [[ ! -f "$settings_dest" ]]; then
-    if [[ -n "$migrate_settings" && -f "$migrate_settings" ]]; then
-        cp "$migrate_settings" "$settings_dest"
-        echo "Migrated settings.json from $migrate_settings -> $settings_dest"
-    else
-        cp "$release_dir/settings.example.json" "$settings_dest"
-        echo "Initialized default settings.json at $settings_dest"
-    fi
-    chmod 600 "$settings_dest"
+if [[ "$custom_data_dir" -eq 0 && ! -d "$data_dir" && -d "$legacy_data_dir" ]]; then
+    echo "Detected legacy data directory at $legacy_data_dir; preserving it until Gemini Worker.app upgrades and migrates it to $data_dir."
 else
-    echo "Preserved existing settings.json at $settings_dest"
+    mkdir -p -m 700 "$data_dir"
+    settings_dest="$data_dir/settings.json"
+    if [[ ! -f "$settings_dest" ]]; then
+        if [[ -n "$migrate_settings" && -f "$migrate_settings" ]]; then
+            cp "$migrate_settings" "$settings_dest"
+            echo "Migrated settings.json from $migrate_settings -> $settings_dest"
+        else
+            cp "$release_dir/settings.example.json" "$settings_dest"
+            echo "Initialized default settings.json at $settings_dest"
+        fi
+        chmod 600 "$settings_dest"
+    else
+        echo "Preserved existing settings.json at $settings_dest"
+    fi
 fi
 
 if [[ "$sync_skills" -eq 1 ]]; then

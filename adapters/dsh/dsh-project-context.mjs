@@ -1,8 +1,13 @@
 /** Keep project identity tied to the calling DSH Session, while allowing disjoint subpaths for parallel tracks. */
 import { resolve } from 'node:path';
 
+const SUBMIT_TOOL_NAMES = new Set([
+  'mcp__gemini_worker__submit',
+  'mcp__gemini_desktop__submit',
+]);
+
 export function withSessionProject(definition, workingDirectory) {
-  if (definition.name !== 'mcp__gemini_desktop__submit') return definition;
+  if (!SUBMIT_TOOL_NAMES.has(definition.name)) return definition;
   const origProperties = definition.parameters?.properties ?? {};
   const origProject = origProperties.project ?? {};
   const properties = {

@@ -5,6 +5,8 @@ __pycache__/
 .ruff_cache/
 .venv/
 dist/
+dist-release/
+release-assets/
 build/
 *.sqlite
 *.sqlite-*

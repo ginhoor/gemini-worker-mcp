@@ -14,29 +14,37 @@ from contextlib import closing
 from pathlib import Path
 from typing import Literal
 
+def _default_data_dir() -> Path:
+    override = os.environ.get("GEMINI_WORKER_DATA_DIR")
+    if override:
+        return Path(override).expanduser()
+    preferred = Path.home() / "Library/Application Support/Gemini Worker"
+    legacy = Path.home() / "Library/Application Support/Gemini Desktop Worker"
+    if not preferred.exists() and legacy.exists():
+        return legacy
+    return preferred
+
+
 ROOT = Path(__file__).resolve().parent
-DATA = Path(
-    os.environ.get("GEMINI_WORKER_DATA_DIR")
-    or (Path.home() / "Library/Application Support/Gemini Desktop Worker")
-).expanduser()
+DATA = _default_data_dir()
 APP = Path("/Applications/Gemini Worker.app")
 BUSY = ("queued", "starting", "sending", "running")
 MODELS = ("auto", "hydrogen", "neon", "carbon")
-VERSION = "2.7.1"
+VERSION = "2.8.0"
 BLOCKING_HINTS = {
     "paused": "Worker 已暂停派单，请在菜单栏点击「继续派单」。",
     "draft_present": "Gemini 输入框有未发送草稿。请清空草稿，或在用户明确确认后调用 clear_blocker(confirm_clear=true) 远程清空。",
     "existing_attachment": "Gemini 新对话输入框残留附件或文件夹选择。请先移除，或在用户明确确认后调用 clear_blocker(confirm_clear=true) 远程清理。",
     "busy_or_draft": "Gemini 输入框忙或存在未发送草稿。请检查窗口，或在用户明确确认后调用 clear_blocker(confirm_clear=true) 远程清理。",
-    "dialog_or_minimized": "Gemini 窗口已最小化或打开了弹窗/表单。若为最小化，可在用户确认后调用 clear_blocker(confirm_clear=true) 尝试还原；系统弹窗须人工处理。",
+    "dialog_or_minimized": "Gemini 窗口已最小化、隐藏或打开了弹窗/表单（最小化后无法使用）。请还原并保持完整窗口展开在桌面（可放在其他应用后面），或在用户确认后调用 clear_blocker(confirm_clear=true) 尝试还原。",
     "menu_or_dialog_open": "Gemini 窗口有未关闭的菜单或弹窗。请关闭，或在用户明确确认后调用 clear_blocker(confirm_clear=true) 远程关闭菜单。",
-    "open_sidebar": "Gemini 侧边栏已收起，请展开左侧边栏。",
-    "open_full_window": "请保持 Gemini 完整主窗口打开。",
-    "need_one_gemini_window": "请保持恰好一个 Gemini 主窗口打开。",
+    "open_sidebar": "Gemini 左侧边栏已收起，请保持完整主窗口与左侧边栏展开，确保所有元素可读可点。",
+    "open_full_window": "检测到非完整主窗口（如迷你悬浮框）。请切换回 Gemini 完整展开主窗口（可置于后台非焦点状态，但不可使用迷你框）。",
+    "need_one_gemini_window": "请保持恰好一个 Gemini 完整主窗口展开在桌面（可置于其他窗口后面，不可最小化或隐藏）。",
     "open_gemini": "Gemini 客户端未运行，请先打开 Gemini.app。",
     "accessibility_required": "请在系统设置 → 隐私与安全性 → 辅助功能 中授权 Gemini Worker。",
     "config_error": "Worker 配置文件异常，请检查设置。",
-    "composer_not_ready": "Gemini 输入框尚未就绪，请检查窗口状态。",
+    "composer_not_ready": "Gemini 输入框尚未就绪，请检查窗口是否完整展开、元素可见可点。",
     "ambiguous_selection": "Gemini 侧边栏会话选中状态异常，请点击单个会话或新对话。",
 }
 NORMAL_STATES = {"ready", "busy", "starting", "user_interacting"}
@@ -776,11 +784,11 @@ def clear_blocker(confirm_clear: bool, clear_draft: bool = True, cancel_queued: 
 def mcp():
     from mcp.server.fastmcp import FastMCP
 
-    server = FastMCP("gemini_desktop", log_level="ERROR")
+    server = FastMCP("gemini_worker", log_level="ERROR")
 
     @server.tool()
     def health_check() -> dict:
-        """Check the local Gemini Mac desktop worker, mode defaults and configured folder aliases."""
+        """Check Gemini Worker status, mode defaults, active queue, and configured folder aliases."""
         return health()
 
     @server.tool()
@@ -858,7 +866,7 @@ def mcp():
 
 def main():
     os.umask(0o077)
-    cli = argparse.ArgumentParser(description="Gemini Desktop Worker")
+    cli = argparse.ArgumentParser(description="Gemini Worker")
     cmds = cli.add_subparsers(dest="cmd", required=True)
     for name in (
         "serve",

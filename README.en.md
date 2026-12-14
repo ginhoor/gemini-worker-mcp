@@ -51,7 +51,7 @@ If you subscribe to **Antigravity** / **Gemini** and spend most of your coding t
     </td>
     <td align="center" width="33%">
       <a href="docs/images/settings-approvals.png"><img src="docs/images/settings-approvals.png" alt="Approval Rules Settings" /></a><br />
-      <sub><b>Approvals</b> · Optional auto-allow &amp; <code># gemini-ax:run</code> rules</sub>
+      <sub><b>Approvals</b> · Optional auto-allow &amp; <code># gemini-worker:run</code> rules</sub>
     </td>
   </tr>
 </table>
@@ -72,7 +72,40 @@ If you subscribe to **Antigravity** / **Gemini** and spend most of your coding t
 4. **Implicit constraints for Computer Use / local actions**
    - No separate Computer Use concurrency number is published. Although it runs in an isolated background window without hijacking your primary mouse/keyboard, parallel local tasks are still constrained by local RAM/CPU, macOS permission dialogs, and shared file/app state conflicts.
 
-## Quick Start (macOS)
+## Window Placement Requirements (Important)
+
+Gemini Worker interacts with the official Gemini macOS app via native macOS Accessibility APIs, so the Gemini window must meet these requirements:
+
+- **Background & unfocused is totally fine**:
+  - You do **not** need to keep Gemini frontmost or focused. You can work normally in your IDE, terminal, or browser while Gemini sits behind other windows, off to the side, or on a secondary display.
+- **The main window must stay unfolded on your desktop** so every UI element remains readable and clickable:
+  1. **Do NOT minimize to the Dock**: Minimizing prevents Accessibility from reading or clicking controls (`dialog_or_minimized`).
+  2. **Do NOT use the mini / compact floating window**: Keep the full main window expanded (`open_full_window`).
+  3. **Do NOT hide (`⌘H`) or collapse the left sidebar**: Keep the conversation sidebar expanded and size the window normally so the composer, model/mode selector, sidebar conversations, and Send/Copy buttons all remain reachable (`open_sidebar`).
+  4. **Keep exactly one main window open in an active Space**: Avoid leaving Gemini isolated in an inactive fullscreen Space or opening multiple main chat windows (`need_one_gemini_window`). The separate *Settings → Usage limits* window may remain open (automatically ignored by Worker).
+
+## Quick Start (macOS 14+)
+
+### Option A: Download Prebuilt GitHub Release (Recommended, No Xcode Needed)
+
+1. Download **`Gemini-Worker-vX.Y.Z-macos.zip`** from [Releases](https://github.com/ginhoor/gemini-worker-mcp/releases) (Universal 2 binary for Apple Silicon & Intel, **ad-hoc signed** without Apple Developer ID notarization).
+2. Unzip and run the included installer:
+
+```sh
+unzip Gemini-Worker-vX.Y.Z-macos.zip
+cd Gemini-Worker-vX.Y.Z-macos
+bash install.sh
+```
+
+`install.sh` clears macOS download quarantine (`xattr -dr com.apple.quarantine`), deploys the Python MCP/CLI runtime & shared `SKILL.md`, optionally re-signs with a local `Gemini Worker Local Signing` certificate if present, and safely installs `/Applications/Gemini Worker.app`.
+
+> **Standalone App Zip**: If you download `Gemini-Worker-App-vX.Y.Z-macos.zip` directly, remove quarantine before opening:
+> ```sh
+> xattr -dr com.apple.quarantine "/Applications/Gemini Worker.app"
+> ```
+> With ad-hoc signing (no local certificate), macOS requires re-enabling `Gemini Worker` in *System Settings → Privacy & Security → Accessibility* after each upgrade.
+
+### Option B: Build from Source
 
 ```sh
 git clone https://github.com/ginhoor/gemini-worker-mcp.git
@@ -81,41 +114,45 @@ cd gemini-worker-mcp
 # 1. Deploy out-of-repo runtime + sync shared SKILL.md
 bash scripts/deploy.sh --revision HEAD --sync-skills
 
-# 2. Build & sign Gemini Worker.app
-# Recommended: create a free self-signed Code Signing certificate named
-# "Gemini Worker Local Signing" in Keychain Access so Accessibility trust persists.
-# (Or pass --ad-hoc for a quick one-off build.)
-bash scripts/build.sh
-bash scripts/install-app.sh
+# 2. Build & install Gemini Worker.app
+# Pass --ad-hoc for a quick unsigned/ad-hoc build (or create a free self-signed
+# "Gemini Worker Local Signing" cert in Keychain Access and omit --ad-hoc so
+# Accessibility trust persists across upgrades).
+bash scripts/build.sh --ad-hoc
+bash scripts/install-app.sh --ad-hoc
+```
 
-# 3. Grant Accessibility permission to "Gemini Worker" in:
-#    System Settings -> Privacy & Security -> Accessibility
-# 4. In the official Gemini macOS app (Task mode), connect your home folder (~) once,
-#    then remove the attachment chip from the empty draft.
+### First-Time Setup & Verification
 
-# 5. Verify
+1. Grant Accessibility permission to **Gemini Worker** in *System Settings → Privacy & Security → Accessibility*.
+2. In the official Gemini macOS app (full unfolded window, Task mode), connect your home folder (`~`) once, then remove the attachment chip from the empty draft.
+3. Verify:
+
+```sh
 "$HOME/.local/share/gemini-worker-mcp/current/gemini-worker" health
 ```
 
 ## Connect Your MCP Client
 
+The canonical MCP server name is **`gemini_worker`**.
+
 - **Codex**:
   ```sh
-  codex mcp add gemini_desktop -- "$HOME/.local/share/gemini-worker-mcp/current/gemini-worker" mcp
+  codex mcp add gemini_worker -- "$HOME/.local/share/gemini-worker-mcp/current/gemini-worker" mcp
   ```
 - **Antigravity (AGY)**:
   ```sh
-  agy mcp add gemini_desktop "$HOME/.local/share/gemini-worker-mcp/current/gemini-worker" mcp
+  agy mcp add gemini_worker "$HOME/.local/share/gemini-worker-mcp/current/gemini-worker" mcp
   ```
 - **Claude Code**:
   ```sh
-  claude mcp add --transport stdio gemini_desktop -- "$HOME/.local/share/gemini-worker-mcp/current/gemini-worker" mcp
+  claude mcp add --transport stdio gemini_worker -- "$HOME/.local/share/gemini-worker-mcp/current/gemini-worker" mcp
   ```
 - **Generic stdio MCP JSON**:
   ```json
   {
     "mcpServers": {
-      "gemini_desktop": {
+      "gemini_worker": {
         "command": "/Users/<your-username>/.local/share/gemini-worker-mcp/current/gemini-worker",
         "args": ["mcp"]
       }
@@ -123,9 +160,11 @@ bash scripts/install-app.sh
   }
   ```
 
+Runtime data (`settings.json`, `queue.sqlite`, `rules.json`, `ready.json`, `usage.json`) is stored in `~/Library/Application Support/Gemini Worker/` (auto-migrated from legacy `Gemini Desktop Worker` / `Gemini AX` directories on upgrade).
+
 See [README.md](README.md) and [skills/gemini-worker/SKILL.md](skills/gemini-worker/SKILL.md) for full CLI usage, multi-track parallel workflows, DSH adapter configuration, and zero-token `gemini-worker watch` integration.
 
 ## Acknowledgements & License
 
-- **Special thanks & tribute to [`vorojar/gemini-ax`](https://github.com/vorojar/gemini-ax)**: Portions of this project's macOS Accessibility automation, command approval engine, and `# gemini-ax:run` local script support were copied and adapted from `vorojar/gemini-ax` (MIT License). The original MIT license is preserved in [App/LICENSE](App/LICENSE).
+- **Special thanks & tribute to [`vorojar/gemini-ax`](https://github.com/vorojar/gemini-ax)**: Portions of this project's macOS Accessibility automation, command approval engine, and marked local script support (`# gemini-worker:run`, backward-compatible with `# gemini-ax:run`) were copied and adapted from `vorojar/gemini-ax` (MIT License). The original MIT license is preserved in [App/LICENSE](App/LICENSE).
 - MIT License — see [LICENSE](LICENSE) and [App/LICENSE](App/LICENSE).

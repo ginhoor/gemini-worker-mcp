@@ -3,7 +3,7 @@ import SwiftUI
 import ServiceManagement
 import ApplicationServices
 
-let menuBundleID = "local.geminiax.approval-helper"
+let defaultBundleID = "io.github.ginhoor.gemini-worker"
 
 final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private enum ApprovalTrigger {
@@ -408,7 +408,7 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 scriptStability[script.id] = firstSeen
                 let elapsed = now.timeIntervalSince(firstSeen)
                 if elapsed < 1.5 {
-                    updateStatus("检测到 # gemini-ax:run 脚本，等待输出稳定…")
+                    updateStatus("检测到 # gemini-worker:run 脚本，等待输出稳定…")
                     scheduleStabilityCheck(after: 1.5 - elapsed + 0.1)
                     continue
                 }
@@ -685,7 +685,7 @@ private final class CommandReviewPanel: NSPanel, NSWindowDelegate {
         }
 
         let defaultDescription = review.isLocalScript
-            ? "核对下方带 # gemini-ax:run 标记的脚本，再决定是否在本机执行。"
+            ? "核对下方带 # gemini-worker:run 标记的脚本，再决定是否在本机执行。"
             : "核对下方命令，再决定是否允许这次执行。"
         let description = NSTextField(wrappingLabelWithString: notice ?? defaultDescription)
         let scroll = NSScrollView()

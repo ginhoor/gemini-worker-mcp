@@ -65,7 +65,7 @@
     </td>
     <td align="center" width="33%">
       <a href="docs/images/settings-approvals.png"><img src="docs/images/settings-approvals.png" alt="授权与审批设置" /></a><br />
-      <sub><b>授权与审批</b> · 可选自动放行与 <code># gemini-ax:run</code> 规则</sub>
+      <sub><b>授权与审批</b> · 可选自动放行与 <code># gemini-worker:run</code> 规则</sub>
     </td>
   </tr>
 </table>
@@ -92,20 +92,56 @@
 
 ---
 
-## 环境要求
+## 环境要求与窗口摆放说明（重要）
 
-- **操作系统**：macOS（已安装并登录官方 **Gemini macOS 桌面客户端** `com.google.GeminiMacOS`）
-- **开发工具**：Xcode Command Line Tools（`xcrun swiftc`、`iconutil`、`codesign`）
-- **Python**：Python 3.12+（推荐配合 [`uv`](https://docs.astral.sh/uv/)，也兼容标准 `python3 -m venv`）
+- **操作系统**：macOS 14.0+（已安装并登录官方 **Gemini macOS 桌面客户端** `com.google.GeminiMacOS`）
+- **Python**：Python 3.12+（推荐配合 [`uv`](https://docs.astral.sh/uv/)，也兼容系统 `python3 -m venv`）
+- **开发工具**（仅从源码编译时需要）：Xcode Command Line Tools（`xcrun swiftc`、`iconutil`、`codesign`）；若直接下载 **GitHub Releases 预编译包**，则**无需安装 Xcode Command Line Tools**
 - **系统权限**：为安装后的 `Gemini Worker.app` 授予 **系统设置 → 隐私与安全性 → 辅助功能** 权限
 
-> **桌面窗口使用提示**：Gemini 桌面客户端不需要一直保持在最前台（放在后台或非当前聚焦窗口即可正常工作），但需保持**主窗口未最小化、完整窗口模式且左侧边栏展开**。独立的「用量限额」设置窗口可常驻打开，Worker 会自动过滤它，不会误报多窗口冲突。
+### Gemini 桌面窗口摆放要求（必读）
+
+Gemini Worker 通过 macOS 原生辅助功能（Accessibility API）读写和点击官方 Gemini 桌面客户端界面，因此窗口状态必须满足以下条件：
+
+- **✅ 可以放在后台、不必置顶、不必是当前焦点窗口**：
+  - 你可以正常在最前面使用 IDE、终端、浏览器或其他任何应用；
+  - Gemini 客户端可以压在其他窗口后面、放到屏幕一侧或副屏，**不需要保持在最前面，也不会抢占焦点**。
+- **❌ 必须始终「铺在桌面外面」保持完整展开，以下状态均会导致无法使用**：
+  1. **不能最小化到程序坞（Dock）**：一旦最小化，辅助功能无法读取或点击界面元素，Worker 会停止派单并回报 `dialog_or_minimized`。
+  2. **不能切换为迷你悬浮框 / 紧凑小窗**：必须保持**完整主窗口展开状态**，不能缩成迷你框，否则无法定位主界面分栏并回报 `open_full_window`。
+  3. **不能隐藏（`⌘H`）或收起左侧边栏，也不能把窗口拉得过小**：左侧会话列表必须保持展开，主窗口需保留正常可用尺寸，确保输入框、模型/模式切换、会话列表、发送与复制按钮等**所有可交互元素都能被读取和点击**（侧边栏收起会回报 `open_sidebar`）。
+  4. **保持恰好一个 Gemini 主窗口展开在当前桌面空间**：尽量不要把主窗口放到未激活的独立全屏 Space 里，也不要同时开启多个 Gemini 主窗口（否则回报 `need_one_gemini_window`）。独立的「设置 → 用量限额」小窗可以常驻打开，Worker 会自动过滤它，不会冲突。
 
 ---
 
-## 快速开始（约 3 分钟）
+## 快速开始（约 2–3 分钟）
 
-### 1. 克隆仓库并部署 Python MCP 运行副本
+### 方式 A：直接下载 GitHub Releases 预编译包（推荐，免编译）
+
+1. 前往本仓库 [Releases](https://github.com/ginhoor/gemini-worker-mcp/releases) 下载最新版的 **`Gemini-Worker-vX.Y.Z-macos.zip`**（通用二进制，支持 Apple Silicon 与 Intel Mac；采用 **ad-hoc 签名**，无 Apple Developer ID 公证）。
+2. 解压后在终端运行一键安装脚本：
+
+```sh
+unzip Gemini-Worker-vX.Y.Z-macos.zip
+cd Gemini-Worker-vX.Y.Z-macos
+bash install.sh
+```
+
+`install.sh` 会自动完成：
+- 移除 macOS 下载隔离属性（`xattr -dr com.apple.quarantine`），避免 Gatekeeper 拦截；
+- 部署 Python MCP / CLI 运行副本到 `~/.local/share/gemini-worker-mcp/current` 并自动同步共享 Skill；
+- 若本机已创建免费自签名证书 `Gemini Worker Local Signing`，会自动用它重签以在后续升级时保留辅助功能权限；否则直接使用内置的 ad-hoc 签名；
+- 校验无在途任务后安装并启动 `/Applications/Gemini Worker.app`。
+
+> **单独下载 App 压缩包时**：若只下载了 `Gemini-Worker-App-vX.Y.Z-macos.zip` 并手动拖入 `/Applications`，首次打开前请在终端执行一次解除隔离：
+> ```sh
+> xattr -dr com.apple.quarantine "/Applications/Gemini Worker.app"
+> ```
+> 若未配置本地自签名证书（纯 ad-hoc 签名），**每次覆盖升级新版 App 后需到「系统设置 → 隐私与安全性 → 辅助功能」把旧条目删掉或重新勾选一次 `Gemini Worker`**。
+
+### 方式 B：从源码克隆构建
+
+#### 1. 克隆仓库并部署 Python MCP 运行副本
 
 ```sh
 git clone https://github.com/ginhoor/gemini-worker-mcp.git
@@ -115,30 +151,30 @@ cd gemini-worker-mcp
 bash scripts/deploy.sh --revision HEAD --sync-skills
 ```
 
-### 2. 创建本地代码签名证书（推荐，一次性操作）
+#### 2. （可选，推荐）创建本地代码签名证书
 
-为保证每次更新重编 `Gemini Worker.app` 后不必重新授权 macOS 辅助功能权限，建议在系统「钥匙串访问（Keychain Access）」创建一个免费本地自签名代码签名证书：
+为保证每次更新重编 `Gemini Worker.app` 后不必重新授权 macOS 辅助功能权限，可在系统「钥匙串访问（Keychain Access）」创建一个免费本地自签名代码签名证书：
 
 1. 打开 **钥匙串访问** → 顶部菜单 **证书助理 → 创建证书…**
 2. 名称填写：**`Gemini Worker Local Signing`**
 3. 身份类型选 **自签名根证书**，证书类型选 **代码签名（Code Signing）**，一路默认创建即可。
 
-> 如果只想先快速试用，也可跳过证书创建，在下一步加上 `--ad-hoc`（每次重编后需在系统设置重新勾选一次辅助功能权限）。
+> 如果想先快速试用，可直接跳过证书创建，在下一步加上 `--ad-hoc`（每次重编后需在系统设置重新勾选一次辅助功能权限）。
 
-### 3. 编译、签名并安装菜单栏 App
+#### 3. 编译、签名并安装菜单栏 App
 
 ```sh
-# 签名构建（自动查找 'Gemini Worker Local Signing'；试用可加 --ad-hoc）
-bash scripts/build.sh
+# 签名构建（自动查找 'Gemini Worker Local Signing'；无证书直接加 --ad-hoc）
+bash scripts/build.sh --ad-hoc
 
-# 校验签名并安装到 /Applications/Gemini Worker.app（试用可加 --ad-hoc）
-bash scripts/install-app.sh
+# 校验签名并安装到 /Applications/Gemini Worker.app（使用本地证书时去掉 --ad-hoc）
+bash scripts/install-app.sh --ad-hoc
 ```
 
-### 4. 首次授权（一次性）
+### 首次授权与验证（一次性）
 
 1. **辅助功能权限**：打开 **系统设置 → 隐私与安全性 → 辅助功能**，勾选 **Gemini Worker**。
-2. **Gemini 文件夹关联**：打开官方 Gemini 客户端 → 新建对话切到 **Task** 模式 → 点击 **文件夹 → 添加新文件夹**，授权你的用户主目录（`~`），随后把草稿中刚勾选的文件夹点「移除」清空输入框即可。
+2. **Gemini 文件夹关联**：打开官方 Gemini 客户端（保持完整主窗口展开在桌面）→ 新建对话切到 **Task** 模式 → 点击 **文件夹 → 添加新文件夹**，授权你的用户主目录（`~`），随后把草稿中刚勾选的文件夹点「移除」清空输入框即可。
 3. **验证健康状态**：
 
 ```sh
@@ -157,22 +193,24 @@ bash scripts/install-app.sh
 ~/.local/share/gemini-worker-mcp/current/gemini-worker mcp
 ```
 
+MCP Server 标准名称为 **`gemini_worker`**。
+
 ### Codex CLI
 
 ```sh
-codex mcp add gemini_desktop -- "$HOME/.local/share/gemini-worker-mcp/current/gemini-worker" mcp
+codex mcp add gemini_worker -- "$HOME/.local/share/gemini-worker-mcp/current/gemini-worker" mcp
 ```
 
 ### Antigravity (AGY)
 
 ```sh
-agy mcp add gemini_desktop "$HOME/.local/share/gemini-worker-mcp/current/gemini-worker" mcp
+agy mcp add gemini_worker "$HOME/.local/share/gemini-worker-mcp/current/gemini-worker" mcp
 ```
 
 ### Claude Code
 
 ```sh
-claude mcp add --transport stdio gemini_desktop -- "$HOME/.local/share/gemini-worker-mcp/current/gemini-worker" mcp
+claude mcp add --transport stdio gemini_worker -- "$HOME/.local/share/gemini-worker-mcp/current/gemini-worker" mcp
 ```
 
 ### 通用 MCP 客户端（JSON 配置，适用于 Cursor / Windsurf / 其他 stdio MCP Host）
@@ -180,7 +218,7 @@ claude mcp add --transport stdio gemini_desktop -- "$HOME/.local/share/gemini-wo
 ```json
 {
   "mcpServers": {
-    "gemini_desktop": {
+    "gemini_worker": {
       "command": "/Users/<your-username>/.local/share/gemini-worker-mcp/current/gemini-worker",
       "args": ["mcp"]
     }
@@ -194,11 +232,11 @@ claude mcp add --transport stdio gemini_desktop -- "$HOME/.local/share/gemini-wo
 
 ```yaml
 - insert:
-  - id: gemini-desktop-project
+  - id: gemini-worker-project
     name: file:///Users/<your-username>/.local/share/gemini-worker-mcp/current/dsh-project.mjs
     config:
       transport: stdio
-      serverName: gemini_desktop
+      serverName: gemini_worker
       command: /Users/<your-username>/.local/share/gemini-worker-mcp/current/gemini-worker
       args: [mcp]
       cwd: /Users/<your-username>/.local/share/gemini-worker-mcp/current
@@ -268,20 +306,22 @@ WORKER="$HOME/.local/share/gemini-worker-mcp/current/gemini-worker"
 
 所有运行数据均存放在仓外，权限为当前用户独占（`0700` / `0600`）：
 
-- **配置文件**：`~/Library/Application Support/Gemini Desktop Worker/settings.json`（可通过菜单栏图标 →「设置…」图形界面调整默认模型、并发上限、`fixed_home`、别名目录与审批规则）
-- **队列数据库**：`~/Library/Application Support/Gemini Desktop Worker/queue.sqlite`
+- **配置文件**：`~/Library/Application Support/Gemini Worker/settings.json`（可通过菜单栏图标 →「设置…」图形界面调整默认模型、并发上限、`fixed_home`、别名目录与审批规则）
+- **队列数据库与审批规则**：`~/Library/Application Support/Gemini Worker/queue.sqlite`、`rules.json`、`last-run.log`
 - **实时快照 / 额度缓存**：`ready.json`、`usage.json`
 - **稳定部署目录**：`~/.local/share/gemini-worker-mcp/current`（可通过 `GEMINI_WORKER_DEPLOY_ROOT` 覆盖）
+
+> 从旧版本（`Gemini Desktop Worker` / `Gemini AX`）升级时，安装脚本与 App 启动逻辑会自动迁移已有配置、队列与审批规则，无需手动复制。
 
 ---
 
 ## 本地自检与开发测试
 
 ```sh
-sh -n scripts/build.sh scripts/deploy.sh scripts/install-app.sh
+sh -n scripts/build.sh scripts/deploy.sh scripts/install-app.sh scripts/install-release.sh scripts/package-release.sh
 bash scripts/build.sh --check-only
 node --test adapters/dsh/test_dsh_project.mjs
-uv run pytest -q tests/test_queue_offline.py
+uv run --with pytest pytest -q tests/test_queue_offline.py
 "$HOME/.local/share/gemini-worker-mcp/venv/bin/python" -B -m unittest discover -s tests -p 'test_worker.py' -v
 ```
 
@@ -297,5 +337,5 @@ uv run pytest -q tests/test_queue_offline.py
 
 ## 致敬与许可
 
-- **特别致敬 [`vorojar/gemini-ax`](https://github.com/vorojar/gemini-ax)**：本项目的部分 macOS Accessibility 辅助功能操作、命令审批规则与 `# gemini-ax:run` 本机脚本接管实现直接参考、复制并改编自 `vorojar/gemini-ax`（MIT License），在此向原作者致敬与感谢！原项目 MIT 许可完整保留于 [App/LICENSE](App/LICENSE)。
+- **特别致敬 [`vorojar/gemini-ax`](https://github.com/vorojar/gemini-ax)**：本项目的部分 macOS Accessibility 辅助功能操作、命令审批规则与本地标记脚本（`# gemini-worker:run`，兼容 `# gemini-ax:run`）实现直接参考、复制并改编自 `vorojar/gemini-ax`（MIT License），在此向原作者致敬与感谢！原项目 MIT 许可完整保留于 [App/LICENSE](App/LICENSE)。
 - 本项目基于 **MIT License** 开源（见 [LICENSE](LICENSE)）。

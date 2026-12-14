@@ -2,7 +2,7 @@ import AppKit
 import ApplicationServices
 import os
 
-let axLog = Logger(subsystem: "local.geminiax.approval-helper", category: "Accessibility")
+let axLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? defaultBundleID, category: "Accessibility")
 
 let geminiBundleID = "com.google.GeminiMacOS"
 private let allowButtonIDs: Set<String> = ["tab_stop_允许", "tab_stop_Allow"]
@@ -520,7 +520,7 @@ final class Monitor {
     private func markedScript(in node: Node) -> MarkedLocalScript? {
         guard node.role == kAXStaticTextRole || node.role == kAXTextAreaRole else { return nil }
         guard let text = (axValue(node.element, kAXValueAttribute) as? String) ?? node.label,
-              text.contains("# gemini-ax:run") else { return nil }
+              containsMarkedLocalScriptTag(text) else { return nil }
         return extractMarkedLocalScript(from: text)
     }
 
@@ -602,7 +602,7 @@ final class Monitor {
                         if node.identifier == "copy-button" {
                             copyResponseButton = node.element
                         } else if node.identifier.contains("code-widget-copy-button"),
-                                  let label = node.label, label.contains("gemini-ax:run") {
+                                  let label = node.label, containsMarkedLocalScriptTag(label) {
                             markedReplyText = label
                         }
                     }

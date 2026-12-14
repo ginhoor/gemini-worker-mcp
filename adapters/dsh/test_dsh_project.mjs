@@ -3,7 +3,7 @@ import test from 'node:test';
 import { withSessionProject } from './dsh-project-context.mjs';
 
 const definition = {
-  name: 'mcp__gemini_desktop__submit',
+  name: 'mcp__gemini_worker__submit',
   description: 'Delegate.',
   parameters: { type: 'object', properties: { prompt: {}, mode: {}, project: {}, folder: {} } },
   projectContent: () => 'original projection',
@@ -58,8 +58,18 @@ test('chat, opt out and followup retain their original behavior', async () => {
   assert.equal((await wrapped.execute(chat, exec)).args, chat);
   assert.deepEqual((await wrapped.execute({ mode: 'task', folder: '', project: '/ignored' }, exec)).args,
     { mode: 'task', folder: '' });
-  const followup = { ...definition, name: 'mcp__gemini_desktop__followup' };
+  const followup = { ...definition, name: 'mcp__gemini_worker__followup' };
   assert.equal(withSessionProject(followup, {}), followup);
+  // Legacy server name gemini_desktop remains supported during migration.
+  const legacySubmit = withSessionProject(
+    { ...definition, name: 'mcp__gemini_desktop__submit' },
+    { async ensure() { return '/Users/demo/Workspace/legacy'; } },
+  );
+  const legacyRes = await legacySubmit.execute(
+    { mode: 'task', prompt: 'compat' },
+    { agent: {}, signal: new AbortController().signal },
+  );
+  assert.equal(legacyRes.args.project, '/Users/demo/Workspace/legacy');
 });
 
 test('missing Session, unavailable directory and cancellation never dispatch', async () => {

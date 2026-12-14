@@ -2,9 +2,9 @@
 name: gemini-worker
 description: >-
   Delegate research, design review, planning, codebase investigation, usage quota checks,
-  or follow-up work to the local Gemini macOS desktop app via the `gemini_desktop` MCP server.
+  or follow-up work to the local Gemini macOS desktop app via the `gemini_worker` MCP server.
   Use whenever the user mentions "Gemini Chat", "Gemini Worker", "Gemini 额度", "Gemini 用量",
-  "Gemini 任务", "Gemini 桌面", "gemini_desktop", or asks to hand off / delegate a task,
+  "Gemini 任务", "gemini_worker", or asks to hand off / delegate a task,
   investigation, quota check, or discussion to Gemini (e.g. "交给 Gemini Chat 去调查",
   "交给 Gemini Worker 去调查", "查一下 Gemini 额度", "让 Carbon 看一下").
   Do not use when the user is only asking the current agent to do the work itself without
@@ -13,7 +13,9 @@ description: >-
 
 # Gemini Worker MCP 派单与协作（通用 Skill）
 
-通过本机 stdio MCP 服务 `gemini_desktop` 将讨论、调研、方案评估或本地代码任务委派给本机官方 **Gemini macOS 客户端**，并回收结果继续处理。
+通过本机 stdio MCP 服务 `gemini_worker` 将讨论、调研、方案评估或本地代码任务委派给本机官方 **Gemini macOS 客户端**，并回收结果继续处理。
+
+> **窗口前置条件**：Gemini 主窗口可以置于后台/非焦点状态（不抢前台），但**必须保持完整主窗口铺在桌面展开且左侧边栏开启**（不可最小化、不可 `⌘H` 隐藏、不可缩成迷你悬浮框），确保所有 UI 元素可读可点。
 
 ## 1. 模式判定：Chat vs Task
 

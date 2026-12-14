@@ -7,7 +7,14 @@ set -euo pipefail
 
 bundle="${GEMINI_WORKER_DIST_DIR:-$HOME/.local/share/gemini-worker-mcp/dist}/Gemini Worker.app"
 backup_dir="$HOME/.local/share/gemini-worker-mcp/backups"
-data_dir="${GEMINI_WORKER_DATA_DIR:-$HOME/Library/Application Support/Gemini Desktop Worker}"
+default_data_dir="$HOME/Library/Application Support/Gemini Worker"
+legacy_data_dir="$HOME/Library/Application Support/Gemini Desktop Worker"
+legacy_ax_dir="$HOME/Library/Application Support/Gemini AX"
+data_dir="${GEMINI_WORKER_DATA_DIR:-$default_data_dir}"
+custom_data_dir=0
+if [[ -n "${GEMINI_WORKER_DATA_DIR:-}" ]]; then
+    custom_data_dir=1
+fi
 target="/Applications/Gemini Worker.app"
 ad_hoc=0
 
@@ -23,6 +30,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         --data-dir)
             data_dir="$2"
+            custom_data_dir=1
             shift 2
             ;;
         --ad-hoc)
@@ -51,10 +59,15 @@ else
     fi
 fi
 
-# Check in-flight jobs: never interrupt starting / sending / running turns.
-db_path="$data_dir/queue.sqlite"
-if [[ -f "$db_path" ]]; then
-    busy_count=$(/usr/bin/python3 - "$db_path" <<'PY'
+# Check in-flight jobs in both current and legacy queues: never interrupt starting / sending / running turns.
+check_db_dirs=("$data_dir")
+if [[ "$custom_data_dir" -eq 0 && -d "$legacy_data_dir" ]]; then
+    check_db_dirs+=("$legacy_data_dir")
+fi
+for check_dir in "${check_db_dirs[@]}"; do
+    db_path="$check_dir/queue.sqlite"
+    if [[ -f "$db_path" ]]; then
+        busy_count=$(/usr/bin/python3 - "$db_path" <<'PY'
 import sqlite3, sys
 conn = sqlite3.connect(sys.argv[1], timeout=5)
 try:
@@ -66,11 +79,12 @@ finally:
     conn.close()
 PY
 )
-    if [[ "$busy_count" != "0" ]]; then
-        echo "Refusing to replace app: $busy_count active job(s) in starting/sending/running state." >&2
-        exit 1
+        if [[ "$busy_count" != "0" ]]; then
+            echo "Refusing to replace app: $busy_count active job(s) in starting/sending/running state ($db_path)." >&2
+            exit 1
+        fi
     fi
-fi
+done
 
 # Stop ONLY exact-path /Applications/Gemini Worker.app processes (never killall or fuzzy matching).
 exec_path="$target/Contents/MacOS/GeminiWorker"
@@ -99,6 +113,26 @@ if [[ -n "$pids" ]]; then
     done
 fi
 
+# Migrate legacy Application Support directories after stopping the previous app cleanly.
+if [[ "$custom_data_dir" -eq 0 ]]; then
+    if [[ ! -d "$data_dir" && -d "$legacy_data_dir" ]]; then
+        mkdir -p "$(dirname "$data_dir")"
+        mv "$legacy_data_dir" "$data_dir"
+        chmod 700 "$data_dir"
+        echo "Migrated data directory: $legacy_data_dir -> $data_dir"
+    fi
+    if [[ -d "$legacy_ax_dir" ]]; then
+        mkdir -p -m 700 "$data_dir"
+        for legacy_file in rules.json .env last-run.log; do
+            if [[ -f "$legacy_ax_dir/$legacy_file" && ! -f "$data_dir/$legacy_file" ]]; then
+                cp "$legacy_ax_dir/$legacy_file" "$data_dir/$legacy_file"
+                chmod 600 "$data_dir/$legacy_file"
+                echo "Migrated approval data: $legacy_ax_dir/$legacy_file -> $data_dir/$legacy_file"
+            fi
+        done
+    fi
+fi
+
 if [[ -d "$target" ]]; then
     stamp=$(date +%Y%m%d-%H%M%S)
     mkdir -p "$backup_dir"
@@ -109,6 +143,7 @@ if [[ -d "$target" ]]; then
 fi
 
 cp -R "$bundle" "$target"
+xattr -dr com.apple.quarantine "$target" 2>/dev/null || true
 codesign --verify --strict "$target"
 /usr/bin/open -g "$target"
 

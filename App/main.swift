@@ -2,8 +2,9 @@ import AppKit
 import ApplicationServices
 
 let arguments = Array(CommandLine.arguments.dropFirst())
-if (arguments.isEmpty || arguments == ["--settings"]) && Bundle.main.bundleIdentifier == menuBundleID {
+if (arguments.isEmpty || arguments == ["--settings"]) && Bundle.main.bundleIdentifier != nil {
     umask(0o077)
+    WorkerPaths.migrateLegacyStorageIfNeeded()
     guard DesktopQueue.takeOwnership() else { exit(73) }
     let app = NSApplication.shared
     let menu = GeminiMenu()
@@ -178,20 +179,28 @@ case ["--check"]:
     let decodedRules = try JSONDecoder().decode(ApprovalRules.self, from: encodedRules)
     precondition(decodedRules == policy)
     precondition(decodedRules.markedScriptsEnabled)
+    precondition(extractMarkedLocalScript(from: "请加上 # gemini-worker:run 标记\ngit push") == nil)
+    precondition(extractMarkedLocalScript(from: "# gemini-worker:run\n# only comment") == nil)
+    let workerPartial = extractMarkedLocalScript(from: "# gemini-worker:run\ngit push origin main\n")
+    precondition(workerPartial?.command == "git push origin main" && workerPartial?.isComplete == false)
+    let workerComplete = extractMarkedLocalScript(from: "# gemini-worker:run\ngit push origin main\n# gemini-worker:end\n")
+    precondition(workerComplete?.command == "git push origin main" && workerComplete?.isComplete == true)
+    precondition(workerPartial?.id == workerComplete?.id)
+    // Legacy # gemini-ax:run / # gemini-ax:end compatibility
     precondition(extractMarkedLocalScript(from: "请加上 # gemini-ax:run 标记\ngit push") == nil)
     precondition(extractMarkedLocalScript(from: "# gemini-ax:run\n# only comment") == nil)
     let partialScript = extractMarkedLocalScript(from: "# gemini-ax:run\ngit push origin main\n")
     precondition(partialScript?.command == "git push origin main" && partialScript?.isComplete == false)
     let completeScript = extractMarkedLocalScript(from: "# gemini-ax:run\ngit push origin main\n# gemini-ax:end\n")
     precondition(completeScript?.command == "git push origin main" && completeScript?.isComplete == true)
-    precondition(partialScript?.id == completeScript?.id)
+    precondition(partialScript?.id == completeScript?.id && completeScript?.id == workerComplete?.id)
     let mdSample = """
-    下面这条 # gemini-ax:run 脚本将自动执行：
+    下面这条 # gemini-worker:run 脚本将自动执行：
 
     ```bash
-    # gemini-ax:run
+    # gemini-worker:run
     echo "hello"
-    # gemini-ax:end
+    # gemini-worker:end
     ```
 
     ```bash
