@@ -2,8 +2,11 @@
 set -euo pipefail
 
 # Verify and install the signed Gemini Worker.app into /Applications.
-# Refuses to replace the running app while any job is starting/sending/running, and backs up the previous bundle.
-# Usage: bash scripts/install-app.sh [--bundle PATH] [--backup-dir DIR] [--data-dir DIR] [--ad-hoc] [--no-sync-skills] [--no-install-cli]
+# Default: refuses while any job is starting/sending/running.
+# --hot-upgrade: allows replacing the menu-bar runner while `running` jobs continue in Gemini.app,
+#   strictly requiring 0 starting/sending jobs AND an identical non-adhoc designated codesign requirement
+#   (same bundle ID + same certificate hash so macOS Accessibility trust stays intact).
+# Usage: bash scripts/install-app.sh [--bundle PATH] [--backup-dir DIR] [--data-dir DIR] [--ad-hoc] [--hot-upgrade] [--no-sync-skills] [--no-install-cli]
 
 bundle="${GEMINI_WORKER_DIST_DIR:-$HOME/.local/share/gemini-worker-mcp/dist}/Gemini Worker.app"
 backup_dir="$HOME/.local/share/gemini-worker-mcp/backups"
@@ -16,6 +19,7 @@ if [[ -n "${GEMINI_WORKER_DATA_DIR:-}" ]]; then
 fi
 target="/Applications/Gemini Worker.app"
 ad_hoc=0
+hot_upgrade=0
 sync_skills=1
 install_cli=1
 
@@ -38,6 +42,10 @@ while [[ $# -gt 0 ]]; do
             ad_hoc=1
             shift
             ;;
+        --hot-upgrade)
+            hot_upgrade=1
+            shift
+            ;;
         --no-sync-skills)
             sync_skills=0
             shift
@@ -47,7 +55,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         *)
-            echo "Usage: $0 [--bundle PATH] [--backup-dir DIR] [--data-dir DIR] [--ad-hoc] [--no-sync-skills] [--no-install-cli]" >&2
+            echo "Usage: $0 [--bundle PATH] [--backup-dir DIR] [--data-dir DIR] [--ad-hoc] [--hot-upgrade] [--no-sync-skills] [--no-install-cli]" >&2
             exit 2
             ;;
     esac
@@ -59,6 +67,10 @@ if [[ ! -d "$bundle" ]]; then
 fi
 
 if [[ "$ad_hoc" -eq 1 ]]; then
+    if [[ "$hot_upgrade" -eq 1 ]]; then
+        echo "--hot-upgrade cannot be combined with --ad-hoc (ad-hoc signatures reset macOS Accessibility trust)." >&2
+        exit 1
+    fi
     codesign --verify --strict "$bundle"
 else
     codesign --verify --strict --deep "$bundle"
@@ -68,7 +80,19 @@ else
     fi
 fi
 
-# Check in-flight jobs in both current and legacy queues: never interrupt starting / sending / running turns.
+if [[ "$hot_upgrade" -eq 1 && -d "$target" ]]; then
+    installed_req=$(codesign -dr - "$target" 2>&1 | awk '/^designated => / {print; exit}')
+    bundle_req=$(codesign -dr - "$bundle" 2>&1 | awk '/^designated => / {print; exit}')
+    if [[ -z "$installed_req" || "$installed_req" != "$bundle_req" ]]; then
+        echo "Refusing --hot-upgrade: designated codesign requirement changed (would lose macOS Accessibility trust)." >&2
+        echo "  installed: ${installed_req:-<none>}" >&2
+        echo "  new:       ${bundle_req:-<none>}" >&2
+        exit 1
+    fi
+fi
+
+# Check in-flight jobs in both current and legacy queues.
+# Default blocks starting/sending/running; --hot-upgrade blocks only starting/sending (running jobs resume seamlessly).
 check_db_dirs=("$data_dir")
 if [[ "$custom_data_dir" -eq 0 && -d "$legacy_data_dir" ]]; then
     check_db_dirs+=("$legacy_data_dir")
@@ -76,12 +100,15 @@ fi
 for check_dir in "${check_db_dirs[@]}"; do
     db_path="$check_dir/queue.sqlite"
     if [[ -f "$db_path" ]]; then
-        busy_count=$(/usr/bin/python3 - "$db_path" <<'PY'
+        busy_count=$(/usr/bin/python3 - "$db_path" "$hot_upgrade" <<'PY'
 import sqlite3, sys
+hot = sys.argv[2] == "1"
+states = ("starting", "sending") if hot else ("starting", "sending", "running")
+placeholders = ",".join("?" for _ in states)
 conn = sqlite3.connect(sys.argv[1], timeout=5)
 try:
     row = conn.execute(
-        "SELECT COUNT(*) FROM jobs WHERE state IN ('starting', 'sending', 'running')"
+        f"SELECT COUNT(*) FROM jobs WHERE state IN ({placeholders})", states
     ).fetchone()
     print(row[0] if row else 0)
 finally:
@@ -89,15 +116,19 @@ finally:
 PY
 )
         if [[ "$busy_count" != "0" ]]; then
-            echo "Refusing to replace app: $busy_count active job(s) in starting/sending/running state ($db_path)." >&2
+            if [[ "$hot_upgrade" -eq 1 ]]; then
+                echo "Refusing --hot-upgrade: $busy_count active job(s) in starting/sending state ($db_path)." >&2
+            else
+                echo "Refusing to replace app: $busy_count active job(s) in starting/sending/running state ($db_path)." >&2
+            fi
             exit 1
         fi
     fi
 done
 
-# Stop ONLY exact-path /Applications/Gemini Worker.app processes (never killall or fuzzy matching).
+# Stop ONLY the menu-bar runner process (never kill `GeminiWorker mcp` or `GeminiWorker watch` child processes).
 exec_path="$target/Contents/MacOS/GeminiWorker"
-pids=$(ps -axo pid=,command= | awk -v exe="$exec_path" '{p=$1; $1=""; sub(/^[ \t]+/, ""); if ($0 == exe || index($0, exe " ") == 1) print p}')
+pids=$(ps -axo pid=,command= | awk -v exe="$exec_path" '{p=$1; $1=""; sub(/^[ \t]+/, ""); if ($0 == exe || $0 == exe " --settings") print p}')
 if [[ -n "$pids" ]]; then
     for pid in $pids; do
         kill -TERM "$pid" 2>/dev/null || true

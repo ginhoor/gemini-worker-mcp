@@ -13,7 +13,7 @@
 1. 仓外运行与配置隔离：
    - 运行态配置、队列与审批规则统一保存在 `~/Library/Application Support/Gemini Worker/`（`settings.json`、`queue.sqlite`、`ready.json`、`usage.json`、`rules.json`、`last-run.log`；旧版 `Gemini Desktop Worker` 升级时自动迁移）。
    - 应用本体安装于 `/Applications/Gemini Worker.app`，内置菜单栏 App、CLI、`mcp` 子命令、共享 `SKILL.md` 与 DSH 适配器。
-2. 安装 `/Applications/Gemini Worker.app` 前必须核对签名并确认队列无 `starting`/`sending`/`running` 在途任务（由 `scripts/install-app.sh` 强制校验）；停止旧进程仅按精确可执行路径匹配，禁止 `killall` 或模糊匹配。
+2. 安装 `/Applications/Gemini Worker.app` 前必须核对签名并由 `scripts/install-app.sh` 校验在途任务（默认要求 `starting`/`sending`/`running` 均为 0；同证书同 Bundle ID 升级可传 `--hot-upgrade`，严格要求 `starting`/`sending` 为 0 并校验签名一致，允许 `running` 任务由新进程无缝续接）；停止旧进程仅匹配菜单栏主进程（精确 `GeminiWorker` 或 `GeminiWorker --settings`），绝不误杀 `mcp` / `watch` 子进程，禁止 `killall` 或模糊匹配。
 3. 未经用户明确确认禁止自动触发 `clear_blocker` 清空用户草稿；`unconfirmed` 任务禁止自动重发，仅允许只读 `recover_answer`。
 
 ## 3. 本地验证
