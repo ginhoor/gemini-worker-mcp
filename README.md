@@ -7,6 +7,8 @@
 [![Protocol: MCP stdio](https://img.shields.io/badge/protocol-MCP%20stdio-2563eb)](https://modelcontextprotocol.io)
 [![License: MIT](https://img.shields.io/badge/license-MIT-16a34a)](LICENSE)
 
+![Gemini Worker MCP 架构与核心流程总览](docs/images/architecture.png)
+
 ---
 
 ## 为什么做这个项目？
@@ -40,6 +42,33 @@
   - `clear_blocker(confirm_clear=True)` 仅在用户明确确认后清理未发送草稿/附件/还原最小化，绝不自动按发送或批准系统弹窗；
   - 自动识别「`出了点问题。请稍后重试。`」等通用服务端报错，避免假 `done`；
   - 内置可选审批规则引擎与原生 SwiftUI 设置窗口（部分 macOS Accessibility 自动化与审批规则代码直接借鉴/改编并致敬 MIT 开源项目 [`vorojar/gemini-ax`](https://github.com/vorojar/gemini-ax)）。
+
+---
+
+## 界面与运行预览
+
+### 多轨并行 CLI、`watch` 零 Token 守望与菜单栏状态
+
+![多轨并行队列、零 Token 守望与菜单栏预览](docs/images/cli-menubar-preview.png)
+
+### 原生 macOS SwiftUI 设置界面
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <a href="docs/images/settings-models.png"><img src="docs/images/settings-models.png" alt="模型与任务设置" /></a><br />
+      <sub><b>模型与任务</b> · Chat / Task 默认模型与固定主目录</sub>
+    </td>
+    <td align="center" width="33%">
+      <a href="docs/images/settings-schedule.png"><img src="docs/images/settings-schedule.png" alt="后台运行与并发调度设置" /></a><br />
+      <sub><b>后台运行与调度</b> · 1–50 可调并发输入与额度自动采样</sub>
+    </td>
+    <td align="center" width="33%">
+      <a href="docs/images/settings-approvals.png"><img src="docs/images/settings-approvals.png" alt="授权与审批设置" /></a><br />
+      <sub><b>授权与审批</b> · 可选自动放行与 <code># gemini-ax:run</code> 规则</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
