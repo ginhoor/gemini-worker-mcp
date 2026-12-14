@@ -296,14 +296,14 @@ struct SettingsView: View {
       Section("自动放行") {
         Toggle("全部自动允许（不弹窗）", isOn: $approval.allowAll)
           .disabled(rulesMissing)
-        Text("打开后识别到的审批和 # gemini-ax:run 本机脚本一律自动允许；仅命中 reviewCommands 的命令仍弹窗人工确认。")
+        Text("打开后识别到的审批和 # gemini-worker:run（兼容 # gemini-ax:run）本机脚本一律自动允许；仅命中 reviewCommands 的命令仍弹窗人工确认。")
           .font(.callout).foregroundStyle(.secondary)
         Toggle("巡检后台会话（临时切换）", isOn: $approval.backgroundVisits)
         Text("全部自动允许开启时，轮询侧栏中需要注意的会话，处理命令卡片后切回原对话。")
           .font(.callout).foregroundStyle(.secondary)
         Toggle("自动允许内置诊断命令", isOn: $approval.autoAllowDiagnostics)
           .disabled(rulesMissing)
-        Toggle("自动接管 # gemini-ax:run 脚本", isOn: $approval.markedScripts)
+        Toggle("自动接管 # gemini-worker:run 脚本", isOn: $approval.markedScripts)
           .disabled(rulesMissing)
       }
       Section("Jev 审核") {

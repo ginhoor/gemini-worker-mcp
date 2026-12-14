@@ -2,12 +2,16 @@ import AppKit
 import SQLite3
 
 struct WorkerPaths {
+  static let legacyData: URL = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent("Library/Application Support/Gemini Desktop Worker", isDirectory: true)
+  static let legacyApprovalData: URL = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent("Library/Application Support/Gemini AX", isDirectory: true)
   static let data: URL = {
     if let custom = ProcessInfo.processInfo.environment["GEMINI_WORKER_DATA_DIR"], !custom.isEmpty {
       return URL(fileURLWithPath: (custom as NSString).expandingTildeInPath, isDirectory: true)
     }
     return FileManager.default.homeDirectoryForCurrentUser
-      .appendingPathComponent("Library/Application Support/Gemini Desktop Worker", isDirectory: true)
+      .appendingPathComponent("Library/Application Support/Gemini Worker", isDirectory: true)
   }()
   static let config: URL = {
     if let custom = ProcessInfo.processInfo.environment["GEMINI_WORKER_CONFIG"], !custom.isEmpty {
@@ -20,6 +24,30 @@ struct WorkerPaths {
   static var ready: URL { data.appendingPathComponent("ready.json") }
   static var usage: URL { data.appendingPathComponent("usage.json") }
   static func cancel(_ id: String) -> URL { data.appendingPathComponent(id + ".cancel") }
+
+  /// One-time migration from legacy `Gemini Desktop Worker` / `Gemini AX` directories into `Gemini Worker`.
+  static func migrateLegacyStorageIfNeeded() {
+    if let custom = ProcessInfo.processInfo.environment["GEMINI_WORKER_DATA_DIR"], !custom.isEmpty {
+      return
+    }
+    let fm = FileManager.default
+    if !fm.fileExists(atPath: data.path), fm.fileExists(atPath: legacyData.path) {
+      try? fm.createDirectory(
+        at: data.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try? fm.moveItem(at: legacyData, to: data)
+    }
+    guard fm.fileExists(atPath: legacyApprovalData.path) else { return }
+    try? fm.createDirectory(
+      at: data, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    for name in ["rules.json", ".env", "last-run.log"] {
+      let src = legacyApprovalData.appendingPathComponent(name)
+      let dst = data.appendingPathComponent(name)
+      if fm.fileExists(atPath: src.path), !fm.fileExists(atPath: dst.path) {
+        try? fm.copyItem(at: src, to: dst)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dst.path)
+      }
+    }
+  }
 }
 
 private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
@@ -152,7 +180,7 @@ func validateTaskPaths(_ r: Request) throws {
 
 final class DesktopQueue {
   static let shared = DispatchQueue(
-    label: "GeminiWorker.desktop", qos: .userInitiated, autoreleaseFrequency: .workItem)
+    label: "GeminiWorker.queue", qos: .userInitiated, autoreleaseFrequency: .workItem)
   static var ownership: Int32 = -1
   static func takeOwnership() -> Bool {
     do {

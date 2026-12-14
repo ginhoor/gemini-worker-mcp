@@ -20,19 +20,37 @@ func localScriptHash(_ command: String) -> String {
     return digest.map { String(format: "%02x", $0) }.joined()
 }
 
+func isMarkedLocalScriptHeader(_ line: String) -> Bool {
+    let trimmed = line.trimmingCharacters(in: .whitespaces)
+    for tag in ["# gemini-worker:run", "# gemini-ax:run"] {
+        if trimmed == tag || trimmed.hasPrefix(tag + " ") {
+            return true
+        }
+    }
+    return false
+}
+
+func isMarkedLocalScriptFooter(_ line: String) -> Bool {
+    let trimmed = line.trimmingCharacters(in: .whitespaces)
+    return trimmed == "# gemini-worker:end" || trimmed == "# gemini-ax:end"
+}
+
+func containsMarkedLocalScriptTag(_ text: String) -> Bool {
+    text.contains("gemini-worker:run") || text.contains("gemini-ax:run")
+}
+
 func extractMarkedLocalScript(from text: String) -> MarkedLocalScript? {
     let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
     let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
     guard let firstIndex = lines.firstIndex(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) else {
         return nil
     }
-    let header = lines[firstIndex].trimmingCharacters(in: .whitespaces)
-    guard header == "# gemini-ax:run" || header.hasPrefix("# gemini-ax:run ") else {
+    guard isMarkedLocalScriptHeader(lines[firstIndex]) else {
         return nil
     }
     var bodyLines = Array(lines[(firstIndex + 1)...])
     var isComplete = false
-    if let endIndex = bodyLines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == "# gemini-ax:end" }) {
+    if let endIndex = bodyLines.firstIndex(where: isMarkedLocalScriptFooter) {
         bodyLines = Array(bodyLines[..<endIndex])
         isComplete = true
     }
@@ -78,10 +96,10 @@ func extractMarkedLocalScripts(fromMarkdown markdown: String) -> [MarkedLocalScr
     var index = 0
     while index < lines.count {
         let trimmed = lines[index].trimmingCharacters(in: .whitespaces)
-        if trimmed == "# gemini-ax:run" || trimmed.hasPrefix("# gemini-ax:run ") {
+        if isMarkedLocalScriptHeader(trimmed) {
             var end = index + 1
             while end < lines.count {
-                if lines[end].trimmingCharacters(in: .whitespaces) == "# gemini-ax:end" {
+                if isMarkedLocalScriptFooter(lines[end]) {
                     let block = lines[index...end].joined(separator: "\n")
                     if let script = extractMarkedLocalScript(from: block),
                        seenIDs.insert(script.id).inserted {
@@ -99,8 +117,9 @@ func extractMarkedLocalScripts(fromMarkdown markdown: String) -> [MarkedLocalScr
 }
 
 enum LocalScriptRunner {
-    static let logFile = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/Gemini AX/last-run.log")
+    static var logFile: URL {
+        WorkerPaths.data.appendingPathComponent("last-run.log")
+    }
 
     static func run(_ command: String, timeout: TimeInterval = 180) async -> LocalScriptResult {
         await withCheckedContinuation { continuation in
@@ -139,7 +158,7 @@ enum LocalScriptRunner {
             return LocalScriptResult(exitCode: -1, output: "无法启动 /bin/zsh：\(error.localizedDescription)", timedOut: false)
         }
 
-        let outputQueue = DispatchQueue(label: "GeminiAX.script-output")
+        let outputQueue = DispatchQueue(label: "GeminiWorker.script-output")
         var collected = Data()
         let reader = DispatchGroup()
         reader.enter()

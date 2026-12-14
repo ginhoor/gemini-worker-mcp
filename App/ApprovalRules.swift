@@ -16,8 +16,9 @@ struct ApprovalRules: Codable, Equatable {
     var jevInstructions: String?
     var autoRunMarkedScripts: Bool?
 
-    static let file = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/Gemini AX/rules.json")
+    static var file: URL {
+        WorkerPaths.data.appendingPathComponent("rules.json")
+    }
     private static let migrationKey = "hasCreatedApprovalRules"
 
     var builtIns: Set<String> {
@@ -114,6 +115,14 @@ struct ApprovalRules: Codable, Equatable {
         let preferences = UserDefaults.standard
         if FileManager.default.fileExists(atPath: file.path) {
             let existing = try load()
+            preferences.set(true, forKey: migrationKey)
+            return existing
+        }
+        let legacyFile = WorkerPaths.legacyApprovalData.appendingPathComponent("rules.json")
+        if ProcessInfo.processInfo.environment["GEMINI_WORKER_DATA_DIR"] == nil,
+           FileManager.default.fileExists(atPath: legacyFile.path) {
+            let existing = try load(from: legacyFile)
+            try? existing.save(to: file)
             preferences.set(true, forKey: migrationKey)
             return existing
         }

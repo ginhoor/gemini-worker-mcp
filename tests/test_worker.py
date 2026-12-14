@@ -151,6 +151,19 @@ class QueueTest(unittest.TestCase):
             custom.write_text(json.dumps({"chat": {"model": "neon"}, "task": {"model": "carbon"}}))
             self.assertEqual(w.settings()["chat"]["model"], "neon")
 
+    def test_default_data_dir_prefers_gemini_worker_with_legacy_fallback(self):
+        with tempfile.TemporaryDirectory() as fake_home:
+            home = Path(fake_home)
+            preferred = home / "Library/Application Support/Gemini Worker"
+            legacy = home / "Library/Application Support/Gemini Desktop Worker"
+            with patch.dict(os.environ, {}, clear=False), patch.object(Path, "home", return_value=home):
+                os.environ.pop("GEMINI_WORKER_DATA_DIR", None)
+                self.assertEqual(w._default_data_dir(), preferred)
+                legacy.mkdir(parents=True)
+                self.assertEqual(w._default_data_dir(), legacy)
+                preferred.mkdir(parents=True)
+                self.assertEqual(w._default_data_dir(), preferred)
+
     def test_mcp(self):
         async def verify():
             env = dict(os.environ)
@@ -163,7 +176,8 @@ class QueueTest(unittest.TestCase):
                 command=str(w.ROOT / "gemini-worker"), args=["mcp"], env=env
             )
             async with stdio_client(params) as streams, ClientSession(*streams) as client:
-                await client.initialize()
+                init = await client.initialize()
+                self.assertEqual(init.serverInfo.name, "gemini_worker")
                 names = {t.name for t in (await client.list_tools()).tools}
                 self.assertEqual(
                     names,
