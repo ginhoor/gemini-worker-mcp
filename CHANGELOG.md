@@ -2,6 +2,18 @@
 
 All notable changes to **Gemini Worker MCP** are documented in this file.
 
+## [3.2.0] - 2026-12-14
+
+### Added
+- **SEP-1865 MCP App Live Panel (`ui://gemini-worker/panel.html`)**: Built zero-dependency interactive side-panel dashboard exposed via `resources/list` and `resources/read` (`text/html;profile=mcp-app`), linked from `health_check` (with Antigravity `aux_pane` + `global` entrypoints), `usage_limits`, and `list_jobs` alongside `structuredContent` payloads. Displays live queue counters, rolling 5h/weekly usage bars, recent job history, and 2-step explicit confirmation controls for `cancel_job` and `clear_blocker`.
+- **Quota-Saving `flash_lite` / `haiku` Relay Plugin & Native Hook (`extensions/antigravity/`, `App/RelayPlugin.swift`)**:
+  - Added standalone Antigravity native plugin (`extensions/antigravity/`, validated cleanly with `agy plugin validate --strict`, bundled inside `Gemini Worker.app/Contents/Resources/extensions/antigravity`).
+  - Added native compiled `GeminiWorker relay-hook` (O(1) `PreInvocation` for Antigravity and `UserPromptSubmit` for Claude Code) and `GeminiWorker relay-state` session store (`0600`) to isolate MCP polling in ~2K `flash_lite`/`haiku` subagents and reuse idle `subagent_id` + `last_job_id` across turns.
+  - Added `GeminiWorker install-plugin [--target antigravity|claude|all] [--uninstall]` and `GeminiWorker connect <agy|codex|claude|cursor|opencode|dsh> [--write|--remove]` (with `0600` backups and clean rollback).
+- **Opt-In Tailscale-Hardened Remote HTTP MCP (`GeminiWorker mcp-http`)**: Added zero-dependency pure Swift Streamable HTTP MCP gateway (off by default, loopback-only unless opted in) with 8-layer defense-in-depth (192-bit hidden path prefix, HMAC-SHA256 expiring `gwt1.` tokens with CIDR & `readonly` scope + JTI revocation, Fail2Ban, Origin/Host isolation, session-token binding, idle auto-shutdown watchdog, `0600` audit log, and `tailscale serve`/`funnel` helpers).
+- **Machine-Readable `client_action` & Contracts Documentation**: Added `client_action` guidance to job summaries and published [docs/CONTRACTS_AND_LIMITS.md](docs/CONTRACTS_AND_LIMITS.md) documenting the complete state machine, failure dispositions, locks, concurrency invariants, hard limits, and remote security model.
+- **AI One-Click Setup Prompt**: Added copy-paste AI agent auto-setup prompt blocks to both `README.md` and `README.en.md`.
+
 ## [3.1.1] - 2026-12-14
 
 ### Fixed

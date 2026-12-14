@@ -9,6 +9,17 @@
 
 ![Gemini Worker MCP Architecture Overview](docs/images/architecture.png)
 
+> [!TIP]
+> **AI One-Click Auto-Setup** — Paste the prompt below into **Antigravity, Claude Code, Codex, or Cursor** to automatically verify the app, connect MCP, sync skills, and optionally install the quota-saving relay plugin:
+>
+> ```text
+> Please set up Gemini Worker MCP on this Mac (local-only stdio by default, zero open ports):
+> 1. Check `/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker` and run `doctor` and `health` (if missing and currently in the repo checkout, run `bash scripts/build.sh --ad-hoc && bash scripts/install-app.sh --ad-hoc`).
+> 2. Run `"/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker" install-cli` and `sync-skills`, then safely write the MCP entry with `connect <client> --write` (creates a 0600 backup; reversible via `--remove`).
+> 3. If running in Antigravity or Claude Code, install the quota-saving flash_lite/haiku relay plugin: `"/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker" install-plugin --target all`.
+> 4. If `health` reports missing Accessibility trust or a blocked Gemini window, list the exact manual steps I need to complete.
+> ```
+
 ## Why This Project?
 
 If you subscribe to **Antigravity** / **Gemini** and spend most of your coding time inside **Codex**, **Claude Code**, **Antigravity (AGY)**, **Cursor**, or **DSH**, your **Gemini macOS Desktop App quota** (5-hour & weekly windows) often sits unused.
@@ -19,11 +30,13 @@ If you subscribe to **Antigravity** / **Gemini** and spend most of your coding t
 
 1. **Native Local File Access**: The official Gemini macOS app's **Task** mode natively supports authorized local folders and file operations, bridging your local workspace directly to Gemini without brittle browser bridges.
 2. **Human-Like UI Automation**: Uses native macOS **Accessibility APIs** to operate the official desktop app—**no reverse-engineered private APIs, no cookie/token scraping, and no binary patching**.
-3. **Local-Only & Zero Network Listeners**: Local SQLite queue + stdio MCP only.
+3. **Local-Only & Zero Default Network Listeners**: Local SQLite queue + stdio MCP by default; optional Tailscale-hardened remote HTTP MCP (`mcp-http`) is strictly opt-in via explicit CLI startup.
 
 ## Key Features
 
-- **Single Native macOS App (Zero Python / Zero External Runtime)**: The menu-bar queue scheduler, Accessibility runner, CLI, and standard 10-tool **stdio MCP Server** (`health_check`, `submit`, `followup`, `status`, `result_by_id`, `recover_answer`, `cancel_job`, `clear_blocker`, `usage_limits`, `list_jobs`, complete with MCP Tool Annotations and `notifications/cancelled` support) all live inside `/Applications/Gemini Worker.app`.
+- **Single Native macOS App (Zero Python / Zero External Runtime)**: The menu-bar queue scheduler, Accessibility runner, CLI, and standard 10-tool **stdio MCP Server** (`health_check`, `submit`, `followup`, `status`, `result_by_id`, `recover_answer`, `cancel_job`, `clear_blocker`, `usage_limits`, `list_jobs`, complete with MCP Tool Annotations, `notifications/cancelled`, `client_action` guidance, and a built-in **SEP-1865 MCP App live side panel** at `ui://gemini-worker/panel.html`) all live inside `/Applications/Gemini Worker.app`.
+- **Quota-Saving `flash_lite` / `haiku` Relay Plugin & Native Hook**: Ships a strict-validated Antigravity plugin ([extensions/antigravity/](extensions/antigravity/README.md)) and Claude Code installer (`gemini-worker install-plugin`) backed by the native compiled `GeminiWorker relay-hook` (`PreInvocation` / `UserPromptSubmit`), isolating MCP polling in ~2K lightweight subagents and reusing idle `subagent_id` + `last_job_id` across turns.
+- **Optional Tailscale-Hardened Remote HTTP MCP (Off by Default)**: Run `gemini-worker mcp-http` to access your Mac's Gemini Worker securely from Linux/Windows machines over `tailscale serve` (recommended private tailnet) or `funnel`, guarded by 192-bit hidden path prefix, HMAC-SHA256 short-lived tokens (`gwt1.`, CIDR + `readonly` scope + JTI revocation), Fail2Ban, Origin isolation, session-token binding, and idle auto-shutdown. See [docs/CONTRACTS_AND_LIMITS.md](docs/CONTRACTS_AND_LIMITS.md).
 - **Bilingual i18n (`en` / `zh-Hans`) & Dynamic Custom Models**: Native UI, status hints, usage summaries, and Task `projectPrompt` context adapt automatically to English or Chinese (or follow explicit `"language": "auto" | "en" | "zh"`). Configure future or renamed Gemini models via `custom_models` in Settings or `settings.json` without rebuilding.
 - **Built-In Diagnostics & Safe Defaults**: Run `gemini-worker doctor [--ax]` for redacted environment & AX troubleshooting reports; high-risk `# gemini-worker:run` local script execution is **off by default** (explicit opt-in, process-group isolated, decoupled from command-card Allow All). See [SECURITY.md](SECURITY.md) for the full threat model.
 - **True Multi-Conversation Concurrency (Default 5, Adjustable 1–50)**: Configure `max_running` from `1` to `50` (default `5`) via direct numeric input or up/down stepper in the native Settings window. Run multiple Gemini conversations in parallel by passing disjoint existing subdirectories in `project` (e.g., `src/vm`, `src/gfx`, `src/platform`); identical or parent/child paths serialize automatically with explicit `wait_reason: "project_overlap"`.
@@ -164,11 +177,14 @@ WORKER="/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker"
 "$WORKER" prune [--days 30] [--keep 1000] [--dry-run] [--vacuum]
 "$WORKER" sync-skills [--target DIR]
 "$WORKER" install-cli
+"$WORKER" connect <agy|codex|claude|cursor|opencode|dsh> [--write|--remove]
+"$WORKER" install-plugin [--target antigravity|claude|all] [--uninstall]
+"$WORKER" mcp-http <init|token|revoke|serve|serve-ts|funnel>
 ```
 
 Runtime data (`settings.json`, `queue.sqlite`, `rules.json`, `ready.json`, `usage.json`) is stored in `~/Library/Application Support/Gemini Worker/` (auto-migrated from legacy `Gemini Desktop Worker` on upgrade).
 
-See [README.md](README.md), [CHANGELOG.md](CHANGELOG.md), [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [skills/gemini-worker/SKILL.md](skills/gemini-worker/SKILL.md) for full CLI usage, multi-track parallel workflows, SwiftPM development (`swift test -Xswiftc -warnings-as-errors`), Homebrew Cask template (`packaging/homebrew/gemini-worker.rb`), and zero-token `watch` integration.
+See [README.md](README.md), [docs/CONTRACTS_AND_LIMITS.md](docs/CONTRACTS_AND_LIMITS.md), [extensions/antigravity/README.md](extensions/antigravity/README.md), [CHANGELOG.md](CHANGELOG.md), [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [skills/gemini-worker/SKILL.md](skills/gemini-worker/SKILL.md) for full CLI usage, multi-track parallel workflows, SwiftPM development (`swift test -Xswiftc -warnings-as-errors`), Homebrew Cask template (`packaging/homebrew/gemini-worker.rb`), and zero-token `watch` integration.
 
 ## Acknowledgements & License
 
