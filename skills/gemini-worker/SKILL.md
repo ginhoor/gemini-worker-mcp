@@ -51,7 +51,7 @@ description: >-
 2. **等待与回收（优先零 Token 事件守望，其次轻量轮询）**：
    - **后台长任务监工（强烈推荐，零空转 Token）**：若宿主 Agent 支持后台命令完成自动唤醒（如 DSH 的 `bash(run_in_background=True)`），派完 1 笔或多笔并行任务后，**不要**设 5 分钟高频定时轮询空转，直接后台运行：
      ```sh
-     "$HOME/.local/share/gemini-worker-mcp/current/gemini-worker" watch <job_id_1> [job_id_2 ...]
+     "/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker" watch <job_id_1> [job_id_2 ...]
      ```
      任务健康运行期间完全静默（0 LLM Token）；任一任务完成/报错/超时或队列遇到持续 UI 阻塞时，命令立即退出并输出紧凑 JSON 唤醒原会话。唤醒后再对已完成的 `job_id` 调 `result_by_id(job_id=..., wait_seconds=0)` 取正文。
    - **短任务即时等待**：调 `result_by_id(job_id=..., wait_seconds=45)`；轻量查状态与运行中静默秒数（`idle_s`）用 `status(job_id=...)`。

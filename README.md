@@ -1,6 +1,6 @@
 # Gemini Worker MCP
 
-> **macOS 专用** · 将官方 **Gemini macOS 桌面客户端** 封装为标准 **stdio MCP Server** 与原生菜单栏并发队列调度器。  
+> **macOS 专用 · 纯原生单 App（零 Python 依赖）** · 将官方 **Gemini macOS 桌面客户端** 封装为内置标准 **stdio MCP Server**、命令行工具与原生菜单栏并发队列调度器的独立 `.app`。  
 > [English README](README.en.md)
 
 [![Platform: macOS](https://img.shields.io/badge/platform-macOS%20only-000000?logo=apple)](https://github.com/ginhoor/gemini-worker-mcp)
@@ -28,7 +28,7 @@
 
 ## 核心特性
 
-- **标准 stdio MCP 接入**：提供 `health_check`、`submit`、`followup`、`status`、`result_by_id`、`recover_answer`、`cancel_job`、`clear_blocker`、`usage_limits` 9 个工具，可接入 **Codex、Antigravity (AGY)、Claude Code、Cursor、DSH** 及任何支持 stdio MCP 的客户端。
+- **纯原生单 App，零 Python / 零依赖**：菜单栏队列调度器、辅助功能执行器、CLI 命令行与标准 **stdio MCP Server**（`health_check`、`submit`、`followup`、`status`、`result_by_id`、`recover_answer`、`cancel_job`、`clear_blocker`、`usage_limits` 9 个工具）全部集成在单个 `Gemini Worker.app` 二进制内；拖进 `/Applications` 即可接入 **Codex、Antigravity (AGY)、Claude Code、Cursor、DSH** 及任意 stdio MCP 客户端。
 - **Chat / Task 双模式 + 固定主目录工作起点**：
   - `chat`：纯讨论与方案评估，支持 `thinking` 思考档位（`low` / `medium` / `high`）；
   - `task`：关联本地目录读写代码；默认 `fixed_home` 关联用户主目录 `$HOME`，每次派单用 `project` 指定工作起点，既支持跨同级项目读取，又能隔离并发边界。
@@ -94,9 +94,8 @@
 
 ## 环境要求与窗口摆放说明（重要）
 
-- **操作系统**：macOS 14.0+（已安装并登录官方 **Gemini macOS 桌面客户端** `com.google.GeminiMacOS`）
-- **Python**：Python 3.12+（推荐配合 [`uv`](https://docs.astral.sh/uv/)，也兼容系统 `python3 -m venv`）
-- **开发工具**（仅从源码编译时需要）：Xcode Command Line Tools（`xcrun swiftc`、`iconutil`、`codesign`）；若直接下载 **GitHub Releases 预编译包**，则**无需安装 Xcode Command Line Tools**
+- **操作系统**：macOS 14.0+（Apple Silicon / Intel 通用二进制，已安装并登录官方 **Gemini macOS 桌面客户端** `com.google.GeminiMacOS`）
+- **运行依赖**：**零外部依赖**（不需要 Python、`uv`、`venv` 或 Node.js；仅开发时从源码编译才需要 Xcode Command Line Tools）
 - **系统权限**：为安装后的 `Gemini Worker.app` 授予 **系统设置 → 隐私与安全性 → 辅助功能** 权限
 
 ### Gemini 桌面窗口摆放要求（必读）
@@ -114,155 +113,128 @@ Gemini Worker 通过 macOS 原生辅助功能（Accessibility API）读写和点
 
 ---
 
-## 快速开始（约 2–3 分钟）
+## 下载与使用指南（约 2 分钟）
 
-### 方式 A：直接下载 GitHub Releases 预编译包（推荐，免编译）
+### 第 1 步：下载并安装单个 `Gemini Worker.app`（推荐，免编译、零 Python）
 
-1. 前往本仓库 [Releases](https://github.com/ginhoor/gemini-worker-mcp/releases) 下载最新版的 **`Gemini-Worker-vX.Y.Z-macos.zip`**（通用二进制，支持 Apple Silicon 与 Intel Mac；采用 **ad-hoc 签名**，无 Apple Developer ID 公证）。
-2. 解压后在终端运行一键安装脚本：
+1. 前往本仓库 [Releases](https://github.com/ginhoor/gemini-worker-mcp/releases) 下载最新版的 **`Gemini-Worker-vX.Y.Z-macos.zip`**（Universal 2 通用二进制，支持 Apple Silicon 与 Intel，采用免费 **ad-hoc 签名**，无 Apple Developer ID 公证）。
+2. 双击解压得到 **`Gemini Worker.app`**，直接拖入 `/Applications`（应用程序）文件夹。
+3. 首次打开前，在终端执行一次解除 macOS 下载隔离属性（避免 Gatekeeper 拦截）：
+   ```sh
+   xattr -dr com.apple.quarantine "/Applications/Gemini Worker.app"
+   ```
+4. 双击打开 `/Applications/Gemini Worker.app`，顶部菜单栏会出现 Gemini Worker 图标（首次启动会自动生成默认配置 `~/Library/Application Support/Gemini Worker/settings.json`）。
 
-```sh
-unzip Gemini-Worker-vX.Y.Z-macos.zip
-cd Gemini-Worker-vX.Y.Z-macos
-bash install.sh
-```
+> **升级提示（ad-hoc 签名）**：如果你使用 Release 里的 ad-hoc 签名包，每次覆盖升级新版 App 后，macOS 会要求到 **系统设置 → 隐私与安全性 → 辅助功能** 中删除旧条目或重新勾选一次 `Gemini Worker`。如果希望后续升级免重授权限，可参考下方「从源码构建」在钥匙串创建一个免费的本地自签名证书 `Gemini Worker Local Signing`。
 
-`install.sh` 会自动完成：
-- 移除 macOS 下载隔离属性（`xattr -dr com.apple.quarantine`），避免 Gatekeeper 拦截；
-- 部署 Python MCP / CLI 运行副本到 `~/.local/share/gemini-worker-mcp/current` 并自动同步共享 Skill；
-- 若本机已创建免费自签名证书 `Gemini Worker Local Signing`，会自动用它重签以在后续升级时保留辅助功能权限；否则直接使用内置的 ad-hoc 签名；
-- 校验无在途任务后安装并启动 `/Applications/Gemini Worker.app`。
+### 第 2 步：首次授权（一次性）
 
-> **单独下载 App 压缩包时**：若只下载了 `Gemini-Worker-App-vX.Y.Z-macos.zip` 并手动拖入 `/Applications`，首次打开前请在终端执行一次解除隔离：
-> ```sh
-> xattr -dr com.apple.quarantine "/Applications/Gemini Worker.app"
-> ```
-> 若未配置本地自签名证书（纯 ad-hoc 签名），**每次覆盖升级新版 App 后需到「系统设置 → 隐私与安全性 → 辅助功能」把旧条目删掉或重新勾选一次 `Gemini Worker`**。
+1. **辅助功能权限**：打开 **系统设置 → 隐私与安全性 → 辅助功能**，勾选 **Gemini Worker**（也可在菜单栏点「设置 → 后台运行 → 打开系统设置…」直达）。
+2. **Gemini 文件夹关联**：打开官方 Gemini 客户端（保持完整主窗口铺在桌面展开）→ 新建对话切到 **Task** 模式 → 点击 **文件夹 → 添加新文件夹**，授权你的用户主目录（`~`），随后把草稿中刚勾选的文件夹点「移除」清空输入框即可。
+3. **验证就绪**：点击菜单栏图标看到 **「Gemini Worker · 已就绪」**，或在终端执行：
+   ```sh
+   "/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker" health
+   ```
+   看到 `"state": "ready"` 即表示整条链路已就绪！
 
-### 方式 B：从源码克隆构建
+### 第 3 步：接入你的主 Coding Agent（支持设置窗一键复制与同步）
 
-#### 1. 克隆仓库并部署 Python MCP 运行副本
+最简单的方式是点击菜单栏图标 → **「设置… → MCP 接入」**：
+- 一键点击 **「同步到本机客户端」**，自动把内置的共享 Skill（`SKILL.md`）复制到本机已存在的 AGY / Codex / Claude Code / DSH skills 目录；
+- 一键点击 **「安装 / 更新」**，把 `~/.local/bin/gemini-worker` 软链指向 `/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker`（可选，方便终端直接敲 `gemini-worker`）；
+- 一键复制下方对应客户端的接入命令或 JSON 配置。
 
-```sh
-git clone https://github.com/ginhoor/gemini-worker-mcp.git
-cd gemini-worker-mcp
-
-# 部署到仓外稳定目录 ~/.local/share/gemini-worker-mcp/current（同时同步共享 Skill）
-bash scripts/deploy.sh --revision HEAD --sync-skills
-```
-
-#### 2. （可选，推荐）创建本地代码签名证书
-
-为保证每次更新重编 `Gemini Worker.app` 后不必重新授权 macOS 辅助功能权限，可在系统「钥匙串访问（Keychain Access）」创建一个免费本地自签名代码签名证书：
-
-1. 打开 **钥匙串访问** → 顶部菜单 **证书助理 → 创建证书…**
-2. 名称填写：**`Gemini Worker Local Signing`**
-3. 身份类型选 **自签名根证书**，证书类型选 **代码签名（Code Signing）**，一路默认创建即可。
-
-> 如果想先快速试用，可直接跳过证书创建，在下一步加上 `--ad-hoc`（每次重编后需在系统设置重新勾选一次辅助功能权限）。
-
-#### 3. 编译、签名并安装菜单栏 App
-
-```sh
-# 签名构建（自动查找 'Gemini Worker Local Signing'；无证书直接加 --ad-hoc）
-bash scripts/build.sh --ad-hoc
-
-# 校验签名并安装到 /Applications/Gemini Worker.app（使用本地证书时去掉 --ad-hoc）
-bash scripts/install-app.sh --ad-hoc
-```
-
-### 首次授权与验证（一次性）
-
-1. **辅助功能权限**：打开 **系统设置 → 隐私与安全性 → 辅助功能**，勾选 **Gemini Worker**。
-2. **Gemini 文件夹关联**：打开官方 Gemini 客户端（保持完整主窗口展开在桌面）→ 新建对话切到 **Task** 模式 → 点击 **文件夹 → 添加新文件夹**，授权你的用户主目录（`~`），随后把草稿中刚勾选的文件夹点「移除」清空输入框即可。
-3. **验证健康状态**：
-
-```sh
-"$HOME/.local/share/gemini-worker-mcp/current/gemini-worker" health
-```
-
-看到 `"state": "ready"` 即表示整条链路已就绪！
-
----
-
-## 接入各类 MCP 客户端
-
-部署后的稳定入口固定为：
+固定 MCP 服务启动入口为（MCP Server 标准名称：**`gemini_worker`**）：
 
 ```text
-~/.local/share/gemini-worker-mcp/current/gemini-worker mcp
+"/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker" mcp
 ```
 
-MCP Server 标准名称为 **`gemini_worker`**。
-
-### Codex CLI
+#### Codex CLI
 
 ```sh
-codex mcp add gemini_worker -- "$HOME/.local/share/gemini-worker-mcp/current/gemini-worker" mcp
+codex mcp add gemini_worker -- "/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker" mcp
 ```
 
-### Antigravity (AGY)
+#### Antigravity (AGY)
 
 ```sh
-agy mcp add gemini_worker "$HOME/.local/share/gemini-worker-mcp/current/gemini-worker" mcp
+agy mcp add gemini_worker "/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker" mcp
 ```
 
-### Claude Code
+#### Claude Code
 
 ```sh
-claude mcp add --transport stdio gemini_worker -- "$HOME/.local/share/gemini-worker-mcp/current/gemini-worker" mcp
+claude mcp add --transport stdio gemini_worker -- "/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker" mcp
 ```
 
-### 通用 MCP 客户端（JSON 配置，适用于 Cursor / Windsurf / 其他 stdio MCP Host）
+#### Cursor / Windsurf / 通用 stdio MCP 客户端（JSON 配置）
 
 ```json
 {
   "mcpServers": {
     "gemini_worker": {
-      "command": "/Users/<your-username>/.local/share/gemini-worker-mcp/current/gemini-worker",
+      "command": "/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker",
       "args": ["mcp"]
     }
   }
 }
 ```
 
-### DSH（附带 Session 项目目录自动注入适配器）
+#### DSH（可选：附带 Session 项目目录自动注入适配器）
 
-本仓在 `adapters/dsh/` 提供了可选的 DSH Cordis 适配器（`dsh-project.mjs`），在省略 `project` 时自动注入当前 DSH Session 的工作目录，同时允许显式传入互不相交的子目录实现单仓多轨并行。在 `~/.dsh/cordis.patch.yml` 中配置：
+`Gemini Worker.app` 内部已打包 DSH Cordis 适配器（`dsh-project.mjs`），在省略 `project` 时自动注入当前 DSH Session 的工作目录，同时允许显式传入互不相交的子目录实现单仓多轨并行。在 `~/.dsh/cordis.patch.yml` 中配置：
 
 ```yaml
 - insert:
   - id: gemini-worker-project
-    name: file:///Users/<your-username>/.local/share/gemini-worker-mcp/current/dsh-project.mjs
+    name: file:///Applications/Gemini%20Worker.app/Contents/Resources/adapters/dsh/dsh-project.mjs
     config:
       transport: stdio
       serverName: gemini_worker
-      command: /Users/<your-username>/.local/share/gemini-worker-mcp/current/gemini-worker
+      command: /Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker
       args: [mcp]
-      cwd: /Users/<your-username>/.local/share/gemini-worker-mcp/current
       toolCallTimeoutMs: 75000
       startupTimeoutMs: 20000
       failOnStartupError: false
 ```
 
-> 提示：若更新了 `dsh-project*.mjs` 且不想重启 DSH 主进程，将 `name` 改为不可变 release 路径（`releases/<short_rev>/dsh-project.mjs`）并更换实例 `id` 即可触发无重启热重载。
-
 ---
 
-## 推荐搭配：共享 Skill 与日常用法
+## 日常使用方式
 
-仓库内置了开箱即用的共享 Skill：[skills/gemini-worker/SKILL.md](skills/gemini-worker/SKILL.md)（运行 `deploy.sh --sync-skills` 会自动复制到本机已存在的 AGY / Codex / Claude / DSH skills 目录）。
-
-安装后，你可以直接用自然语言指挥你的主 Agent：
+完成接入并同步共享 Skill（[skills/gemini-worker/SKILL.md](skills/gemini-worker/SKILL.md)）后，你可以直接用自然语言指挥你的主 Agent（Codex / AGY / Claude Code / Cursor / DSH）：
 
 - **纯方案讨论（Chat 模式）**：
   > 「交给 Gemini Chat 的 Carbon 评估一下这个缓存架构方案，拿回结果后告诉我你的判断。」
-- **读本地代码仓调查（Task 模式）**：
+- **读本地代码仓调研（Task 模式，只读）**：
   > 「把这个重构调研交给 Gemini Worker，本轮只读分析不改文件，完成后把结论取回来。」
 - **单仓多轨真并行（跑满并发与额度）**：
-  > 「先建好 `src/vm`、`src/gfx`、`src/platform` 三个子目录，分别作为 `project` 参数并发派 3 个 Gemini Worker 任务推进，用后台 `gemini-worker watch` 等任一完成再唤醒继续。」
+  > 「先建好 `src/vm`、`src/gfx`、`src/platform` 三个子目录，分别作为 `project` 参数并发派 3 个 Gemini Worker 任务推进，用后台 `watch` 等任一完成再唤醒继续。」
 - **查额度**：
   > 「查一下 Gemini 额度。」
+
+---
+
+## 从源码构建（可选，面向开发者 / 自定义证书签名）
+
+若想自行编译或使用本地自签名证书让升级永久保留辅助功能权限（只需 Xcode Command Line Tools，无需 Python）：
+
+```sh
+git clone https://github.com/ginhoor/gemini-worker-mcp.git
+cd gemini-worker-mcp
+
+# 方式 1：快速 ad-hoc 签名构建并安装到 /Applications/Gemini Worker.app
+bash scripts/build.sh --ad-hoc
+bash scripts/install-app.sh --ad-hoc
+
+# 方式 2：若已在钥匙串创建免费自签名代码签名证书 'Gemini Worker Local Signing'
+# （打开 钥匙串访问 -> 证书助理 -> 创建证书 -> 自签名根证书 / 代码签名），省略 --ad-hoc 即可
+bash scripts/build.sh
+bash scripts/install-app.sh
+```
+
+`scripts/install-app.sh` 会在确认队列无在途任务后备份旧版、安装并启动新版 App，同时自动执行 `sync-skills` 和 `install-cli`。
 
 ---
 
@@ -275,7 +247,7 @@ claude mcp add --transport stdio gemini_worker -- "$HOME/.local/share/gemini-wor
 | `health_check` | 查看 Worker 状态、运行/排队数、并发上限、队列预览（含 `wait_reason` / `idle_s`）与最近额度摘要 |
 | `submit` | 提交 `chat` 或 `task` 任务，支持 `model`、`thinking`、`project`、`timeout`（无进展超时，默认 600s）、`request_id` 去重 |
 | `followup` | 在已完成任务的同一 Gemini 会话内继续追问，继承原模型与目录上下文，返回新 `job_id` |
-| `status` | 轻量查询任务状态（~15ms），不拉取正文；运行中返回 `idle_s`，排队中返回 `wait_reason` / `blocked_by_job_id` |
+| `status` | 轻量查询任务状态，不拉取正文；运行中返回 `idle_s`，排队中返回 `wait_reason` / `blocked_by_job_id` |
 | `result_by_id` | 回收结果（可等待 `0`–`45` 秒）；遇到 UI 阻塞 2 秒内快速短路返回 `blocked_reason` |
 | `recover_answer` | 只读补取 `unconfirmed` 或已完成的回复（默认 `allow_switch=True` 自动切过去复制并切回，绝不重发） |
 | `cancel_job` | 取消排队任务或请求停止运行中任务（自动清理退回输入框的本任务原草稿） |
@@ -284,8 +256,10 @@ claude mcp add --transport stdio gemini_worker -- "$HOME/.local/share/gemini-wor
 
 ### CLI 常用命令
 
+所有命令行子命令均直接内置在 `Gemini Worker.app` 内部（安装软链后也可直接用 `gemini-worker`）：
+
 ```sh
-WORKER="$HOME/.local/share/gemini-worker-mcp/current/gemini-worker"
+WORKER="/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker"
 
 "$WORKER" health
 "$WORKER" submit --mode chat --model carbon --thinking high --prompt '比较两种调度策略的优缺点'
@@ -298,6 +272,8 @@ WORKER="$HOME/.local/share/gemini-worker-mcp/current/gemini-worker"
 "$WORKER" cancel <JOB_ID>
 "$WORKER" clear-blocker --confirm               # 需人工确认后执行
 "$WORKER" usage [--refresh]
+"$WORKER" sync-skills                           # 将内置 SKILL.md 同步到本机已存在的 Agent 客户端
+"$WORKER" install-cli                           # 创建 ~/.local/bin/gemini-worker 快捷软链
 ```
 
 ---
@@ -306,23 +282,22 @@ WORKER="$HOME/.local/share/gemini-worker-mcp/current/gemini-worker"
 
 所有运行数据均存放在仓外，权限为当前用户独占（`0700` / `0600`）：
 
-- **配置文件**：`~/Library/Application Support/Gemini Worker/settings.json`（可通过菜单栏图标 →「设置…」图形界面调整默认模型、并发上限、`fixed_home`、别名目录与审批规则）
+- **配置文件**：`~/Library/Application Support/Gemini Worker/settings.json`（首次打开 App 自动初始化，可通过菜单栏图标 →「设置…」图形界面调整默认模型、并发上限、`fixed_home`、别名目录、审批规则与 MCP 接入）
 - **队列数据库与审批规则**：`~/Library/Application Support/Gemini Worker/queue.sqlite`、`rules.json`、`last-run.log`
 - **实时快照 / 额度缓存**：`ready.json`、`usage.json`
-- **稳定部署目录**：`~/.local/share/gemini-worker-mcp/current`（可通过 `GEMINI_WORKER_DEPLOY_ROOT` 覆盖）
+- **应用本体**：`/Applications/Gemini Worker.app`（内置菜单栏调度器、CLI、stdio MCP Server、共享 `SKILL.md` 与 DSH 适配器）
 
-> 从旧版本（`Gemini Desktop Worker` / `Gemini AX`）升级时，安装脚本与 App 启动逻辑会自动迁移已有配置、队列与审批规则，无需手动复制。
+> 从旧版本（v2.x 的 `Gemini Desktop Worker` / `Gemini AX`）升级时，App 启动与安装脚本会自动迁移已有配置、队列与审批规则，无需手动复制。
 
 ---
 
 ## 本地自检与开发测试
 
 ```sh
-sh -n scripts/build.sh scripts/deploy.sh scripts/install-app.sh scripts/install-release.sh scripts/package-release.sh
-bash scripts/build.sh --check-only
+sh -n scripts/build.sh scripts/install-app.sh scripts/package-release.sh
+bash scripts/build.sh --check-only --universal
 node --test adapters/dsh/test_dsh_project.mjs
-uv run --with pytest pytest -q tests/test_queue_offline.py
-"$HOME/.local/share/gemini-worker-mcp/venv/bin/python" -B -m unittest discover -s tests -p 'test_worker.py' -v
+python3 -B -m unittest discover -s tests -p 'test_worker.py' -v
 ```
 
 ---

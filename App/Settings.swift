@@ -124,6 +124,7 @@ struct SettingsView: View {
   @State private var sheet = false
   @State private var login: Bool
   @State private var maxRunningText: String
+  @State private var integrationNotice = ""
 
   init(
     state: MenuState,
@@ -167,6 +168,7 @@ struct SettingsView: View {
         Text("项目文件夹").tag(1)
         Text("授权与审批").tag(2)
         Text("后台运行").tag(3)
+        Text("MCP 接入").tag(4)
       }.labelsHidden().pickerStyle(.segmented).padding(.horizontal, 24)
       Group {
         if page == 0 {
@@ -175,8 +177,10 @@ struct SettingsView: View {
           projects
         } else if page == 2 {
           approvals
-        } else {
+        } else if page == 3 {
           background
+        } else {
+          integrations
         }
       }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
       Divider()
@@ -186,7 +190,7 @@ struct SettingsView: View {
         Button("取消") { close() }.keyboardShortcut(.cancelAction)
         Button("保存") { save() }.keyboardShortcut(.defaultAction)
       }.padding(.horizontal, 22).frame(height: 60)
-    }.frame(width: 600, height: 560).background(Color(nsColor: .windowBackgroundColor))
+    }.frame(width: 640, height: 580).background(Color(nsColor: .windowBackgroundColor))
       .sheet(isPresented: $sheet) { folderEditor }
   }
 
@@ -510,6 +514,103 @@ struct SettingsView: View {
         }
       }
       Text("关闭窗口后 Worker 继续运行。菜单栏仅保留状态、暂停派单和待审命令处理。").foregroundStyle(.secondary)
+    }.formStyle(.grouped)
+  }
+
+  private var mcpExecutablePath: String {
+    if Bundle.main.bundleURL.pathExtension == "app",
+      let exe = Bundle.main.executableURL?.path
+    {
+      return exe
+    }
+    return WorkerPaths.defaultInstalledExecutablePath
+  }
+
+  private func copyToPasteboard(_ text: String, label: String) {
+    let pb = NSPasteboard.general
+    pb.clearContents()
+    pb.setString(text, forType: .string)
+    integrationNotice = "已复制：\(label)"
+  }
+
+  var integrations: some View {
+    let exe = mcpExecutablePath
+    let codexCmd = "codex mcp add gemini_worker -- \"\(exe)\" mcp"
+    let agyCmd = "agy mcp add gemini_worker \"\(exe)\" mcp"
+    let claudeCmd = "claude mcp add --transport stdio gemini_worker -- \"\(exe)\" mcp"
+    let genericJSON = """
+      {
+        "mcpServers": {
+          "gemini_worker": {
+            "command": "\(exe)",
+            "args": ["mcp"]
+          }
+        }
+      }
+      """
+    return Form {
+      Section("原生单 App MCP 服务（零 Python 依赖）") {
+        LabeledContent("Server 名称", value: "gemini_worker")
+        LabeledContent("启动命令") {
+          HStack(spacing: 8) {
+            Text("\"\(exe)\" mcp")
+              .foregroundStyle(.secondary)
+              .lineLimit(1)
+              .truncationMode(.middle)
+              .help("\"\(exe)\" mcp")
+            Button("复制") { copyToPasteboard("\"\(exe)\" mcp", label: "MCP 启动命令") }
+          }
+        }
+      }
+      Section("一键复制客户端接入配置") {
+        LabeledContent("Codex CLI") {
+          Button("复制接入命令") { copyToPasteboard(codexCmd, label: "Codex 接入命令") }
+        }
+        LabeledContent("Antigravity (AGY)") {
+          Button("复制接入命令") { copyToPasteboard(agyCmd, label: "AGY 接入命令") }
+        }
+        LabeledContent("Claude Code") {
+          Button("复制接入命令") { copyToPasteboard(claudeCmd, label: "Claude Code 接入命令") }
+        }
+        LabeledContent("Cursor / Windsurf / 通用 JSON") {
+          Button("复制 JSON 配置") { copyToPasteboard(genericJSON, label: "通用 MCP JSON 配置") }
+        }
+      }
+      Section("共享 Skill 与终端快捷命令") {
+        LabeledContent("共享 Skill (SKILL.md)") {
+          Button("同步到本机客户端") {
+            do {
+              let synced = try WorkerClient.syncSharedSkill()
+              if synced.isEmpty {
+                integrationNotice = "未检测到本机 AGY / Codex / Claude / DSH 配置目录。"
+              } else {
+                integrationNotice = "已同步 SKILL.md 到 \(synced.count) 个客户端目录。"
+              }
+            } catch let e as Problem {
+              integrationNotice = "同步失败：\(e.message)"
+            } catch {
+              integrationNotice = "同步失败：\(error.localizedDescription)"
+            }
+          }
+        }
+        LabeledContent("CLI 软链 (~/.local/bin/gemini-worker)") {
+          Button("安装 / 更新") {
+            do {
+              let path = try WorkerClient.installCLISymlink()
+              integrationNotice = "已安装软链：\(path)"
+            } catch {
+              integrationNotice = "安装失败：\(error.localizedDescription)"
+            }
+          }
+        }
+        if !integrationNotice.isEmpty {
+          Text(integrationNotice)
+            .font(.callout)
+            .foregroundStyle(.secondary)
+        }
+      }
+      Text("窗口提醒：官方 Gemini 主窗口可放在后台或非焦点状态，但必须保持完整展开在桌面（不可最小化、不可 ⌘H 隐藏、不可切为迷你悬浮框、不可收起左侧边栏）。")
+        .foregroundStyle(.secondary)
     }.formStyle(.grouped)
   }
 

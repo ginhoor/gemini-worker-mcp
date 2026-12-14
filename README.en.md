@@ -1,6 +1,6 @@
 # Gemini Worker MCP
 
-> **macOS Only** · Wrap the official **Gemini macOS Desktop App** as a standard **stdio MCP Server** + native menu-bar concurrent queue runner.  
+> **macOS Only · Single Native App (Zero Python Dependencies)** · Wrap the official **Gemini macOS Desktop App** as a built-in **stdio MCP Server**, CLI, and native menu-bar concurrent queue runner inside one `.app`.  
 > [中文说明](README.md)
 
 [![Platform: macOS](https://img.shields.io/badge/platform-macOS%20only-000000?logo=apple)](https://github.com/ginhoor/gemini-worker-mcp)
@@ -23,7 +23,7 @@ If you subscribe to **Antigravity** / **Gemini** and spend most of your coding t
 
 ## Key Features
 
-- **9 Standard stdio MCP Tools**: `health_check`, `submit`, `followup`, `status`, `result_by_id`, `recover_answer`, `cancel_job`, `clear_blocker`, `usage_limits`.
+- **Single Native macOS App (Zero Python / Zero External Runtime)**: The menu-bar queue scheduler, Accessibility runner, CLI, and standard 9-tool **stdio MCP Server** (`health_check`, `submit`, `followup`, `status`, `result_by_id`, `recover_answer`, `cancel_job`, `clear_blocker`, `usage_limits`) all live inside `/Applications/Gemini Worker.app`.
 - **True Multi-Conversation Concurrency (Default 5, Adjustable 1–50)**: Configure `max_running` from `1` to `50` (default `5`) via direct numeric input or up/down stepper in the native Settings window. Run multiple Gemini conversations in parallel by passing disjoint existing subdirectories in `project` (e.g., `src/vm`, `src/gfx`, `src/platform`); identical or parent/child paths serialize automatically with explicit `wait_reason: "project_overlap"`.
 - **Activity-Based Stall Timeout (No Total Wall-Clock Cap)**: Tracks live response fingerprints (ignoring local ticking timers) so active long engineering tasks (60–90+ min) run to completion uninterrupted, while genuinely stalled turns auto-stop after `timeout` seconds of zero progress (default 600s = 10 min) and clean up any bounced-back draft.
 - **Lossless Markdown Collection**: Prefers the official **Copy response** button (with full clipboard snapshot & restore) so long outputs, code blocks, and tables come back intact.
@@ -84,85 +84,84 @@ Gemini Worker interacts with the official Gemini macOS app via native macOS Acce
   3. **Do NOT hide (`⌘H`) or collapse the left sidebar**: Keep the conversation sidebar expanded and size the window normally so the composer, model/mode selector, sidebar conversations, and Send/Copy buttons all remain reachable (`open_sidebar`).
   4. **Keep exactly one main window open in an active Space**: Avoid leaving Gemini isolated in an inactive fullscreen Space or opening multiple main chat windows (`need_one_gemini_window`). The separate *Settings → Usage limits* window may remain open (automatically ignored by Worker).
 
-## Quick Start (macOS 14+)
+## Download & Quick Start (macOS 14+, Zero Python)
 
-### Option A: Download Prebuilt GitHub Release (Recommended, No Xcode Needed)
+### Option A: Download Prebuilt `Gemini Worker.app` from GitHub Releases (Recommended)
 
 1. Download **`Gemini-Worker-vX.Y.Z-macos.zip`** from [Releases](https://github.com/ginhoor/gemini-worker-mcp/releases) (Universal 2 binary for Apple Silicon & Intel, **ad-hoc signed** without Apple Developer ID notarization).
-2. Unzip and run the included installer:
+2. Double-click to unzip and drag **`Gemini Worker.app`** into `/Applications`.
+3. Clear macOS download quarantine once before opening:
+   ```sh
+   xattr -dr com.apple.quarantine "/Applications/Gemini Worker.app"
+   ```
+4. Launch `/Applications/Gemini Worker.app` (first launch auto-initializes `~/Library/Application Support/Gemini Worker/settings.json`).
+5. Grant Accessibility permission to **Gemini Worker** in *System Settings → Privacy & Security → Accessibility*, and in the official Gemini app (full unfolded window, Task mode) connect your home folder (`~`) once, then remove the attachment chip from the empty draft.
+6. Verify:
+   ```sh
+   "/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker" health
+   ```
 
-```sh
-unzip Gemini-Worker-vX.Y.Z-macos.zip
-cd Gemini-Worker-vX.Y.Z-macos
-bash install.sh
-```
+> **Upgrading with ad-hoc signing**: macOS requires re-enabling `Gemini Worker` in *System Settings → Privacy & Security → Accessibility* after replacing an ad-hoc signed app. To keep Accessibility trust across upgrades, build locally with a free self-signed Keychain certificate named `Gemini Worker Local Signing`.
 
-`install.sh` clears macOS download quarantine (`xattr -dr com.apple.quarantine`), deploys the Python MCP/CLI runtime & shared `SKILL.md`, optionally re-signs with a local `Gemini Worker Local Signing` certificate if present, and safely installs `/Applications/Gemini Worker.app`.
-
-> **Standalone App Zip**: If you download `Gemini-Worker-App-vX.Y.Z-macos.zip` directly, remove quarantine before opening:
-> ```sh
-> xattr -dr com.apple.quarantine "/Applications/Gemini Worker.app"
-> ```
-> With ad-hoc signing (no local certificate), macOS requires re-enabling `Gemini Worker` in *System Settings → Privacy & Security → Accessibility* after each upgrade.
-
-### Option B: Build from Source
+### Option B: Build from Source (Xcode Command Line Tools Only)
 
 ```sh
 git clone https://github.com/ginhoor/gemini-worker-mcp.git
 cd gemini-worker-mcp
 
-# 1. Deploy out-of-repo runtime + sync shared SKILL.md
-bash scripts/deploy.sh --revision HEAD --sync-skills
-
-# 2. Build & install Gemini Worker.app
-# Pass --ad-hoc for a quick unsigned/ad-hoc build (or create a free self-signed
-# "Gemini Worker Local Signing" cert in Keychain Access and omit --ad-hoc so
-# Accessibility trust persists across upgrades).
+# Ad-hoc build & install (omit --ad-hoc if you created 'Gemini Worker Local Signing' in Keychain Access)
 bash scripts/build.sh --ad-hoc
 bash scripts/install-app.sh --ad-hoc
 ```
 
-### First-Time Setup & Verification
+## Connect Your MCP Client & Daily Usage
 
-1. Grant Accessibility permission to **Gemini Worker** in *System Settings → Privacy & Security → Accessibility*.
-2. In the official Gemini macOS app (full unfolded window, Task mode), connect your home folder (`~`) once, then remove the attachment chip from the empty draft.
-3. Verify:
+Open **Menu Bar → Settings… → MCP 接入 (MCP Integrations)** to copy any client setup command with one click, sync the bundled `SKILL.md` to local agent directories, and optionally install the `~/.local/bin/gemini-worker` CLI symlink.
 
-```sh
-"$HOME/.local/share/gemini-worker-mcp/current/gemini-worker" health
-```
-
-## Connect Your MCP Client
-
-The canonical MCP server name is **`gemini_worker`**.
+The canonical MCP server name is **`gemini_worker`**, served directly by the app binary:
 
 - **Codex**:
   ```sh
-  codex mcp add gemini_worker -- "$HOME/.local/share/gemini-worker-mcp/current/gemini-worker" mcp
+  codex mcp add gemini_worker -- "/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker" mcp
   ```
 - **Antigravity (AGY)**:
   ```sh
-  agy mcp add gemini_worker "$HOME/.local/share/gemini-worker-mcp/current/gemini-worker" mcp
+  agy mcp add gemini_worker "/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker" mcp
   ```
 - **Claude Code**:
   ```sh
-  claude mcp add --transport stdio gemini_worker -- "$HOME/.local/share/gemini-worker-mcp/current/gemini-worker" mcp
+  claude mcp add --transport stdio gemini_worker -- "/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker" mcp
   ```
-- **Generic stdio MCP JSON**:
+- **Generic stdio MCP JSON (Cursor / Windsurf / etc.)**:
   ```json
   {
     "mcpServers": {
       "gemini_worker": {
-        "command": "/Users/<your-username>/.local/share/gemini-worker-mcp/current/gemini-worker",
+        "command": "/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker",
         "args": ["mcp"]
       }
     }
   }
   ```
 
+### Built-in CLI Examples
+
+```sh
+WORKER="/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker"
+
+"$WORKER" health
+"$WORKER" submit --mode chat --model carbon --thinking high --prompt "Compare two caching architectures"
+"$WORKER" submit --mode task --model carbon --project "$PWD" --prompt "Read-only architecture review"
+"$WORKER" watch <JOB_ID_1> [JOB_ID_2 ...]
+"$WORKER" result <JOB_ID> --wait 30
+"$WORKER" usage [--refresh]
+"$WORKER" sync-skills
+"$WORKER" install-cli
+```
+
 Runtime data (`settings.json`, `queue.sqlite`, `rules.json`, `ready.json`, `usage.json`) is stored in `~/Library/Application Support/Gemini Worker/` (auto-migrated from legacy `Gemini Desktop Worker` / `Gemini AX` directories on upgrade).
 
-See [README.md](README.md) and [skills/gemini-worker/SKILL.md](skills/gemini-worker/SKILL.md) for full CLI usage, multi-track parallel workflows, DSH adapter configuration, and zero-token `gemini-worker watch` integration.
+See [README.md](README.md) and [skills/gemini-worker/SKILL.md](skills/gemini-worker/SKILL.md) for full CLI usage, multi-track parallel workflows, DSH adapter configuration, and zero-token `watch` integration.
 
 ## Acknowledgements & License
 
