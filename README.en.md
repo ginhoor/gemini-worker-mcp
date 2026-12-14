@@ -7,6 +7,8 @@
 [![Protocol: MCP stdio](https://img.shields.io/badge/protocol-MCP%20stdio-2563eb)](https://modelcontextprotocol.io)
 [![License: MIT](https://img.shields.io/badge/license-MIT-16a34a)](LICENSE)
 
+![Gemini Worker MCP Architecture Overview](docs/images/architecture.png)
+
 ## Why This Project?
 
 If you subscribe to **Antigravity** / **Gemini** and spend most of your coding time inside **Codex**, **Claude Code**, **Antigravity (AGY)**, **Cursor**, or **DSH**, your **Gemini macOS Desktop App quota** (5-hour & weekly windows) often sits unused.
@@ -28,6 +30,31 @@ If you subscribe to **Antigravity** / **Gemini** and spend most of your coding t
 - **Persistent Usage Limits Tracking**: Keeps Gemini's independent Settings → Usage limits window open and refreshes in place via the toolbar Reload button (1 min while active, 30 min while idle), without flickering open/close or blocking task scheduling.
 - **Zero-Token Event Watcher (`gemini-worker watch`)**: Watch one or multiple jobs with zero LLM token burn; exits immediately with compact JSON when any job finishes, fails, or hits a UI blocker.
 - **Native macOS Menu-Bar App & SwiftUI Settings**: Configure models, adjustable concurrency limit (`1–50`), fixed home directory, folder aliases, and optional approval rules (with portions of the macOS Accessibility & approval implementation adapted from MIT-licensed [`vorojar/gemini-ax`](https://github.com/vorojar/gemini-ax)).
+
+## Screenshots & Preview
+
+### Multi-Track Parallel CLI, Zero-Token `watch` & Menu-Bar Dropdown
+
+![CLI Parallel Queue, Zero-Token Watch and Menu Bar Preview](docs/images/cli-menubar-preview.png)
+
+### Native macOS SwiftUI Settings
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <a href="docs/images/settings-models.png"><img src="docs/images/settings-models.png" alt="Models and Task Settings" /></a><br />
+      <sub><b>Models &amp; Task</b> · Chat/Task defaults &amp; fixed home</sub>
+    </td>
+    <td align="center" width="33%">
+      <a href="docs/images/settings-schedule.png"><img src="docs/images/settings-schedule.png" alt="Concurrency and Background Settings" /></a><br />
+      <sub><b>Scheduling</b> · 1–50 adjustable concurrency &amp; quota polling</sub>
+    </td>
+    <td align="center" width="33%">
+      <a href="docs/images/settings-approvals.png"><img src="docs/images/settings-approvals.png" alt="Approval Rules Settings" /></a><br />
+      <sub><b>Approvals</b> · Optional auto-allow &amp; <code># gemini-ax:run</code> rules</sub>
+    </td>
+  </tr>
+</table>
 
 ## Concurrency Limits & Official Gemini Constraints
 
