@@ -339,6 +339,18 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
         self.assertEqual(done_evt["triggered_ids"], [job["job_id"]])
         self.assertEqual(done_evt["jobs"][0]["answer_len"], len("finished!"))
 
+        # Watching two jobs when only one is done emits remaining_active_ids & watch_remaining_command.
+        job2 = json.loads(self._run_cli("submit", "--mode", "chat", "--prompt", "still running").stdout)
+        conn.execute("UPDATE jobs SET state='running' WHERE id=?", (job2["job_id"],))
+        conn.commit()
+        multi_evt = json.loads(
+            self._run_cli("watch", job["job_id"], job2["job_id"], "--poll", "0.1", "--max-wait", "2").stdout
+        )
+        self.assertEqual(multi_evt["event"], "job_finished")
+        self.assertEqual(multi_evt["triggered_ids"], [job["job_id"]])
+        self.assertEqual(multi_evt["remaining_active_ids"], [job2["job_id"]])
+        self.assertIn(f"watch {job2['job_id']}", multi_evt["watch_remaining_command"])
+
     def test_history_wal_and_prune_retention(self) -> None:
         # Submit one real job so ClientDB initializes queue.sqlite in WAL mode.
         active = json.loads(
@@ -479,6 +491,7 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
         )
         self.assertEqual(init["result"]["serverInfo"]["name"], "gemini_worker")
         self.assertEqual(init["result"]["serverInfo"]["version"], REPO_VERSION)
+        self.assertIn("watch_command", init["result"]["instructions"])
 
         # Notification must not elicit a response.
         proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
@@ -716,9 +729,11 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
         self.assertEqual(rev_res["revoked"], tok_res["jti"])
         self.assertEqual(rev_res["revoked_count"], 1)
 
-        # 3. client_action is emitted on submit/status responses
+        # 3. client_action, watch_command and next_step are emitted on active submit/status responses
         job = json.loads(self._run_cli("submit", "--mode", "chat", "--prompt", "check contract").stdout)
         self.assertIn("client_action", job)
+        self.assertIn(f"watch {job['job_id']}", job["watch_command"])
+        self.assertIn("watch", job["next_step"])
 
 
 if __name__ == "__main__":

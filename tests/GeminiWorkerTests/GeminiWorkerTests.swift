@@ -656,8 +656,27 @@ final class GeminiWorkerTests: XCTestCase {
 
     let initResp = server.handleRequest(
       id: 1, method: "initialize", params: ["protocolVersion": "2025-11-25"])
-    let caps = (initResp["result"] as? [String: Any])?["capabilities"] as? [String: Any]
+    let initResult = initResp["result"] as? [String: Any]
+    let caps = initResult?["capabilities"] as? [String: Any]
     XCTAssertNotNil(caps?["resources"] as? [String: Any])
+    let instructions = initResult?["instructions"] as? String ?? ""
+    XCTAssertTrue(instructions.contains("watch_command"))
+    XCTAssertTrue(instructions.contains("clear_blocker"))
+
+    // Busy job includes watch_command & next_step; unconfirmed includes anti-resend next_step.
+    let submitted = try client.enqueue(
+      request: try client.plan(prompt: "long work"), requestID: "watch-hint-1")
+    let subJobID = try XCTUnwrap(submitted["job_id"] as? String)
+    XCTAssertTrue((submitted["watch_command"] as? String ?? "").contains("watch \(subJobID)"))
+    XCTAssertTrue((submitted["next_step"] as? String ?? "").contains("background"))
+
+    let unconfHint = WorkerClient.nextStepHint(
+      state: "unconfirmed", error: "runner_interrupted_check_gemini", waitReason: nil,
+      hasBlocker: false, watchCommand: nil)
+    XCTAssertTrue((unconfHint ?? "").contains("recover_answer"))
+    XCTAssertNil(
+      WorkerClient.nextStepHint(
+        state: "done", error: nil, waitReason: nil, hasBlocker: false, watchCommand: nil))
 
     let resList = server.handleRequest(id: 2, method: "resources/list", params: [:])
     let resources = (resList["result"] as? [String: Any])?["resources"] as? [[String: Any]] ?? []
@@ -704,7 +723,7 @@ final class GeminiWorkerTests: XCTestCase {
     let lj = server.handleRequest(
       id: 8, method: "tools/call", params: ["name": "list_jobs", "arguments": ["limit": 5]])
     let ljRes = lj["result"] as? [String: Any]
-    XCTAssertEqual((ljRes?["structuredContent"] as? [String: Any])?["total_jobs"] as? Int, 0)
+    XCTAssertEqual((ljRes?["structuredContent"] as? [String: Any])?["total_jobs"] as? Int, 1)
 
     // Client action contract mapping.
     XCTAssertEqual(

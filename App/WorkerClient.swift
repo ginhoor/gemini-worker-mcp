@@ -581,6 +581,40 @@ struct WorkerClient {
     return preview
   }
 
+  static func watchCommand(
+    for jobIDs: [String],
+    executablePath: String = ClientIntegration.resolvedExecutablePath()
+  ) -> String {
+    let escapedExe = executablePath.replacingOccurrences(of: "\"", with: "\\\"")
+    let joinedIDs = jobIDs.joined(separator: " ")
+    return "\"\(escapedExe)\" watch \(joinedIDs)"
+  }
+
+  static func nextStepHint(
+    state: String,
+    error: String?,
+    waitReason: String?,
+    hasBlocker: Bool,
+    watchCommand: String?
+  ) -> String? {
+    if state == "unconfirmed" {
+      return
+        "Do NOT resend submit. Call read-only recover_answer(job_id) once; if still unresolved, ask the user to inspect Gemini.app."
+    }
+    guard Self.busyStates.contains(state) else { return nil }
+    if hasBlocker || waitReason == "worker_blocked" {
+      return
+        "Stop waiting and report job_id + blocked_reason to the user. Call clear_blocker(confirm_clear=true) ONLY after explicit user confirmation."
+    }
+    let watchRef = watchCommand ?? "gemini-worker watch <job_id>"
+    if waitReason == "project_overlap" {
+      return
+        "Serialized behind an overlapping directory job. If you plan to continue after completion, run `\(watchRef)` in a background shell (0 tokens, wakes on finish/block) instead of ending the turn bare; pass disjoint subdirectories for future parallel jobs."
+    }
+    return
+      "If you plan to review or continue after completion, do NOT end your turn without a wakeup: run `\(watchRef)` in a background shell (0 tokens, wakes immediately; pass multiple job_ids to watch parallel jobs together), or poll result_by_id(wait_seconds=45) for short tasks (<2 min) or inside a lightweight subagent."
+  }
+
   static func recommendedClientAction(
     state: String,
     error: String?,
@@ -674,12 +708,26 @@ struct WorkerClient {
         out["answer"] = row.answer ?? NSNull()
       }
     }
-    out["client_action"] = Self.recommendedClientAction(
+    let action = Self.recommendedClientAction(
       state: row.state,
       error: row.error,
       waitReason: waitReason,
       hasBlocker: hasBlocker
     )
+    out["client_action"] = action
+    let watchCmd = Self.busyStates.contains(row.state) ? Self.watchCommand(for: [row.id]) : nil
+    if let watchCmd {
+      out["watch_command"] = watchCmd
+    }
+    if let nextStep = Self.nextStepHint(
+      state: row.state,
+      error: row.error,
+      waitReason: waitReason,
+      hasBlocker: hasBlocker,
+      watchCommand: watchCmd
+    ) {
+      out["next_step"] = nextStep
+    }
     return out
   }
 
@@ -992,12 +1040,18 @@ struct WorkerClient {
 
       let finished = rows.filter { !Self.busyStates.contains($0.state) }.map(\.id)
       if !finished.isEmpty {
-        return [
+        var out: [String: Any] = [
           "event": "job_finished",
           "triggered_ids": finished,
           "jobs": jobsView,
           "usage_summary": usageSummary,
         ]
+        let remaining = rows.filter { Self.busyStates.contains($0.state) }.map(\.id)
+        if !remaining.isEmpty {
+          out["remaining_active_ids"] = remaining
+          out["watch_remaining_command"] = Self.watchCommand(for: remaining)
+        }
+        return out
       }
 
       let hasQueued = rows.contains { $0.state == "queued" }

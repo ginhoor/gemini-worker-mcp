@@ -39,7 +39,7 @@ On daemon startup (`App/QueueStore.swift`):
 
 ### 1.4 Caller Next-Action Contract (`client_action`)
 
-Every `status`, `result_by_id`, `submit`, `followup`, and `cancel` response includes a machine-readable `client_action` field (`WorkerClient.recommendedClientAction`):
+Every `status`, `result_by_id`, `submit`, `followup`, and `cancel` response includes a machine-readable `client_action` field (`WorkerClient.recommendedClientAction`). In addition, busy jobs (`queued` / `starting` / `sending` / `running`) include a ready-to-run `watch_command` and an inline `next_step` wakeup reminder (and `watch` includes `remaining_active_ids` + `watch_remaining_command` when one of multiple parallel jobs completes), reinforced globally by MCP `initialize.result.instructions` so long-running agent sessions do not forget to arm a wakeup after context compaction:
 
 | `state` | `error` / `wait_reason` | `client_action` | Required Caller Behavior |
 | --- | --- | --- | --- |
