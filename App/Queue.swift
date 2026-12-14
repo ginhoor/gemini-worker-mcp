@@ -417,21 +417,90 @@ final class Jobs {
     }
   }
 
-  func bootstrap() throws {
+  func bootstrap(capacity: Int? = nil) throws {
     // A crash between AXPress and acknowledgement must never replay a send.
     try query(
       "UPDATE jobs SET state='unconfirmed', error='runner_interrupted_check_gemini',changed=? WHERE state IN ('starting','sending')",
       [stamp])
-    try expireStaleQueued()
+    try expireStaleQueued(capacity: capacity)
   }
-  func expireStaleQueued(maxAge: TimeInterval = 3600) throws {
-    try query(
-      "UPDATE jobs SET state='error', error='queue_expired',changed=?,parent=NULL WHERE state='queued' AND created<?",
-      [stamp, String(Date().timeIntervalSince1970 - maxAge)])
+  private static func decodeRequest(_ raw: String?) -> Request? {
+    guard let raw, !raw.isEmpty else { return nil }
+    return try? JSONDecoder().decode(Request.self, from: Data(raw.utf8))
+  }
+  func expireStaleQueued(
+    maxAge: TimeInterval = 3600,
+    capacity: Int? = nil,
+    nowTS: Double = Date().timeIntervalSince1970
+  ) throws {
+    let queuedRows = try query(
+      "SELECT id, created, changed, request FROM jobs WHERE state='queued' ORDER BY rowid")
+    guard !queuedRows.isEmpty else { return }
+
+    let activeRows = try query(
+      "SELECT conversation, request FROM jobs WHERE state IN ('starting','sending','running')")
+    let atCapacity = (capacity ?? 0) > 0 && activeRows.count >= (capacity ?? 0)
+    let activeScopes = activeRows.compactMap { Self.decodeRequest($0["request"])?.workScope }
+    var activeConversations = Set<String>()
+    for row in activeRows {
+      if let cid = row["conversation"], !cid.isEmpty {
+        activeConversations.insert(cid)
+      }
+      if let reqCid = Self.decodeRequest(row["request"])?.conversation, !reqCid.isEmpty {
+        activeConversations.insert(reqCid)
+      }
+    }
+
+    let cutoff = nowTS - maxAge
+    let refreshInterval = min(60.0, max(1.0, maxAge / 4.0))
+    let nowStr = String(nowTS)
+
+    for row in queuedRows {
+      guard let id = row["id"] else { continue }
+      let req = Self.decodeRequest(row["request"])
+      let blockedByScope =
+        req?.workScope != nil && activeScopes.contains { overlap($0, req?.workScope) }
+      let blockedByConversation =
+        req?.conversation.map { !$0.isEmpty && activeConversations.contains($0) } ?? false
+      let blockedByActive = atCapacity || blockedByScope || blockedByConversation
+
+      let created = Double(row["created"] ?? "") ?? 0
+      let changed = Double(row["changed"] ?? "") ?? created
+      let waitSince = max(created, changed)
+
+      if blockedByActive {
+        // Keep the unblocked-wait baseline fresh while legitimately serialized behind active work
+        // so the job does not expire the instant its predecessor finishes after > maxAge.
+        if nowTS - waitSince >= refreshInterval {
+          try query(
+            "UPDATE jobs SET changed=? WHERE id=? AND state='queued'",
+            [nowStr, id])
+        }
+        continue
+      }
+
+      if waitSince < cutoff {
+        try query(
+          "UPDATE jobs SET state='error', error='queue_expired',changed=?,parent=NULL WHERE id=? AND state='queued'",
+          [nowStr, id])
+      }
+    }
   }
   func claim(_ id: String) throws -> Bool {
     try query(
       "UPDATE jobs SET state='starting', changed=? WHERE id=? AND state='queued'", [stamp, id])
+    return changes == 1
+  }
+  @discardableResult
+  func requeue(_ id: String, restoreChanged: String? = nil) throws -> Bool {
+    if let restoreChanged, !restoreChanged.isEmpty {
+      try query(
+        "UPDATE jobs SET state='queued', changed=? WHERE id=? AND state='starting'",
+        [restoreChanged, id])
+    } else {
+      try query(
+        "UPDATE jobs SET state='queued' WHERE id=? AND state='starting'", [id])
+    }
     return changes == 1
   }
   func finish(_ id: String, _ state: String, error: String? = nil, answer: String? = nil) throws {
@@ -482,6 +551,40 @@ func overlap(_ a: String?, _ b: String?) -> Bool {
   let left = a.lowercased() + "/"
   let right = b.lowercased() + "/"
   return left.hasPrefix(right) || right.hasPrefix(left)
+}
+
+let recoverableLaunchBlockers: Set<String> = [
+  "draft_present",
+  "busy_or_draft",
+  "existing_attachment",
+  "user_interacting",
+  "menu_or_dialog_open",
+  "dialog_or_minimized",
+  "open_sidebar",
+  "open_full_window",
+  "need_one_gemini_window",
+  "open_gemini",
+  "accessibility_required",
+  "composer_not_ready",
+  "ambiguous_selection",
+]
+
+func isRecoverableLaunchBlocker(_ code: String) -> Bool {
+  recoverableLaunchBlockers.contains(code)
+}
+
+enum LaunchFailureAction: Equatable {
+  case unconfirmed
+  case canceled
+  case requeue
+  case fail
+}
+
+func launchFailureAction(code: String, pressed: Bool, isCanceled: Bool) -> LaunchFailureAction {
+  if pressed { return .unconfirmed }
+  if code == "canceled_before_send" || isCanceled { return .canceled }
+  if isRecoverableLaunchBlocker(code) { return .requeue }
+  return .fail
 }
 
 func validateTaskPaths(_ r: Request) throws {
@@ -562,17 +665,22 @@ final class DesktopQueue {
     var snap = snapshot
     var info = lastStatus
     do {
+      let loadedPrefs = try? Preferences.load()
+      let limit = loadedPrefs?.maxRunning
+      let restartThresholdMB = loadedPrefs?.autoRestartGeminiMB ?? Preferences.defaultAutoRestartGeminiMB
+      let retentionDays = loadedPrefs?.retentionDays ?? Preferences.defaultRetentionDays
+      let retentionMaxJobs = loadedPrefs?.retentionMaxJobs ?? Preferences.defaultRetentionMaxJobs
       if db == nil {
         let jobs = try Jobs(WorkerPaths.data.appendingPathComponent("queue.sqlite"))
-        try jobs.bootstrap()
+        try jobs.bootstrap(capacity: limit)
         db = jobs
       }
       guard let jobs = db else { return }
-      try jobs.expireStaleQueued()
+      try jobs.expireStaleQueued(capacity: limit)
       let active = try jobs.query(
         "SELECT id,changed,conversation,request FROM jobs WHERE state='running' ORDER BY changed")
       let waiting = try jobs.query(
-        "SELECT id,request FROM jobs WHERE state='queued' ORDER BY rowid")
+        "SELECT id,created,changed,request FROM jobs WHERE state='queued' ORDER BY rowid")
       let retry = try jobs.query(
         "SELECT j.id,j.state,j.request,j.conversation,r.allow_switch FROM recovery r JOIN jobs j ON j.id=r.id WHERE r.error IS NULL AND j.state IN ('unconfirmed','done') LIMIT 1"
       ).first
@@ -581,11 +689,6 @@ final class DesktopQueue {
       ).first
       snap.running = active.count
       snap.waiting = waiting.count
-      let loadedPrefs = try? Preferences.load()
-      let limit = loadedPrefs?.maxRunning
-      let restartThresholdMB = loadedPrefs?.autoRestartGeminiMB ?? Preferences.defaultAutoRestartGeminiMB
-      let retentionDays = loadedPrefs?.retentionDays ?? Preferences.defaultRetentionDays
-      let retentionMaxJobs = loadedPrefs?.retentionMaxJobs ?? Preferences.defaultRetentionMaxJobs
       snap.limit = limit ?? 1
       if active.isEmpty && waiting.isEmpty && retry == nil && maint == nil {
         let policy = (retentionDays, retentionMaxJobs)
@@ -870,6 +973,7 @@ final class DesktopQueue {
     leavingRunning: Bool = false
   ) throws
   {
+    let previousChanged = job["changed"] ?? job["created"]
     guard let id = job["id"], try jobs.claim(id) else { return }
     var pressed = false
     do {
@@ -879,7 +983,15 @@ final class DesktopQueue {
           r.folder == FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath().path,
           "reload_mcp_client_for_fixed_home")
       }
-      let cid = try dispatchTurn(r, app, screen, leavingRunning: leavingRunning) {
+      var knownPrompts = recentWorkerPrompts(jobs)
+      if let prev = r.previous?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !prev.isEmpty, !knownPrompts.contains(prev)
+      {
+        knownPrompts.append(prev)
+      }
+      let cid = try dispatchTurn(
+        r, app, screen, leavingRunning: leavingRunning, recentWorkerPrompts: knownPrompts
+      ) {
         try require(!canceled(r), "canceled_before_send")
         try jobs.query(
           "UPDATE jobs SET state='sending',changed=? WHERE id=? AND state='starting'", [stamp, id])
@@ -896,9 +1008,17 @@ final class DesktopQueue {
       try jobs.query("UPDATE jobs SET restored=? WHERE id=?", [restored ? "1" : "0", id])
     } catch {
       let code = (error as? Problem)?.message ?? "worker_error"
-      try jobs.finish(
-        id, pressed ? "unconfirmed" : (code == "canceled_before_send" ? "canceled" : "error"),
-        error: code)
+      switch launchFailureAction(code: code, pressed: pressed, isCanceled: canceled(r)) {
+      case .unconfirmed:
+        try jobs.finish(id, "unconfirmed", error: code)
+      case .canceled:
+        try jobs.finish(id, "canceled", error: code)
+      case .requeue:
+        try jobs.requeue(id, restoreChanged: previousChanged)
+        throw error
+      case .fail:
+        try jobs.finish(id, "error", error: code)
+      }
     }
   }
 
@@ -1031,6 +1151,118 @@ func checkQueue() throws {
   let freshRow = try db.query("SELECT state FROM jobs WHERE id='fresh-queued'").first
   precondition(expiredRow?["state"] == "error" && expiredRow?["error"] == "queue_expired")
   precondition(freshRow?["state"] == "queued")
+
+  // Queued jobs legitimately waiting behind active overlapping / same-conversation / full-capacity
+  // jobs must NOT expire with queue_expired, and must keep a fresh wait baseline once unblocked.
+  let expiryDB = try Jobs(dir.appendingPathComponent("expiry.sqlite"))
+  let t0: Double = 1_800_000_000
+  let t0Str = String(t0)
+  let reqRoot = #"{"op":"submit","mode":"task","folder":"/home/example","project":"/home/example/repo"}"#
+  let reqChild = #"{"op":"submit","mode":"task","folder":"/home/example","project":"/home/example/repo/sub"}"#
+  let reqOther = #"{"op":"submit","mode":"task","folder":"/home/example","project":"/home/example/other"}"#
+  let reqConvRun = #"{"op":"submit","mode":"chat","prompt":"first"}"#
+  let reqConvFollow = #"{"op":"submit","mode":"chat","conversation":"conv-a","prompt":"second"}"#
+  try expiryDB.query(
+    "INSERT INTO jobs(id,created,changed,state,request) VALUES(?,?,?,?,?)",
+    ["active-root", t0Str, t0Str, "running", reqRoot])
+  try expiryDB.query(
+    "INSERT INTO jobs(id,created,changed,state,request) VALUES(?,?,?,?,?)",
+    ["queued-same", t0Str, t0Str, "queued", reqRoot])
+  try expiryDB.query(
+    "INSERT INTO jobs(id,created,changed,state,request) VALUES(?,?,?,?,?)",
+    ["queued-child", t0Str, t0Str, "queued", reqChild])
+  try expiryDB.query(
+    "INSERT INTO jobs(id,created,changed,state,request) VALUES(?,?,?,?,?)",
+    ["queued-unrelated", t0Str, t0Str, "queued", reqOther])
+  try expiryDB.query(
+    "INSERT INTO jobs(id,created,changed,state,request,conversation) VALUES(?,?,?,?,?,?)",
+    ["active-chat", t0Str, t0Str, "running", reqConvRun, "conv-a"])
+  try expiryDB.query(
+    "INSERT INTO jobs(id,created,changed,state,request,parent) VALUES(?,?,?,?,?,?)",
+    ["queued-followup", t0Str, t0Str, "queued", reqConvFollow, "parent-chat"])
+
+  // After 4000s (> 3600s maxAge): overlapping & same-conversation jobs stay queued with refreshed
+  // changed timestamps, while unblocked unrelated job expires cleanly.
+  let t1 = t0 + 4000
+  try expiryDB.expireStaleQueued(maxAge: 3600, capacity: 5, nowTS: t1)
+  let sameAfterT1 = try expiryDB.query("SELECT state,changed FROM jobs WHERE id='queued-same'").first
+  let childAfterT1 = try expiryDB.query("SELECT state,changed FROM jobs WHERE id='queued-child'").first
+  let otherAfterT1 = try expiryDB.query("SELECT state,error FROM jobs WHERE id='queued-unrelated'").first
+  let followAfterT1 = try expiryDB.query("SELECT state,parent,changed FROM jobs WHERE id='queued-followup'").first
+  precondition(sameAfterT1?["state"] == "queued" && Double(sameAfterT1?["changed"] ?? "") == t1)
+  precondition(childAfterT1?["state"] == "queued" && Double(childAfterT1?["changed"] ?? "") == t1)
+  precondition(otherAfterT1?["state"] == "error" && otherAfterT1?["error"] == "queue_expired")
+  precondition(
+    followAfterT1?["state"] == "queued" && followAfterT1?["parent"] == "parent-chat"
+      && Double(followAfterT1?["changed"] ?? "") == t1)
+
+  // The instant active-root finishes after > 1h, queued-same/queued-child must NOT immediately
+  // expire on the very next tick.
+  try expiryDB.finish("active-root", "done", answer: "done")
+  try expiryDB.expireStaleQueued(maxAge: 3600, capacity: 5, nowTS: t1 + 5)
+  let sameAfterFinish = try expiryDB.query("SELECT state FROM jobs WHERE id='queued-same'").first
+  let childAfterFinish = try expiryDB.query("SELECT state FROM jobs WHERE id='queued-child'").first
+  precondition(sameAfterFinish?["state"] == "queued")
+  precondition(childAfterFinish?["state"] == "queued")
+
+  // If left genuinely unblocked for > maxAge after predecessor completes, they then expire.
+  try expiryDB.expireStaleQueued(maxAge: 3600, capacity: 5, nowTS: t1 + 3605)
+  let sameExpired = try expiryDB.query("SELECT state,error FROM jobs WHERE id='queued-same'").first
+  let childExpired = try expiryDB.query("SELECT state,error FROM jobs WHERE id='queued-child'").first
+  precondition(sameExpired?["state"] == "error" && sameExpired?["error"] == "queue_expired")
+  precondition(childExpired?["state"] == "error" && childExpired?["error"] == "queue_expired")
+
+  // Capacity limit protects all queued jobs while active count >= capacity.
+  let t2 = t1 + 4000
+  try expiryDB.query(
+    "INSERT INTO jobs(id,created,changed,state,request) VALUES(?,?,?,?,?)",
+    ["queued-cap", String(t2), String(t2), "queued", reqOther])
+  // active-chat is still running (1 active job); with capacity=1, queued-cap must stay queued.
+  try expiryDB.expireStaleQueued(maxAge: 3600, capacity: 1, nowTS: t2 + 4000)
+  let capStillQueued = try expiryDB.query("SELECT state FROM jobs WHERE id='queued-cap'").first
+  precondition(capStillQueued?["state"] == "queued")
+  // Once capacity opens up and it stalls unblocked for > maxAge, it expires.
+  try expiryDB.expireStaleQueued(maxAge: 3600, capacity: 2, nowTS: t2 + 4000 + 3605)
+  let capExpired = try expiryDB.query("SELECT state,error FROM jobs WHERE id='queued-cap'").first
+  precondition(capExpired?["state"] == "error" && capExpired?["error"] == "queue_expired")
+
+  // Launch failure disposition & Jobs.requeue safety checks.
+  precondition(launchFailureAction(code: "draft_present", pressed: true, isCanceled: false) == .unconfirmed)
+  precondition(launchFailureAction(code: "canceled_before_send", pressed: true, isCanceled: true) == .unconfirmed)
+  precondition(launchFailureAction(code: "canceled_before_send", pressed: false, isCanceled: false) == .canceled)
+  precondition(launchFailureAction(code: "draft_present", pressed: false, isCanceled: true) == .canceled)
+  for recoverable in [
+    "draft_present", "busy_or_draft", "existing_attachment", "user_interacting",
+    "menu_or_dialog_open", "dialog_or_minimized", "open_sidebar", "composer_not_ready",
+  ] {
+    precondition(launchFailureAction(code: recoverable, pressed: false, isCanceled: false) == .requeue)
+  }
+  for fatal in [
+    "folder_or_project_moved_or_missing", "conversation_not_in_sidebar",
+    "conversation_modified", "model_unavailable", "worker_error",
+  ] {
+    precondition(launchFailureAction(code: fatal, pressed: false, isCanceled: false) == .fail)
+  }
+
+  let rqDB = try Jobs(dir.appendingPathComponent("requeue.sqlite"))
+  try rqDB.query(
+    "INSERT INTO jobs(id,created,changed,state,request,parent) VALUES(?,?,?,?,?,?)",
+    ["rq-job", t0Str, t0Str, "queued", reqConvFollow, "parent-rq"])
+  let rqClaimed = try rqDB.claim("rq-job")
+  let rqRequeued = try rqDB.requeue("rq-job", restoreChanged: t0Str)
+  precondition(rqClaimed && rqRequeued)
+  let rqRow = try rqDB.query("SELECT state,changed,parent FROM jobs WHERE id='rq-job'").first
+  precondition(rqRow?["state"] == "queued" && rqRow?["changed"] == t0Str && rqRow?["parent"] == "parent-rq")
+  // requeue must never revert a sending/running job.
+  try rqDB.query("UPDATE jobs SET state='sending' WHERE id='rq-job'")
+  let rqSendingAttempt = try rqDB.requeue("rq-job", restoreChanged: t0Str)
+  let rqSendingRow = try rqDB.query("SELECT state FROM jobs WHERE id='rq-job'").first
+  precondition(!rqSendingAttempt && rqSendingRow?["state"] == "sending")
+  // Restored changed timestamp ensures a permanently blocked requeued job still expires after maxAge.
+  try rqDB.query("UPDATE jobs SET state='queued', changed=? WHERE id='rq-job'", [t0Str])
+  try rqDB.expireStaleQueued(maxAge: 3600, capacity: 5, nowTS: t0 + 3700)
+  let rqExpired = try rqDB.query("SELECT state,error,parent FROM jobs WHERE id='rq-job'").first
+  precondition(rqExpired?["state"] == "error" && rqExpired?["error"] == "queue_expired" && rqExpired?["parent"] == nil)
   try db.query(
     "INSERT INTO maintenance(id,op,requested) VALUES(?,?,?)",
     ["maint-1", "clear_composer", stamp])
