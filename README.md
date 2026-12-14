@@ -1,0 +1,252 @@
+# Gemini Worker MCP
+
+> **macOS 专用** · 将官方 **Gemini macOS 桌面客户端** 封装为标准 **stdio MCP Server** 与原生菜单栏并发队列调度器。  
+> [English README](README.en.md)
+
+[![Platform: macOS](https://img.shields.io/badge/platform-macOS%20only-000000?logo=apple)](https://github.com/ginhoor/gemini-worker-mcp)
+[![Protocol: MCP stdio](https://img.shields.io/badge/protocol-MCP%20stdio-2563eb)](https://modelcontextprotocol.io)
+[![License: MIT](https://img.shields.io/badge/license-MIT-16a34a)](LICENSE)
+
+---
+
+## 为什么做这个项目？
+
+很多购买了 **Antigravity** 或 **Gemini** 订阅额度的开发者，平时主力写代码在 **Codex**、**Claude Code**、**Antigravity (AGY)**、**Cursor** 或 **DSH** 里，结果账上自带的 **Gemini macOS 桌面客户端额度（5 小时限额 + 每周限额）长期吃灰、根本跑不完**。
+
+**Gemini Worker MCP** 就是为了把这份额度彻底打通、真正跑满：
+让你的主 Coding Agent 通过标准 MCP 工具，把调研、架构设计、代码审计、多模块并行编码等任务直接派给本机官方 Gemini macOS 客户端，后台并发执行、自动回收无损 Markdown 结果，再交回主 Agent 验收、构建和提交。
+
+### 为什么只做 macOS 客户端 + 辅助功能（Accessibility）？
+
+1. **原生打通本地文件系统**：官方 **Gemini macOS 桌面客户端** 的 Task 模式本身就拥有受控的本地文件夹授权与文件读写/命令执行能力，直接连接你的本地代码仓库，无需手动复制粘贴文件或搭建脆弱的网页同步桥。
+2. **模拟真人桌面操作，贴近正常人工使用**：通过 macOS 原生 **辅助功能（Accessibility API）** 驱动官方客户端界面，**不逆向私有协议、不抓取 Cookie/Token、不修改/注入客户端二进制**，从根本上避开非官方协议抓取常见的风控与封号问题。
+3. **单机零网络暴露**：纯本地 SQLite 队列 + stdio MCP，不监听任何网络端口，所有配置与历史仅留在本机用户目录。
+
+---
+
+## 核心特性
+
+- **标准 stdio MCP 接入**：提供 `health_check`、`submit`、`followup`、`status`、`result_by_id`、`recover_answer`、`cancel_job`、`clear_blocker`、`usage_limits` 9 个工具，可接入 **Codex、Antigravity (AGY)、Claude Code、Cursor、DSH** 及任何支持 stdio MCP 的客户端。
+- **Chat / Task 双模式 + 固定主目录工作起点**：
+  - `chat`：纯讨论与方案评估，支持 `thinking` 思考档位（`low` / `medium` / `high`）；
+  - `task`：关联本地目录读写代码；默认 `fixed_home` 关联用户主目录 `$HOME`，每次派单用 `project` 指定工作起点，既支持跨同级项目读取，又能隔离并发边界。
+- **单客户端多对话真并发（最多可配 5 路）**：同一仓库内，只要为不同子任务传入**互不相交的已存在子目录**（例如 `src/vm`、`src/gfx`、`src/platform` 或独立 worktree），Worker 会并发打开多条 Gemini 会话同时推进；相同或父子重叠目录自动串行保护防写冲突，并在 `status` / `health_check` 明确回报 `wait_reason: "project_overlap"`。
+- **活跃内容指纹续期 + 无进展自动停止**：取消易误杀长任务的“总时长硬上限”。只要回复区持续有新输出或工具进展就自动续期（实测可稳定跑完 70–90 分钟复杂工程任务）；连续 `timeout` 秒（默认 600 秒 = 10 分钟）零新进展则自动校验并停止卡死任务，同时清理退回输入框的本任务草稿防止自锁。
+- **官方 `Copy response` 无损 Markdown 回收**：优先通过回复底部的官方「Copy response」按钮采集完整原始 Markdown（完整保留超长文本、代码块与表格），采集前自动快照并在读取后还原系统剪贴板（若期间用户复制了新内容则不覆盖）。
+- **额度自动监测（5h / 每周 / AI 点数）**：在 Gemini 独立设置窗常驻「用量限额」页，有任务时每 1 分钟、空闲时每 30 分钟原地点击工具栏「重新加载」刷新（不反复弹窗闪烁，也不干扰主窗口任务调度），菜单栏和 `usage_limits` 工具随时可查。
+- **零 Token 事件守望（`gemini-worker watch`）**：后台静默监听 SQLite 队列，等待期间消耗 **0 LLM Token**；任一在途任务完成、报错或遇持续 UI 阻塞即刻退出并输出紧凑 JSON，可直接配合宿主 Agent 的后台任务唤醒机制精准通知原会话，彻底告别高频定时轮询空转。
+- **防死锁与远程安全控制**：
+  - 草稿残留、最小化或菜单遮挡时快速短路回报 `blocked_reason`，绝不死循环；
+  - `clear_blocker(confirm_clear=True)` 仅在用户明确确认后清理未发送草稿/附件/还原最小化，绝不自动按发送或批准系统弹窗；
+  - 自动识别「`出了点问题。请稍后重试。`」等通用服务端报错，避免假 `done`；
+  - 内置可选审批规则引擎（改编自 MIT 开源项目 [`gemini-ax`](https://github.com/vorojar/gemini-ax)）与原生 SwiftUI 设置窗口。
+
+---
+
+## 环境要求
+
+- **操作系统**：macOS（已安装并登录官方 **Gemini macOS 桌面客户端** `com.google.GeminiMacOS`）
+- **开发工具**：Xcode Command Line Tools（`xcrun swiftc`、`iconutil`、`codesign`）
+- **Python**：Python 3.12+（推荐配合 [`uv`](https://docs.astral.sh/uv/)，也兼容标准 `python3 -m venv`）
+- **系统权限**：为安装后的 `Gemini Worker.app` 授予 **系统设置 → 隐私与安全性 → 辅助功能** 权限
+
+> **桌面窗口使用提示**：Gemini 桌面客户端不需要一直保持在最前台（放在后台或非当前聚焦窗口即可正常工作），但需保持**主窗口未最小化、完整窗口模式且左侧边栏展开**。独立的「用量限额」设置窗口可常驻打开，Worker 会自动过滤它，不会误报多窗口冲突。
+
+---
+
+## 快速开始（约 3 分钟）
+
+### 1. 克隆仓库并部署 Python MCP 运行副本
+
+```sh
+git clone https://github.com/ginhoor/gemini-worker-mcp.git
+cd gemini-worker-mcp
+
+# 部署到仓外稳定目录 ~/.local/share/gemini-worker-mcp/current（同时同步共享 Skill）
+bash scripts/deploy.sh --revision HEAD --sync-skills
+```
+
+### 2. 创建本地代码签名证书（推荐，一次性操作）
+
+为保证每次更新重编 `Gemini Worker.app` 后不必重新授权 macOS 辅助功能权限，建议在系统「钥匙串访问（Keychain Access）」创建一个免费本地自签名代码签名证书：
+
+1. 打开 **钥匙串访问** → 顶部菜单 **证书助理 → 创建证书…**
+2. 名称填写：**`Gemini Worker Local Signing`**
+3. 身份类型选 **自签名根证书**，证书类型选 **代码签名（Code Signing）**，一路默认创建即可。
+
+> 如果只想先快速试用，也可跳过证书创建，在下一步加上 `--ad-hoc`（每次重编后需在系统设置重新勾选一次辅助功能权限）。
+
+### 3. 编译、签名并安装菜单栏 App
+
+```sh
+# 签名构建（自动查找 'Gemini Worker Local Signing'；试用可加 --ad-hoc）
+bash scripts/build.sh
+
+# 校验签名并安装到 /Applications/Gemini Worker.app（试用可加 --ad-hoc）
+bash scripts/install-app.sh
+```
+
+### 4. 首次授权（一次性）
+
+1. **辅助功能权限**：打开 **系统设置 → 隐私与安全性 → 辅助功能**，勾选 **Gemini Worker**。
+2. **Gemini 文件夹关联**：打开官方 Gemini 客户端 → 新建对话切到 **Task** 模式 → 点击 **文件夹 → 添加新文件夹**，授权你的用户主目录（`~`），随后把草稿中刚勾选的文件夹点「移除」清空输入框即可。
+3. **验证健康状态**：
+
+```sh
+"$HOME/.local/share/gemini-worker-mcp/current/gemini-worker" health
+```
+
+看到 `"state": "ready"` 即表示整条链路已就绪！
+
+---
+
+## 接入各类 MCP 客户端
+
+部署后的稳定入口固定为：
+
+```text
+~/.local/share/gemini-worker-mcp/current/gemini-worker mcp
+```
+
+### Codex CLI
+
+```sh
+codex mcp add gemini_desktop -- "$HOME/.local/share/gemini-worker-mcp/current/gemini-worker" mcp
+```
+
+### Antigravity (AGY)
+
+```sh
+agy mcp add gemini_desktop "$HOME/.local/share/gemini-worker-mcp/current/gemini-worker" mcp
+```
+
+### Claude Code
+
+```sh
+claude mcp add --transport stdio gemini_desktop -- "$HOME/.local/share/gemini-worker-mcp/current/gemini-worker" mcp
+```
+
+### 通用 MCP 客户端（JSON 配置，适用于 Cursor / Windsurf / 其他 stdio MCP Host）
+
+```json
+{
+  "mcpServers": {
+    "gemini_desktop": {
+      "command": "/Users/<your-username>/.local/share/gemini-worker-mcp/current/gemini-worker",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+### DSH（附带 Session 项目目录自动注入适配器）
+
+本仓在 `adapters/dsh/` 提供了可选的 DSH Cordis 适配器（`dsh-project.mjs`），在省略 `project` 时自动注入当前 DSH Session 的工作目录，同时允许显式传入互不相交的子目录实现单仓多轨并行。在 `~/.dsh/cordis.patch.yml` 中配置：
+
+```yaml
+- insert:
+  - id: gemini-desktop-project
+    name: file:///Users/<your-username>/.local/share/gemini-worker-mcp/current/dsh-project.mjs
+    config:
+      transport: stdio
+      serverName: gemini_desktop
+      command: /Users/<your-username>/.local/share/gemini-worker-mcp/current/gemini-worker
+      args: [mcp]
+      cwd: /Users/<your-username>/.local/share/gemini-worker-mcp/current
+      toolCallTimeoutMs: 75000
+      startupTimeoutMs: 20000
+      failOnStartupError: false
+```
+
+> 提示：若更新了 `dsh-project*.mjs` 且不想重启 DSH 主进程，将 `name` 改为不可变 release 路径（`releases/<short_rev>/dsh-project.mjs`）并更换实例 `id` 即可触发无重启热重载。
+
+---
+
+## 推荐搭配：共享 Skill 与日常用法
+
+仓库内置了开箱即用的共享 Skill：[skills/gemini-worker/SKILL.md](skills/gemini-worker/SKILL.md)（运行 `deploy.sh --sync-skills` 会自动复制到本机已存在的 AGY / Codex / Claude / DSH skills 目录）。
+
+安装后，你可以直接用自然语言指挥你的主 Agent：
+
+- **纯方案讨论（Chat 模式）**：
+  > 「交给 Gemini Chat 的 Carbon 评估一下这个缓存架构方案，拿回结果后告诉我你的判断。」
+- **读本地代码仓调查（Task 模式）**：
+  > 「把这个重构调研交给 Gemini Worker，本轮只读分析不改文件，完成后把结论取回来。」
+- **单仓多轨真并行（跑满并发与额度）**：
+  > 「先建好 `src/vm`、`src/gfx`、`src/platform` 三个子目录，分别作为 `project` 参数并发派 3 个 Gemini Worker 任务推进，用后台 `gemini-worker watch` 等任一完成再唤醒继续。」
+- **查额度**：
+  > 「查一下 Gemini 额度。」
+
+---
+
+## CLI 与 MCP 工具一览
+
+### MCP 工具（9 个）
+
+| 工具 | 作用 |
+| --- | --- |
+| `health_check` | 查看 Worker 状态、运行/排队数、并发上限、队列预览（含 `wait_reason` / `idle_s`）与最近额度摘要 |
+| `submit` | 提交 `chat` 或 `task` 任务，支持 `model`、`thinking`、`project`、`timeout`（无进展超时，默认 600s）、`request_id` 去重 |
+| `followup` | 在已完成任务的同一 Gemini 会话内继续追问，继承原模型与目录上下文，返回新 `job_id` |
+| `status` | 轻量查询任务状态（~15ms），不拉取正文；运行中返回 `idle_s`，排队中返回 `wait_reason` / `blocked_by_job_id` |
+| `result_by_id` | 回收结果（可等待 `0`–`45` 秒）；遇到 UI 阻塞 2 秒内快速短路返回 `blocked_reason` |
+| `recover_answer` | 只读补取 `unconfirmed` 或已完成的回复（默认 `allow_switch=True` 自动切过去复制并切回，绝不重发） |
+| `cancel_job` | 取消排队任务或请求停止运行中任务（自动清理退回输入框的本任务原草稿） |
+| `clear_blocker` | 仅在用户明确确认后（`confirm_clear=True`）远程清空未发送草稿/附件/菜单或还原最小化 |
+| `usage_limits` | 读取 5 小时/每周限额与重置时间缓存（`refresh=True` 立即原地刷新） |
+
+### CLI 常用命令
+
+```sh
+WORKER="$HOME/.local/share/gemini-worker-mcp/current/gemini-worker"
+
+"$WORKER" health
+"$WORKER" submit --mode chat --model carbon --thinking high --prompt '比较两种调度策略的优缺点'
+"$WORKER" submit --mode task --model carbon --project "$PWD" --prompt '只读分析目录结构，不修改文件'
+"$WORKER" status <JOB_ID>
+"$WORKER" result <JOB_ID> --wait 30
+"$WORKER" watch <JOB_ID_1> [JOB_ID_2 ...]       # 零 Token 本地事件守望，任一完成或阻塞立即输出 JSON 退出
+"$WORKER" followup <JOB_ID> --prompt '把结论压缩成 3 条检查项'
+"$WORKER" recover <JOB_ID>                      # 只读补取；加 --current-only 要求先手动选中会话
+"$WORKER" cancel <JOB_ID>
+"$WORKER" clear-blocker --confirm               # 需人工确认后执行
+"$WORKER" usage [--refresh]
+```
+
+---
+
+## 目录与配置说明
+
+所有运行数据均存放在仓外，权限为当前用户独占（`0700` / `0600`）：
+
+- **配置文件**：`~/Library/Application Support/Gemini Desktop Worker/settings.json`（可通过菜单栏图标 →「设置…」图形界面调整默认模型、并发上限、`fixed_home`、别名目录与审批规则）
+- **队列数据库**：`~/Library/Application Support/Gemini Desktop Worker/queue.sqlite`
+- **实时快照 / 额度缓存**：`ready.json`、`usage.json`
+- **稳定部署目录**：`~/.local/share/gemini-worker-mcp/current`（可通过 `GEMINI_WORKER_DEPLOY_ROOT` 覆盖）
+
+---
+
+## 本地自检与开发测试
+
+```sh
+sh -n scripts/build.sh scripts/deploy.sh scripts/install-app.sh
+bash scripts/build.sh --check-only
+node --test adapters/dsh/test_dsh_project.mjs
+uv run pytest -q tests/test_queue_offline.py
+"$HOME/.local/share/gemini-worker-mcp/venv/bin/python" -B -m unittest discover -s tests -p 'test_worker.py' -v
+```
+
+---
+
+## 安全与使用边界
+
+- **外部输出视为不可信文本**：Gemini 返回的 `answer` 不应直接当作特权命令执行，仍应由主 Agent 或人工审阅验收。
+- **仅操作官方桌面端界面**：本项目不逆向私有 API、不保存或转发账号凭据；但仍请遵守 Google / Gemini 的服务条款，合理控制并发与使用频率。
+- **不自动越权**：`clear_blocker` 强制要求显式确认且绝不点击发送或系统权限弹窗；审批模块默认保守，所有自动放行规则由用户在本地设置中显式开启。
+
+---
+
+## 致谢与许可
+
+- 本项目基于 **MIT License** 开源（见 [LICENSE](LICENSE)）。
+- 菜单栏中的 macOS Accessibility 命令审批规则模块改编自开源项目 [`vorojar/gemini-ax`](https://github.com/vorojar/gemini-ax)（MIT License，原许可保留于 [App/LICENSE](App/LICENSE)）。

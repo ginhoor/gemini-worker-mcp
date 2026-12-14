@@ -1,0 +1,491 @@
+import ApplicationServices
+import ServiceManagement
+import SwiftUI
+
+struct Preferences: Equatable {
+  var chat = "carbon", level = "low", task = "carbon", folder = "", maxRunning = 3
+  var fixedHome = false
+  var folders = [String: String]()
+  static var homePath: String { FileManager.default.homeDirectoryForCurrentUser.path }
+  static func folderLabel(_ path: String) -> String {
+    path == "~" || path == homePath ? "用户主目录 · " + homePath : path
+  }
+  func folderIssue(_ path: String, alias: String, editing: String) -> String? {
+    if path.isEmpty { return "请选择文件夹。" }
+    if path == "/" { return "不能选择磁盘根目录 /，可以选择用户主目录。" }
+    if alias.isEmpty { return "请输入文件夹别名。" }
+    if alias.contains("/") || alias == "~" { return "别名不能包含斜杠，也不能是 ~。" }
+    if alias != editing && folders[alias] != nil { return "此别名已存在，请换一个名称。" }
+    return nil
+  }
+  static let models = ["hydrogen", "neon", "carbon"]
+  static func load(_ file: URL = WorkerPaths.config) throws -> Self {
+    let data = try Data(contentsOf: file)
+    guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+      let c = json["chat"] as? [String: Any], let t = json["task"] as? [String: Any],
+      let chat = c["model"] as? String, let task = t["model"] as? String,
+      (models + ["auto"]).contains(chat), models.contains(task)
+    else { throw Problem("config_error") }
+    let level = c["thinking"] as? String ?? ""
+    let limit = json["max_running"] as? Int ?? 3
+    try require(
+      (1...5).contains(limit) && ["", "low", "medium", "high"].contains(level), "config_error")
+    return Self(
+      chat: chat, level: level, task: task, folder: t["folder"] as? String ?? "", maxRunning: limit,
+      fixedHome: t["fixed_home"] as? Bool ?? false, folders: json["folders"] as? [String: String] ?? [:])
+  }
+  func save(_ original: Self, file: URL = WorkerPaths.config) throws {
+    guard try Self.load(file) == original else { throw Problem("配置已由其他程序更改，请重新打开设置。") }
+    let old = try Data(contentsOf: file)
+    var json = try JSONSerialization.jsonObject(with: old) as! [String: Any]
+    var c = json["chat"] as! [String: Any]
+    var t = json["task"] as! [String: Any]
+    c["model"] = chat
+    c["thinking"] = (level.isEmpty || chat == "auto") ? NSNull() as Any : level
+    t["model"] = task
+    t["fixed_home"] = fixedHome
+    t["folder"] = folder.isEmpty ? NSNull() as Any : folder
+    json["chat"] = c
+    json["task"] = t
+    json["folders"] = folders
+    json["max_running"] = maxRunning
+    let data = try JSONSerialization.data(
+      withJSONObject: json, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+    guard try Data(contentsOf: file) == old else { throw Problem("配置有更新，请重新打开设置。") }
+    try (data + Data([10])).write(to: file, options: .atomic)
+  }
+}
+
+struct ApprovalPreferences: Equatable {
+  var allowAll = false
+  var backgroundVisits = true
+  var autoAllowDiagnostics = true
+  var jevEnabled = false
+  var markedScripts = true
+  var jevConfigPath = ""
+
+  init(rules: ApprovalRules?, backgroundVisits: Bool) {
+    self.backgroundVisits = backgroundVisits
+    if let rules {
+      self.allowAll = rules.allowsEverything
+      self.autoAllowDiagnostics = rules.autoAllowBuiltInDiagnostics
+      self.jevEnabled = rules.jevEnabled
+      self.markedScripts = rules.markedScriptsEnabled
+      self.jevConfigPath = rules.jevConfigurationPath ?? ""
+    }
+  }
+
+  func apply(to rules: inout ApprovalRules) {
+    rules.autoAllowAllCommands = allowAll
+    rules.autoAllowBuiltInDiagnostics = autoAllowDiagnostics
+    rules.jevEnabled = jevEnabled
+    rules.autoRunMarkedScripts = markedScripts
+    let trimmed = jevConfigPath.trimmingCharacters(in: .whitespacesAndNewlines)
+    rules.jevConfigurationPath = trimmed.isEmpty ? nil : trimmed
+  }
+
+  func ruleFieldsChanged(from other: Self) -> Bool {
+    allowAll != other.allowAll
+      || autoAllowDiagnostics != other.autoAllowDiagnostics
+      || jevEnabled != other.jevEnabled
+      || markedScripts != other.markedScripts
+      || jevConfigPath != other.jevConfigPath
+  }
+}
+
+final class MenuState: ObservableObject {
+  @Published var snapshot = WorkerStatus()
+  @Published var usage: UsageSnapshot?
+  @Published var login = SMAppService.mainApp.status
+  @Published var accessibilityTrusted = AXIsProcessTrusted()
+}
+
+struct SettingsView: View {
+  @ObservedObject var state: MenuState
+  @State var config: Preferences
+  let original: Preferences
+  @State var approval: ApprovalPreferences
+  let originalApproval: ApprovalPreferences
+  let originalRules: ApprovalRules?
+  let onRulesChanged: () -> Void
+  let onOpenAccessibility: () -> Void
+  let close: () -> Void
+
+  @State private var page = 0
+  @State private var error = ""
+  @State private var editing = ""
+  @State private var alias = ""
+  @State private var path = ""
+  @State private var sheet = false
+  @State private var login: Bool
+
+  init(
+    state: MenuState,
+    saved: Preferences,
+    savedRules: ApprovalRules?,
+    backgroundVisits: Bool,
+    onRulesChanged: @escaping () -> Void,
+    onOpenAccessibility: @escaping () -> Void,
+    close: @escaping () -> Void
+  ) {
+    self.state = state
+    self.original = saved
+    self.originalRules = savedRules
+    let initialApproval = ApprovalPreferences(rules: savedRules, backgroundVisits: backgroundVisits)
+    self.originalApproval = initialApproval
+    self.onRulesChanged = onRulesChanged
+    self.onOpenAccessibility = onOpenAccessibility
+    self.close = close
+    _config = State(initialValue: saved)
+    _approval = State(initialValue: initialApproval)
+    _login = State(initialValue: state.login == .enabled || state.login == .requiresApproval)
+  }
+
+  var body: some View {
+    VStack(spacing: 0) {
+      HStack(spacing: 12) {
+        Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 42, height: 42)
+        VStack(alignment: .leading, spacing: 4) {
+          Text("Gemini Worker").font(.title2.weight(.semibold))
+          Text(
+            state.snapshot.description
+              + "  ·  \(state.snapshot.running) 项运行中，\(state.snapshot.waiting) 项排队"
+          )
+          .foregroundStyle(.secondary)
+        }
+        Spacer()
+      }.padding(.horizontal, 24).padding(.vertical, 14)
+      Picker("设置分类", selection: $page) {
+        Text("模型与任务").tag(0)
+        Text("项目文件夹").tag(1)
+        Text("授权与审批").tag(2)
+        Text("后台运行").tag(3)
+      }.labelsHidden().pickerStyle(.segmented).padding(.horizontal, 24)
+      Group {
+        if page == 0 {
+          models
+        } else if page == 1 {
+          projects
+        } else if page == 2 {
+          approvals
+        } else {
+          background
+        }
+      }.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+      Divider()
+      HStack {
+        Text(error).font(.callout).foregroundStyle(.red).lineLimit(2)
+        Spacer()
+        Button("取消") { close() }.keyboardShortcut(.cancelAction)
+        Button("保存") { save() }.keyboardShortcut(.defaultAction)
+      }.padding(.horizontal, 22).frame(height: 60)
+    }.frame(width: 600, height: 560).background(Color(nsColor: .windowBackgroundColor))
+      .sheet(isPresented: $sheet) { folderEditor }
+  }
+
+  var models: some View {
+    Form {
+      Section("对话 · Chat") {
+        Picker("默认模型", selection: $config.chat) {
+          Text("自动").tag("auto")
+          ForEach(Preferences.models, id: \.self) { Text("4 " + $0.capitalized).tag($0) }
+        }
+        Picker("思考等级", selection: $config.level) {
+          Text("跟随客户端").tag("")
+          Text("低").tag("low")
+          Text("中").tag("medium")
+          Text("高").tag("high")
+        }.pickerStyle(.segmented).disabled(config.chat == "auto")
+      }
+      Section("任务 · Task") {
+        Picker("默认模型", selection: $config.task) {
+          ForEach(Preferences.models, id: \.self) { Text("4 " + $0.capitalized).tag($0) }
+        }
+        Toggle("固定关联用户主目录", isOn: $config.fixedHome)
+        if config.fixedHome {
+          LabeledContent("Gemini 关联目录", value: Preferences.homePath)
+        } else {
+          Picker("默认文件夹", selection: $config.folder) {
+            Text("不关联").tag("")
+            ForEach(config.folders.keys.sorted(), id: \.self) { Text($0).tag($0) }
+            if !config.folder.isEmpty && config.folders[config.folder] == nil {
+              Text(config.folder).tag(config.folder)
+            }
+          }
+        }
+      }
+      Text(config.fixedHome ? "当前项目目录是工作起点，Gemini 可访问主目录下的其他项目。" : "单次派单指定的模型和文件夹优先。更改仅对新任务生效。")
+        .foregroundStyle(.secondary)
+    }.formStyle(.grouped).onChange(of: config.chat) { _, value in
+      if value == "auto" { config.level = "" }
+    }
+  }
+
+  var projects: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      HStack {
+        Text("文件夹别名").font(.headline)
+        Spacer()
+        Button {
+          if let item = config.folders.first(where: {
+            $0.value == "~" || $0.value == Preferences.homePath
+          }) {
+            edit(item.key)
+          } else {
+            editing = ""
+            alias = FileManager.default.homeDirectoryForCurrentUser.lastPathComponent
+            path = "~"
+            sheet = true
+          }
+        } label: {
+          Label("用户主目录", systemImage: "house")
+        }
+        Button {
+          edit("")
+        } label: {
+          Label("添加文件夹", systemImage: "plus")
+        }
+      }
+      List {
+        ForEach(config.folders.keys.sorted(), id: \.self) { key in
+          HStack(spacing: 10) {
+            Image(systemName: "folder.fill").font(.title2).foregroundStyle(.blue)
+            VStack(alignment: .leading, spacing: 3) {
+              Text(key + (!config.fixedHome && key == config.folder ? " · 默认" : "")).fontWeight(.medium)
+              Text(Preferences.folderLabel(config.folders[key] ?? "")).foregroundStyle(.secondary)
+                .lineLimit(1).truncationMode(.middle).help(config.folders[key] ?? "")
+            }
+            Spacer()
+            Button("编辑") { edit(key) }.buttonStyle(.borderless)
+            Button {
+              config.folders.removeValue(forKey: key)
+              if config.folder == key { config.folder = "" }
+            } label: {
+              Image(systemName: "minus.circle")
+            }.buttonStyle(.borderless).help("移除别名，不删除文件").accessibilityLabel("移除 " + key)
+          }.padding(.vertical, 5)
+        }
+      }.listStyle(.bordered).overlay {
+        if config.folders.isEmpty { Text("添加常用项目后，就可以按别名派单。").foregroundStyle(.secondary) }
+      }
+      Text("首次使用请先在 Gemini 的「任务 → 文件夹」中关联目录。移除别名不会删除文件或撤销 Gemini 的权限。")
+        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }.padding(24)
+  }
+
+  var approvals: some View {
+    let rulesMissing = originalRules == nil
+    let hasLog = FileManager.default.fileExists(atPath: LocalScriptRunner.logFile.path)
+    let displayJevPath = approval.jevConfigPath.isEmpty
+      ? (JevReview.configurationURL(at: nil).path as NSString).abbreviatingWithTildeInPath + "（默认）"
+      : (approval.jevConfigPath as NSString).abbreviatingWithTildeInPath
+    return Form {
+      if rulesMissing {
+        Section {
+          Text("当前无法读取 rules.json，自动放行已暂停。请点下方「编辑 rules.json…」修复后重新打开设置。")
+            .foregroundStyle(.red)
+        }
+      }
+      Section("自动放行") {
+        Toggle("全部自动允许（不弹窗）", isOn: $approval.allowAll)
+          .disabled(rulesMissing)
+        Text("打开后识别到的审批和 # gemini-ax:run 本机脚本一律自动允许；仅命中 reviewCommands 的命令仍弹窗人工确认。")
+          .font(.callout).foregroundStyle(.secondary)
+        Toggle("巡检后台会话（临时切换）", isOn: $approval.backgroundVisits)
+        Text("全部自动允许开启时，轮询侧栏中需要注意的会话，处理命令卡片后切回原对话。")
+          .font(.callout).foregroundStyle(.secondary)
+        Toggle("自动允许内置诊断命令", isOn: $approval.autoAllowDiagnostics)
+          .disabled(rulesMissing)
+        Toggle("自动接管 # gemini-ax:run 脚本", isOn: $approval.markedScripts)
+          .disabled(rulesMissing)
+      }
+      Section("Jev 审核") {
+        Toggle("未命中规则时由 Jev 审核", isOn: $approval.jevEnabled)
+          .disabled(rulesMissing)
+        LabeledContent("Jev 配置文件") {
+          HStack(spacing: 8) {
+            Text(displayJevPath)
+              .foregroundStyle(.secondary)
+              .lineLimit(1)
+              .truncationMode(.middle)
+              .help(displayJevPath)
+            Button("选择…") { chooseJevConfig() }
+              .disabled(rulesMissing)
+            if !approval.jevConfigPath.isEmpty {
+              Button("恢复默认") { approval.jevConfigPath = "" }
+                .disabled(rulesMissing)
+            }
+          }
+        }
+      }
+      Section("规则文件与日志") {
+        if let rules = originalRules {
+          LabeledContent("规则摘要") {
+            Text("已记住 \(rules.allowedCommands.count) 条命令 · \(rules.trustedADBHosts.count) 台 ADB 主机 · \(rules.reviewCommands.count) 条强制审核")
+              .foregroundStyle(.secondary)
+          }
+        }
+        HStack(spacing: 12) {
+          Button("编辑 rules.json…") { openRulesFile() }
+          Button("查看上次本机脚本日志…") { openLastScriptLog() }
+            .disabled(!hasLog)
+            .help(hasLog ? LocalScriptRunner.logFile.path : "暂无本机脚本执行日志")
+        }
+      }
+    }.formStyle(.grouped)
+  }
+
+  private func edit(_ key: String) {
+    editing = key
+    alias = key
+    path = config.folders[key] ?? ""
+    if key.isEmpty {
+      choose()
+      if path.isEmpty { return }
+    }
+    sheet = true
+  }
+  private func choose() {
+    let panel = NSOpenPanel()
+    panel.canChooseDirectories = true
+    panel.canChooseFiles = false
+    panel.allowsMultipleSelection = false
+    panel.prompt = "选择项目"
+    if panel.runModal() == .OK, let url = panel.url {
+      let folder = url.resolvingSymlinksInPath()
+      path = (folder.path as NSString).abbreviatingWithTildeInPath
+      if alias.isEmpty { alias = folder.lastPathComponent }
+    }
+  }
+  private func chooseJevConfig() {
+    let picker = NSOpenPanel()
+    picker.message = "请选择含 TYPESAFE_API_KEY 的 .env 文件"
+    picker.showsHiddenFiles = true
+    guard picker.runModal() == .OK, let chosen = picker.url else { return }
+    guard JevReview.apiKey(in: chosen) != nil else {
+      error = "所选文件没有可读取的 TYPESAFE_API_KEY。"
+      return
+    }
+    error = ""
+    approval.jevConfigPath = chosen.path
+  }
+  private func openRulesFile() {
+    if !NSWorkspace.shared.open(ApprovalRules.file) {
+      error = "无法打开 rules.json，请检查 " + ApprovalRules.file.path
+    }
+  }
+  private func openLastScriptLog() {
+    if FileManager.default.fileExists(atPath: LocalScriptRunner.logFile.path) {
+      if !NSWorkspace.shared.open(LocalScriptRunner.logFile) {
+        error = "无法打开本机脚本日志。"
+      }
+    } else {
+      error = "暂无本机脚本执行日志。"
+    }
+  }
+
+  var folderEditor: some View {
+    let key = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+    let issue = config.folderIssue(path, alias: key, editing: editing)
+    return VStack(alignment: .leading, spacing: 15) {
+      Text("项目文件夹").font(.headline)
+      LabeledContent("别名") {
+        TextField("文件夹别名", text: $alias).labelsHidden().textFieldStyle(.roundedBorder)
+      }
+      HStack {
+        Text(Preferences.folderLabel(path)).truncationMode(.middle).lineLimit(1).help(
+          Preferences.folderLabel(path))
+        Spacer()
+        Button("更改…") { choose() }
+      }
+      if let issue {
+        Text(issue).foregroundStyle(.red)
+      } else if path == "~" || path == Preferences.homePath {
+        Text("保存只添加别名。使用此别名派单时，Gemini 将关联整个主目录。")
+          .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+      }
+      HStack {
+        Spacer()
+        Button("取消") { sheet = false }.keyboardShortcut(.cancelAction)
+        Button("确定") {
+          if !editing.isEmpty {
+            config.folders.removeValue(forKey: editing)
+            if config.folder == editing { config.folder = key }
+          }
+          config.folders[key] = path
+          sheet = false
+        }.keyboardShortcut(.defaultAction).disabled(issue != nil)
+      }
+    }.frame(width: 370).padding(24)
+  }
+
+  var background: some View {
+    Form {
+      Section("菜单栏") {
+        Toggle("登录 Mac 时自动启动", isOn: $login)
+        if state.login == .requiresApproval {
+          Button("在系统设置中允许登录项…") { SMAppService.openSystemSettingsLoginItems() }
+        }
+        LabeledContent("当前状态", value: state.snapshot.description)
+        LabeledContent("辅助功能权限") {
+          HStack(spacing: 8) {
+            Text(state.accessibilityTrusted ? "已授权" : "未授权")
+              .foregroundStyle(state.accessibilityTrusted ? Color.secondary : Color.red)
+            if !state.accessibilityTrusted {
+              Button("打开系统设置…") { onOpenAccessibility() }
+            }
+          }
+        }
+      }
+      Section("调度") {
+        Stepper("同时运行的会话上限：\(config.maxRunning)", value: $config.maxRunning, in: 1...5)
+        LabeledContent("额度自动采样", value: "运行中每 1 分钟 · 空闲每 30 分钟")
+        Text("独立项目可以并行。同一项目和父子项目排队。未指定项目时按关联目录排队。").foregroundStyle(.secondary)
+      }
+      Section("配置文件") {
+        LabeledContent("Worker 配置") {
+          Text((WorkerPaths.config.path as NSString).abbreviatingWithTildeInPath)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .help(WorkerPaths.config.path)
+        }
+      }
+      Text("关闭窗口后 Worker 继续运行。菜单栏仅保留状态、暂停派单和待审命令处理。").foregroundStyle(.secondary)
+    }.formStyle(.grouped)
+  }
+
+  private func save() {
+    do {
+      if config != original { try config.save(original) }
+      var approvalTouched = false
+      if let originalRules, approval.ruleFieldsChanged(from: originalApproval) {
+        guard try ApprovalRules.load() == originalRules else {
+          throw Problem("授权规则已由其他程序更改，请重新打开设置。")
+        }
+        var updated = originalRules
+        approval.apply(to: &updated)
+        try updated.save()
+        approvalTouched = true
+      }
+      if approval.backgroundVisits != originalApproval.backgroundVisits {
+        Monitor.backgroundEnabled = approval.backgroundVisits
+        approvalTouched = true
+      }
+      if approvalTouched {
+        onRulesChanged()
+      }
+      let registered = state.login == .enabled || state.login == .requiresApproval
+      if registered != login {
+        if login {
+          try SMAppService.mainApp.register()
+        } else {
+          try SMAppService.mainApp.unregister()
+        }
+        state.login = SMAppService.mainApp.status
+        if state.login == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+      }
+      close()
+    } catch let e as Problem { error = e.message } catch { self.error = error.localizedDescription }
+  }
+}

@@ -1,0 +1,115 @@
+#!/bin/bash
+set -euo pipefail
+
+# Verify and install the signed Gemini Worker.app into /Applications.
+# Refuses to replace the running app while any job is starting/sending/running, and backs up the previous bundle.
+# Usage: bash scripts/install-app.sh [--bundle PATH] [--backup-dir DIR] [--data-dir DIR] [--ad-hoc]
+
+bundle="${GEMINI_WORKER_DIST_DIR:-$HOME/.local/share/gemini-worker-mcp/dist}/Gemini Worker.app"
+backup_dir="$HOME/.local/share/gemini-worker-mcp/backups"
+data_dir="${GEMINI_WORKER_DATA_DIR:-$HOME/Library/Application Support/Gemini Desktop Worker}"
+target="/Applications/Gemini Worker.app"
+ad_hoc=0
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --bundle)
+            bundle="$2"
+            shift 2
+            ;;
+        --backup-dir)
+            backup_dir="$2"
+            shift 2
+            ;;
+        --data-dir)
+            data_dir="$2"
+            shift 2
+            ;;
+        --ad-hoc)
+            ad_hoc=1
+            shift
+            ;;
+        *)
+            echo "Usage: $0 [--bundle PATH] [--backup-dir DIR] [--data-dir DIR] [--ad-hoc]" >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [[ ! -d "$bundle" ]]; then
+    echo "Built bundle not found: $bundle (run scripts/build.sh first)" >&2
+    exit 1
+fi
+
+if [[ "$ad_hoc" -eq 1 ]]; then
+    codesign --verify --strict "$bundle"
+else
+    codesign --verify --strict --deep "$bundle"
+    if codesign -dv "$bundle" 2>&1 | grep -q "Signature=adhoc"; then
+        echo "Bundle is ad-hoc signed; re-run with --ad-hoc if intended, or sign with a local certificate via scripts/build.sh." >&2
+        exit 1
+    fi
+fi
+
+# Check in-flight jobs: never interrupt starting / sending / running turns.
+db_path="$data_dir/queue.sqlite"
+if [[ -f "$db_path" ]]; then
+    busy_count=$(/usr/bin/python3 - "$db_path" <<'PY'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1], timeout=5)
+try:
+    row = conn.execute(
+        "SELECT COUNT(*) FROM jobs WHERE state IN ('starting', 'sending', 'running')"
+    ).fetchone()
+    print(row[0] if row else 0)
+finally:
+    conn.close()
+PY
+)
+    if [[ "$busy_count" != "0" ]]; then
+        echo "Refusing to replace app: $busy_count active job(s) in starting/sending/running state." >&2
+        exit 1
+    fi
+fi
+
+# Stop ONLY exact-path /Applications/Gemini Worker.app processes (never killall or fuzzy matching).
+exec_path="$target/Contents/MacOS/GeminiWorker"
+pids=$(ps -axo pid=,command= | awk -v exe="$exec_path" '{p=$1; $1=""; sub(/^[ \t]+/, ""); if ($0 == exe || index($0, exe " ") == 1) print p}')
+if [[ -n "$pids" ]]; then
+    for pid in $pids; do
+        kill -TERM "$pid" 2>/dev/null || true
+    done
+    for _ in $(seq 1 40); do
+        still=""
+        for pid in $pids; do
+            if kill -0 "$pid" 2>/dev/null; then
+                still="$still $pid"
+            fi
+        done
+        if [[ -z "$still" ]]; then
+            break
+        fi
+        sleep 0.2
+    done
+    for pid in $pids; do
+        if kill -0 "$pid" 2>/dev/null; then
+            echo "Existing GeminiWorker PID $pid did not exit cleanly." >&2
+            exit 1
+        fi
+    done
+fi
+
+if [[ -d "$target" ]]; then
+    stamp=$(date +%Y%m%d-%H%M%S)
+    mkdir -p "$backup_dir"
+    backup_path="$backup_dir/pre-install-$stamp"
+    mkdir -p "$backup_path"
+    mv "$target" "$backup_path/Gemini Worker.app"
+    echo "Backed up existing app -> $backup_path/Gemini Worker.app"
+fi
+
+cp -R "$bundle" "$target"
+codesign --verify --strict "$target"
+/usr/bin/open -g "$target"
+
+echo "Installed and launched: $target"

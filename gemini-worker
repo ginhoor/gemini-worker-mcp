@@ -1,0 +1,14 @@
+#!/bin/zsh
+set -eu
+worker_dir=${0:A:h}
+if [[ -n "${GEMINI_WORKER_PYTHON:-}" ]]; then
+  python_bin=$GEMINI_WORKER_PYTHON
+elif [[ -x "$worker_dir/.venv/bin/python" ]]; then
+  python_bin="$worker_dir/.venv/bin/python"
+elif [[ -x "${worker_dir:h:h}/venv/bin/python" ]]; then
+  python_bin="${worker_dir:h:h}/venv/bin/python"
+else
+  print -u2 "Gemini Worker Python venv not found. Run scripts/deploy.sh or set GEMINI_WORKER_PYTHON."
+  exit 1
+fi
+exec "$python_bin" -I -B "$worker_dir/worker.py" "$@"

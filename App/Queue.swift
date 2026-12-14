@@ -1,0 +1,815 @@
+import AppKit
+import SQLite3
+
+struct WorkerPaths {
+  static let data: URL = {
+    if let custom = ProcessInfo.processInfo.environment["GEMINI_WORKER_DATA_DIR"], !custom.isEmpty {
+      return URL(fileURLWithPath: (custom as NSString).expandingTildeInPath, isDirectory: true)
+    }
+    return FileManager.default.homeDirectoryForCurrentUser
+      .appendingPathComponent("Library/Application Support/Gemini Desktop Worker", isDirectory: true)
+  }()
+  static let config: URL = {
+    if let custom = ProcessInfo.processInfo.environment["GEMINI_WORKER_CONFIG"], !custom.isEmpty {
+      return URL(fileURLWithPath: (custom as NSString).expandingTildeInPath)
+    }
+    return data.appendingPathComponent("settings.json")
+  }()
+  static var paused: URL { data.appendingPathComponent("paused") }
+  static var probe: URL { data.appendingPathComponent("probe") }
+  static var ready: URL { data.appendingPathComponent("ready.json") }
+  static var usage: URL { data.appendingPathComponent("usage.json") }
+  static func cancel(_ id: String) -> URL { data.appendingPathComponent(id + ".cancel") }
+}
+
+private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+typealias Record = [String: String]
+
+final class Jobs {
+  private var db: OpaquePointer?
+  init(_ url: URL) throws {
+    guard
+      sqlite3_open_v2(
+        url.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil)
+        == SQLITE_OK
+    else { throw Problem("db_open") }
+    sqlite3_busy_timeout(db, 3000)
+    try query(
+      """
+      CREATE TABLE IF NOT EXISTS jobs (
+      id TEXT PRIMARY KEY, created REAL, changed REAL, state TEXT, request TEXT,
+      conversation TEXT, answer TEXT, error TEXT, parent TEXT UNIQUE, restored INTEGER,
+      dedup TEXT UNIQUE)
+      """)
+    try query("CREATE INDEX IF NOT EXISTS worker_state ON jobs(state)")
+    try query(
+      "CREATE TABLE IF NOT EXISTS recovery (id TEXT PRIMARY KEY, requested REAL, error TEXT, allow_switch INTEGER)")
+    _ = try? query("ALTER TABLE recovery ADD COLUMN allow_switch INTEGER")
+    try query(
+      "CREATE TABLE IF NOT EXISTS maintenance (id TEXT PRIMARY KEY, op TEXT, requested REAL, done REAL, result TEXT, error TEXT)")
+  }
+  deinit { sqlite3_close(db) }
+  var changes: Int32 { sqlite3_changes(db) }
+  @discardableResult
+  func query(_ sql: String, _ params: [String?] = []) throws -> [Record] {
+    var stmt: OpaquePointer?
+    guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+      throw Problem("db_prepare")
+    }
+    defer { sqlite3_finalize(stmt) }
+    for (i, p) in params.enumerated() {
+      let code =
+        p.map { sqlite3_bind_text(stmt, Int32(i + 1), $0, -1, transient) }
+        ?? sqlite3_bind_null(stmt, Int32(i + 1))
+      try require(code == SQLITE_OK, "db_binding")
+    }
+    var result = [Record]()
+    while true {
+      let rc = sqlite3_step(stmt)
+      if rc == SQLITE_DONE { return result }
+      try require(rc == SQLITE_ROW, "db_step")
+      var dict = Record()
+      for col in 0..<sqlite3_column_count(stmt) {
+        if let ptr = sqlite3_column_text(stmt, col) {
+          dict[String(cString: sqlite3_column_name(stmt, col))] = String(cString: ptr)
+        }
+      }
+      result.append(dict)
+    }
+  }
+
+  func bootstrap() throws {
+    // A crash between AXPress and acknowledgement must never replay a send.
+    try query(
+      "UPDATE jobs SET state='unconfirmed', error='runner_interrupted_check_gemini',changed=? WHERE state IN ('starting','sending')",
+      [stamp])
+    try expireStaleQueued()
+  }
+  func expireStaleQueued(maxAge: TimeInterval = 3600) throws {
+    try query(
+      "UPDATE jobs SET state='error', error='queue_expired',changed=?,parent=NULL WHERE state='queued' AND created<?",
+      [stamp, String(Date().timeIntervalSince1970 - maxAge)])
+  }
+  func claim(_ id: String) throws -> Bool {
+    try query(
+      "UPDATE jobs SET state='starting', changed=? WHERE id=? AND state='queued'", [stamp, id])
+    return changes == 1
+  }
+  func finish(_ id: String, _ state: String, error: String? = nil, answer: String? = nil) throws {
+    try query(
+      """
+      UPDATE jobs SET state=?,changed=?,answer=?,error=?,parent=CASE
+      WHEN state='starting' AND ? IN ('error','canceled') THEN NULL ELSE parent END WHERE id=?
+      """, [state, stamp, answer, error, state, id])
+    try? FileManager.default.removeItem(at: WorkerPaths.cancel(id))
+  }
+}
+private var stamp: String { String(Date().timeIntervalSince1970) }
+
+struct WorkerStatus {
+  var state = "starting"
+  var running = 0, waiting = 0, limit = 3
+  var description: String {
+    switch state {
+    case "ready": return "已就绪"
+    case "busy": return "运行中"
+    case "paused": return "已暂停派单"
+    case "off": return "未启动"
+    case "open_gemini": return "等待 Gemini 启动"
+    case "accessibility_required": return "需要辅助功能权限"
+    case "draft_present", "existing_attachment", "busy_or_draft": return "等待输入框空闲"
+    case "user_interacting": return "等待用户操作结束"
+    case "open_sidebar", "open_full_window": return "请展开 Gemini 边栏"
+    case "dialog_or_minimized", "menu_or_dialog_open": return "请检查 Gemini 窗口"
+    case "need_one_gemini_window": return "请保留一个 Gemini 主窗口"
+    case "config_error": return "请检查 Worker 设置"
+    case "starting": return "正在启动"
+    default: return "需要检查 · " + state
+    }
+  }
+}
+
+func overlap(_ a: String?, _ b: String?) -> Bool {
+  guard let a, let b else { return false }
+  let left = a.lowercased() + "/"
+  let right = b.lowercased() + "/"
+  return left.hasPrefix(right) || right.hasPrefix(left)
+}
+
+func validateTaskPaths(_ r: Request) throws {
+  for path in [r.folder, r.project].compactMap({ $0 }) {
+    let url = URL(fileURLWithPath: path)
+    try require(
+      path != "/" && url.resolvingSymlinksInPath().path == path
+        && (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+      "folder_or_project_moved_or_missing")
+  }
+  if let project = r.project {
+    guard let folder = r.folder else { throw Problem("project_requires_folder") }
+    try require(project == folder || project.hasPrefix(folder + "/"), "project_outside_folder")
+  }
+}
+
+final class DesktopQueue {
+  static let shared = DispatchQueue(
+    label: "GeminiWorker.desktop", qos: .userInitiated, autoreleaseFrequency: .workItem)
+  static var ownership: Int32 = -1
+  static func takeOwnership() -> Bool {
+    do {
+      try FileManager.default.createDirectory(
+        at: WorkerPaths.data, withIntermediateDirectories: true,
+        attributes: [.posixPermissions: 0o700])
+    } catch { return false }
+    let fd = Darwin.open(
+      WorkerPaths.data.appendingPathComponent("runner.lock").path, O_CREAT | O_RDWR | O_CLOEXEC,
+      0o600)
+    guard fd >= 0, flock(fd, LOCK_EX | LOCK_NB) == 0 else { return false }
+    ownership = fd
+    return true
+  }
+  private var db: Jobs?
+  private var timer: DispatchSourceTimer?
+  private var nextPoll = [String: Double]()
+  private var lastActivity = [String: Double]()
+  private var lastActivityWall = [String: Double]()
+  private var lastFingerprint = [String: UInt64]()
+  private var lastProbe = -100.0
+  private var lastUsageRefresh = -1e9
+  private var lastUsageAttempt = -1e9
+  private var latestUsage: UsageSnapshot?
+  private var snapshot = WorkerStatus()
+  private var lastStatus = [String: Any]()
+  var onStatus: ((WorkerStatus) -> Void)?
+  var onUsage: ((UsageSnapshot) -> Void)?
+
+  static let activeUsageInterval: Double = 60
+  static let idleUsageInterval: Double = 1800
+
+  func start() {
+    if let data = try? Data(contentsOf: WorkerPaths.usage),
+      let cached = try? JSONDecoder().decode(UsageSnapshot.self, from: data)
+    {
+      latestUsage = cached
+      let age = max(0, Date().timeIntervalSince1970 - cached.fetched_at)
+      lastUsageRefresh = now - age
+      DispatchQueue.main.async { [weak self] in self?.onUsage?(cached) }
+    }
+    let t = DispatchSource.makeTimerSource(queue: Self.shared)
+    timer = t
+    t.schedule(deadline: .now(), repeating: 0.65, leeway: .milliseconds(150))
+    t.setEventHandler { [weak self] in self?.tick() }
+    t.resume()
+  }
+
+  private func tick() {
+    let fm = FileManager.default
+    let probe = fm.fileExists(atPath: WorkerPaths.probe.path)
+    if probe { try? fm.removeItem(at: WorkerPaths.probe) }
+    let paused = fm.fileExists(atPath: WorkerPaths.paused.path)
+    var snap = snapshot
+    var info = lastStatus
+    do {
+      if db == nil {
+        let jobs = try Jobs(WorkerPaths.data.appendingPathComponent("queue.sqlite"))
+        try jobs.bootstrap()
+        db = jobs
+      }
+      guard let jobs = db else { return }
+      try jobs.expireStaleQueued()
+      let active = try jobs.query(
+        "SELECT id,changed,conversation,request FROM jobs WHERE state='running' ORDER BY changed")
+      let waiting = try jobs.query(
+        "SELECT id,request FROM jobs WHERE state='queued' ORDER BY rowid")
+      let retry = try jobs.query(
+        "SELECT j.id,j.state,j.request,j.conversation,r.allow_switch FROM recovery r JOIN jobs j ON j.id=r.id WHERE r.error IS NULL AND j.state IN ('unconfirmed','done') LIMIT 1"
+      ).first
+      let maint = try jobs.query(
+        "SELECT id,op FROM maintenance WHERE done IS NULL ORDER BY requested LIMIT 1"
+      ).first
+      snap.running = active.count
+      snap.waiting = waiting.count
+      let limit = (try? Preferences.load().maxRunning)
+      snap.limit = limit ?? 1
+      let isBusyForUsage = !active.isEmpty || !waiting.isEmpty
+      let usageInterval = isBusyForUsage ? Self.activeUsageInterval : Self.idleUsageInterval
+      let usageDue =
+        !paused && retry == nil && maint == nil
+        && (now - lastUsageRefresh >= usageInterval)
+        && (now - lastUsageAttempt >= 60)
+      if !probe && active.isEmpty && waiting.isEmpty && retry == nil && maint == nil && !usageDue
+        && now - lastProbe < 5
+        && snap.running == snapshot.running && snap.waiting == snapshot.waiting
+        && snap.limit == snapshot.limit && paused == (snapshot.state == "paused")
+      {
+        return
+      }
+      lastProbe = now
+      info = [:]
+      let app = try checkAX()
+      if let maint {
+        try handleMaintenance(
+          jobs, app, maint, active: active, waiting: waiting, paused: paused, limit: limit)
+      }
+      let screen = try Screen(app)
+      info["model"] = modelName(screen.selector?.label ?? "") ?? "unknown"
+      info["mode"] = screen.mode ?? "conversation"
+      snap.state = paused ? "paused" : (active.isEmpty ? "ready" : "busy")
+      if let retry {
+        try recover(jobs, app, retry, active: active)
+      } else {
+        if active.isEmpty { try screen.idle() }
+        if limit == nil { snap.state = "config_error" }
+        if !probe && maint == nil {
+          try schedule(jobs, app, screen, active, waiting, paused ? 0 : (limit ?? 0))
+          if usageDue {
+            attemptAutoUsageRefresh(
+              app,
+              mode: isBusyForUsage ? "active" : "idle",
+              intervalSeconds: Int(usageInterval)
+            )
+          }
+        }
+      }
+    } catch let e as Problem { snap.state = e.message } catch { snap.state = "worker_error" }
+    if paused { snap.state = "paused" }
+    let latestActive = (try? db?.query("SELECT id,changed FROM jobs WHERE state='running'")) ?? []
+    writeReadySnapshot(snap: snap, baseInfo: info, active: latestActive)
+  }
+
+  private func writeReadySnapshot(
+    snap: WorkerStatus,
+    baseInfo: [String: Any],
+    active: [Record]
+  ) {
+    var info = baseInfo
+    snapshot = snap
+    lastStatus = info
+    info["state"] = snap.state
+    info["running"] = snap.running
+    info["queued"] = snap.waiting
+    info["max_running"] = snap.limit
+    info["pid"] = ProcessInfo.processInfo.processIdentifier
+    info["version"] = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
+    var activeTelemetry = [String: [String: Any]]()
+    for job in active {
+      guard let id = job["id"] else { continue }
+      let activityUptime = lastActivity[id] ?? now
+      let idleSec = max(0, Int(now - activityUptime))
+      let wallTs = lastActivityWall[id] ?? (Double(job["changed"] ?? "") ?? Date().timeIntervalSince1970)
+      activeTelemetry[id] = [
+        "idle_s": idleSec,
+        "last_activity_at": wallTs,
+      ]
+    }
+    if !activeTelemetry.isEmpty {
+      info["active_jobs"] = activeTelemetry
+    }
+    if let usage = latestUsage {
+      info["usage_summary"] = usage.summary
+      info["usage_fetched_at"] = usage.fetched_at
+    }
+    if let data = try? JSONSerialization.data(withJSONObject: info) {
+      try? data.write(to: WorkerPaths.ready, options: .atomic)
+    }
+    let status = snap
+    DispatchQueue.main.async { [weak self] in self?.onStatus?(status) }
+  }
+
+  private func request(_ job: Record) throws -> Request {
+    var r = try JSONDecoder().decode(Request.self, from: Data((job["request"] ?? "").utf8))
+    r.cancelFile = WorkerPaths.cancel(try need(job["id"], "invalid_job")).path
+    return r
+  }
+
+  private func schedule(
+    _ jobs: Jobs, _ app: AX, _ screen: Screen, _ active: [Record], _ waiting: [Record],
+    _ capacity: Int
+  ) throws {
+    let activeIDs = Set(active.compactMap { $0["id"] })
+    nextPoll = nextPoll.filter { activeIDs.contains($0.key) }
+    lastActivity = lastActivity.filter { activeIDs.contains($0.key) }
+    lastActivityWall = lastActivityWall.filter { activeIDs.contains($0.key) }
+    lastFingerprint = lastFingerprint.filter { activeIDs.contains($0.key) }
+    let running = try active.map { try request($0) }
+    let managedRunning = Set(active.compactMap { $0["conversation"] })
+    let hasStop = screen.button("stop_button") != nil
+    let leavingManagedRunning = hasStop && managedRunning.contains(screen.current)
+    let canLeaveCurrent = canLeaveActiveScreen(
+      current: screen.current,
+      hasStopButton: hasStop,
+      managedRunningConversations: managedRunning
+    )
+    if active.count < capacity && !waiting.isEmpty && canLeaveCurrent {
+      for job in waiting {
+        let r = try request(job)
+        if running.contains(where: { overlap($0.workScope, r.workScope) }) { continue }
+        if let cid = r.conversation, active.contains(where: { $0["conversation"] == cid }) {
+          continue
+        }
+        try screen.idle(leavingRunning: leavingManagedRunning)
+        try require(canDrive(app), "user_interacting")
+        try launch(jobs, app, screen, job, r, leavingRunning: leavingManagedRunning)
+        return
+      }
+    }
+    let due = active.filter { (nextPoll[$0["id"] ?? ""] ?? 0) <= now }.min {
+      (nextPoll[$0["id"] ?? ""] ?? 0) < (nextPoll[$1["id"] ?? ""] ?? 0)
+    }
+    guard let job = due, let id = job["id"], let cid = job["conversation"] else { return }
+    let r = try request(job)
+    nextPoll[id] = now + 4
+    let stallTimeout = Double(r.timeout ?? 600)
+    let activityStart = lastActivity[id] ?? now
+    if lastActivity[id] == nil {
+      lastActivity[id] = activityStart
+      lastActivityWall[id] = Date().timeIntervalSince1970
+    }
+    let idleSeconds = now - activityStart
+    let stallCandidate = shouldStopForStall(
+      idleSeconds: idleSeconds, timeoutSeconds: stallTimeout, progressed: false)
+    do {
+      switch try inspectTurn(
+        app,
+        r,
+        cid,
+        managedRunningConversations: managedRunning,
+        previousFingerprint: lastFingerprint[id],
+        stopIfStalled: stallCandidate
+      ) {
+      case .complete(let text):
+        lastActivity.removeValue(forKey: id)
+        lastActivityWall.removeValue(forKey: id)
+        lastFingerprint.removeValue(forKey: id)
+        try jobs.finish(id, "done", answer: text)
+      case .canceled:
+        lastActivity.removeValue(forKey: id)
+        lastActivityWall.removeValue(forKey: id)
+        lastFingerprint.removeValue(forKey: id)
+        try jobs.finish(id, "canceled")
+      case .stalledStopped:
+        lastActivity.removeValue(forKey: id)
+        lastActivityWall.removeValue(forKey: id)
+        lastFingerprint.removeValue(forKey: id)
+        try jobs.finish(id, "error", error: "stalled_timeout")
+      case .waiting(let fp, _):
+        if let fp, lastFingerprint[id] != fp {
+          lastFingerprint[id] = fp
+          lastActivity[id] = now
+          lastActivityWall[id] = Date().timeIntervalSince1970
+        }
+      }
+    } catch let e as Problem {
+      if e.message == "gemini_server_error" {
+        lastActivity.removeValue(forKey: id)
+        lastActivityWall.removeValue(forKey: id)
+        lastFingerprint.removeValue(forKey: id)
+        try jobs.finish(id, "error", error: e.message)
+      } else if [
+        "conversation_modified",
+        "gemini_failed_turn",
+        "stop_unconfirmed",
+        "stalled_timeout_stop_unconfirmed",
+        "stalled_timeout_check_gemini",
+        "response_not_text",
+      ].contains(e.message)
+      {
+        lastActivity.removeValue(forKey: id)
+        lastActivityWall.removeValue(forKey: id)
+        lastFingerprint.removeValue(forKey: id)
+        try jobs.finish(id, "unconfirmed", error: e.message)
+      } else {
+        throw e
+      }
+    }
+  }
+
+  private func launch(
+    _ jobs: Jobs, _ app: AX, _ screen: Screen, _ job: Record, _ r: Request,
+    leavingRunning: Bool = false
+  ) throws
+  {
+    guard let id = job["id"], try jobs.claim(id) else { return }
+    var pressed = false
+    do {
+      try validateTaskPaths(r)
+      if r.conversation == nil, r.folder != nil, try Preferences.load().fixedHome {
+        try require(
+          r.folder == FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath().path,
+          "reload_mcp_client_for_fixed_home")
+      }
+      let cid = try dispatchTurn(r, app, screen, leavingRunning: leavingRunning) {
+        try require(!canceled(r), "canceled_before_send")
+        try jobs.query(
+          "UPDATE jobs SET state='sending',changed=? WHERE id=? AND state='starting'", [stamp, id])
+        try require(jobs.changes == 1, "job_changed")
+        pressed = true
+      }
+      try jobs.query(
+        "UPDATE jobs SET state='running',changed=?,conversation=? WHERE id=?", [stamp, cid, id])
+      nextPoll[id] = now + 3
+      lastActivity[id] = now
+      lastActivityWall[id] = Date().timeIntervalSince1970
+      lastFingerprint.removeValue(forKey: id)
+      let restored = restore(app, cid, screen.current)
+      try jobs.query("UPDATE jobs SET restored=? WHERE id=?", [restored ? "1" : "0", id])
+    } catch {
+      let code = (error as? Problem)?.message ?? "worker_error"
+      try jobs.finish(
+        id, pressed ? "unconfirmed" : (code == "canceled_before_send" ? "canceled" : "error"),
+        error: code)
+    }
+  }
+
+  private func persistUsage(_ usage: UsageSnapshot) throws {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+    var data = try encoder.encode(usage)
+    data.append(0x0A)
+    try data.write(to: WorkerPaths.usage, options: .atomic)
+    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: WorkerPaths.usage.path)
+    latestUsage = usage
+    lastUsageRefresh = now
+    lastUsageAttempt = now
+    DispatchQueue.main.async { [weak self] in self?.onUsage?(usage) }
+  }
+
+  private func attemptAutoUsageRefresh(_ app: AX, mode: String, intervalSeconds: Int) {
+    lastUsageAttempt = now
+    do {
+      let usage = try readUsageLimits(app, mode: mode, intervalSeconds: intervalSeconds)
+      try persistUsage(usage)
+    } catch {
+      // Preserve last successful usage.json; retry after next backoff/interval.
+    }
+  }
+
+  private func handleMaintenance(
+    _ jobs: Jobs, _ app: AX, _ item: Record, active: [Record], waiting: [Record],
+    paused: Bool, limit: Int?
+  ) throws {
+    guard let id = item["id"], let op = item["op"] else { return }
+    do {
+      if op == "clear_composer" {
+        let report = try clearComposer(app)
+        // Refresh ready.json BEFORE marking maintenance done so callers immediately see post-clear state.
+        var postSnap = WorkerStatus(
+          state: paused ? "paused" : (active.isEmpty ? "ready" : "busy"),
+          running: active.count,
+          waiting: waiting.count,
+          limit: limit ?? 1
+        )
+        var postInfo: [String: Any] = [:]
+        do {
+          let postScreen = try Screen(app)
+          postInfo["model"] = modelName(postScreen.selector?.label ?? "") ?? "unknown"
+          postInfo["mode"] = postScreen.mode ?? "conversation"
+          if active.isEmpty { try postScreen.idle() }
+          if limit == nil { postSnap.state = "config_error" }
+        } catch let e as Problem {
+          postSnap.state = e.message
+        } catch {
+          postSnap.state = "worker_error"
+        }
+        if paused { postSnap.state = "paused" }
+        writeReadySnapshot(snap: postSnap, baseInfo: postInfo, active: active)
+        let payload = String(decoding: try JSONEncoder().encode(report), as: UTF8.self)
+        try jobs.query(
+          "UPDATE maintenance SET done=?,result=?,error=NULL WHERE id=?",
+          [stamp, payload, id])
+      } else if op == "refresh_usage" {
+        let isBusy = !active.isEmpty || !waiting.isEmpty
+        let interval = Int(isBusy ? Self.activeUsageInterval : Self.idleUsageInterval)
+        lastUsageAttempt = now
+        let usage = try readUsageLimits(app, mode: "manual", intervalSeconds: interval)
+        try persistUsage(usage)
+        let payload = String(decoding: try JSONEncoder().encode(usage), as: UTF8.self)
+        try jobs.query(
+          "UPDATE maintenance SET done=?,result=?,error=NULL WHERE id=?",
+          [stamp, payload, id])
+      } else {
+        throw Problem("unsupported_maintenance_op")
+      }
+    } catch {
+      try jobs.query(
+        "UPDATE maintenance SET done=?,error=? WHERE id=?",
+        [stamp, (error as? Problem)?.message ?? "\(op)_failed", id])
+    }
+  }
+
+  private func recover(_ jobs: Jobs, _ app: AX, _ job: Record, active: [Record]) throws {
+    guard let id = job["id"], let cid = job["conversation"] else { return }
+    do {
+      let allowFollowing = job["state"] == "done"
+      let allowSwitch = (job["allow_switch"] ?? "1") != "0"
+      let managedRunning = Set(active.compactMap { $0["conversation"] })
+      guard case .complete(let text) = try inspectTurn(
+        app,
+        request(job),
+        cid,
+        currentOnly: !allowSwitch,
+        allowFollowingTurns: allowFollowing,
+        managedRunningConversations: managedRunning
+      ) else { throw Problem("no_complete_answer") }
+      try jobs.finish(id, "done", answer: text)
+      try jobs.query("DELETE FROM recovery WHERE id=?", [id])
+    } catch {
+      try jobs.query(
+        "UPDATE recovery SET error=? WHERE id=?",
+        [(error as? Problem)?.message ?? "recovery_failed", id])
+    }
+  }
+}
+
+func checkQueue() throws {
+  let dir = FileManager.default.temporaryDirectory.appendingPathComponent(
+    "worker-check-" + UUID().uuidString)
+  try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+  defer { try? FileManager.default.removeItem(at: dir) }
+  let db = try Jobs(dir.appendingPathComponent("queue"))
+  for state in ["queued", "sending", "running"] {
+    try db.query(
+      "INSERT INTO jobs(id,state,changed,created) VALUES(?,?,?,?)", [state, state, stamp, stamp])
+  }
+  try db.bootstrap()
+  let rows = try db.query("SELECT id,state FROM jobs ORDER BY rowid")
+  precondition(rows.map { $0["state"]! } == ["queued", "unconfirmed", "running"])
+  let one = try db.claim("queued")
+  let two = try db.claim("queued")
+  precondition(one && !two && overlap("/dir", "/dir/nested") && !overlap("/dir", "/dir-other"))
+  let staleTime = String(Date().timeIntervalSince1970 - 3700)
+  try db.query(
+    "INSERT INTO jobs(id,state,changed,created) VALUES(?,?,?,?)",
+    ["stale-queued", "queued", staleTime, staleTime])
+  try db.query(
+    "INSERT INTO jobs(id,state,changed,created) VALUES(?,?,?,?)",
+    ["fresh-queued", "queued", stamp, stamp])
+  try db.expireStaleQueued()
+  let expiredRow = try db.query("SELECT state,error FROM jobs WHERE id='stale-queued'").first
+  let freshRow = try db.query("SELECT state FROM jobs WHERE id='fresh-queued'").first
+  precondition(expiredRow?["state"] == "error" && expiredRow?["error"] == "queue_expired")
+  precondition(freshRow?["state"] == "queued")
+  try db.query(
+    "INSERT INTO maintenance(id,op,requested) VALUES(?,?,?)",
+    ["maint-1", "clear_composer", stamp])
+  let pendingMaint = try db.query("SELECT id,op FROM maintenance WHERE done IS NULL")
+  precondition(pendingMaint.count == 1 && pendingMaint[0]["op"] == "clear_composer")
+  let parsedUsage = try parseUsageSnapshot(
+    texts: [
+      "更新时间：刚刚",
+      "当前用量",
+      "已使用 4%",
+      "重置时间：11:23",
+      "每周限额",
+      "已使用 9%",
+      "重置时间：12月 1708:23",
+      "剩余点数：0",
+    ],
+    mode: "active",
+    intervalSeconds: 60
+  )
+  precondition(parsedUsage.items.count == 2)
+  precondition(parsedUsage.items[0].window == "5h" && parsedUsage.items[0].percent_used == 4 && parsedUsage.items[0].percent_remaining == 96)
+  precondition(parsedUsage.items[1].window == "weekly" && parsedUsage.items[1].percent_used == 9 && parsedUsage.items[1].percent_remaining == 91)
+  precondition(parsedUsage.credits_remaining == 0 && parsedUsage.summary == "当前(5h) 4% · 每周 9%")
+  let samePercentTexts = deduplicateAdjacentUsageTexts([
+    "更新时间：刚刚",
+    "更新时间：刚刚",
+    "当前用量",
+    "已使用 10%",
+    "重置时间：16:23",
+    "每周限额",
+    "已使用 10%",
+    "重置时间：12月 1708:23",
+    "剩余点数：0",
+  ])
+  let parsedSamePercent = try parseUsageSnapshot(
+    texts: samePercentTexts, mode: "active", intervalSeconds: 60)
+  precondition(parsedSamePercent.items.count == 2)
+  precondition(parsedSamePercent.items[0].window == "5h" && parsedSamePercent.items[0].percent_used == 10)
+  precondition(parsedSamePercent.items[1].window == "weekly" && parsedSamePercent.items[1].percent_used == 10)
+  precondition(parsedSamePercent.summary == "当前(5h) 10% · 每周 10%")
+  let streamingTableOnly = [
+    AnswerNode(role: "AXStaticText", id: "", label: "", text: "Chapter 1"),
+    AnswerNode(role: "AXButton", id: "copy-button", label: "复制表格", text: ""),
+    AnswerNode(role: "AXStaticText", id: "", label: "", text: "Chapter 2 still streaming"),
+  ]
+  precondition(extractAnswerText(from: streamingTableOnly) == nil)
+  let completedWithTables = streamingTableOnly + [
+    AnswerNode(role: "AXButton", id: "copy-button", label: "Copy table", text: ""),
+    AnswerNode(role: "AXStaticText", id: "", label: "", text: "Chapter 3–6 final"),
+    AnswerNode(role: "AXButton", id: "thumb-up-unselected", label: "Good response", text: ""),
+    AnswerNode(role: "AXButton", id: "copy-button", label: "Copy response", text: ""),
+    AnswerNode(role: "AXStaticText", id: "", label: "", text: "Trailing footer ignored"),
+  ]
+  let extracted = extractAnswerText(from: completedWithTables)
+  precondition(extracted == "Chapter 1\nChapter 2 still streaming\nChapter 3–6 final")
+  precondition(
+    isPromptBoundaryRow([
+      AnswerNode(role: "AXHeading", id: "userMessage.expandButton-userMessage.expandButton", label: "Next prompt", text: "")
+    ])
+  )
+  precondition(!isPromptBoundaryRow(completedWithTables))
+  let testPB = NSPasteboard(name: NSPasteboard.Name("GeminiWorkerCheck.\(UUID().uuidString)"))
+  testPB.clearContents()
+  testPB.setString("user-original-clip", forType: .string)
+  let snap = PasteboardSnapshot.capture(testPB)
+  testPB.clearContents()
+  testPB.setString("copied-markdown", forType: .string)
+  let afterCopyCount = testPB.changeCount
+  precondition(snap.restore(ifChangeCountEquals: afterCopyCount, to: testPB))
+  precondition(testPB.string(forType: .string) == "user-original-clip")
+  // If user copied something else meanwhile, restore must NOT overwrite it.
+  testPB.clearContents()
+  testPB.setString("user-new-clip", forType: .string)
+  precondition(!snap.restore(ifChangeCountEquals: afterCopyCount, to: testPB))
+  precondition(testPB.string(forType: .string) == "user-new-clip")
+  testPB.releaseGlobally()
+  let file = dir.appendingPathComponent("config.json")
+  try Data(
+    #"{"chat":{"model":"neon","thinking":"low"},"task":{"model":"carbon","folder":null},"folders":{},"future":1}"#
+      .utf8
+  ).write(to: file)
+  let prefs = try Preferences.load(file)
+  let home = FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath().path
+  precondition(prefs.folderIssue("~", alias: "example", editing: "") == nil)
+  precondition(prefs.folderIssue("/", alias: "example", editing: "") != nil)
+  precondition(prefs.folderIssue("~", alias: "bad/name", editing: "") != nil)
+  precondition(connectedFolderPath("~") == home && connectedFolderPath(home) == home)
+  precondition(connectedFolderPath("~/") == home && connectedFolderPath("/") == nil)
+  precondition(connectedFolderPath("example") == nil && overlap(home, home + "/Workspace"))
+  var next = prefs
+  next.level = "high"
+  next.maxRunning = 2
+  next.folders = ["test": "~"]
+  next.folder = "test"
+  next.fixedHome = true
+  try next.save(prefs, file: file)
+  let saved = try Preferences.load(file)
+  precondition(saved == next)
+  let retained = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
+  precondition(retained["future"] as? Int == 1)
+  let root = dir.resolvingSymlinksInPath()
+  let first = root.appendingPathComponent("first"), second = root.appendingPathComponent("second")
+  try FileManager.default.createDirectory(at: first, withIntermediateDirectories: false)
+  try FileManager.default.createDirectory(at: second, withIntermediateDirectories: false)
+  let a = Request(op: "submit", folder: root.path, project: first.path)
+  let b = Request(op: "submit", folder: root.path, project: second.path)
+  try validateTaskPaths(a)
+  try validateTaskPaths(b)
+  precondition(!overlap(a.workScope, b.workScope))
+  precondition(overlap(a.workScope, first.path + "/nested"))
+  precondition(overlap(a.workScope, Request(op: "submit", folder: root.path).workScope))
+  let managedSet: Set<String> = ["sidebar.conversation.c_worker1"]
+  precondition(
+    canLeaveActiveScreen(
+      current: "new", hasStopButton: false, managedRunningConversations: managedSet))
+  precondition(
+    canLeaveActiveScreen(
+      current: "sidebar.conversation.c_worker1", hasStopButton: true,
+      managedRunningConversations: managedSet))
+  precondition(
+    !canLeaveActiveScreen(
+      current: "sidebar.conversation.c_manual", hasStopButton: true,
+      managedRunningConversations: managedSet))
+  precondition(
+    !canLeaveActiveScreen(
+      current: "new", hasStopButton: true, managedRunningConversations: managedSet))
+  precondition(isGeminiSettingsWindowDescriptor(title: "用量限额", id: "", hasSettingsMarker: false))
+  precondition(isGeminiSettingsWindowDescriptor(title: "常规", id: "", hasSettingsMarker: false))
+  precondition(isGeminiSettingsWindowDescriptor(title: "Speak to Window", id: "", hasSettingsMarker: false))
+  precondition(isGeminiSettingsWindowDescriptor(title: "Gemini 的声音", id: "", hasSettingsMarker: false))
+  precondition(isGeminiSettingsWindowDescriptor(title: "Future Tab", id: "", hasSettingsMarker: true))
+  precondition(!isGeminiSettingsWindowDescriptor(title: "Gemini - Sample Project", id: "", hasSettingsMarker: false))
+  precondition(!isGeminiSettingsWindowDescriptor(title: "Gemini", id: "", hasSettingsMarker: true))
+  precondition(!isGeminiSettingsWindowDescriptor(title: "Open", id: "open-panel", hasSettingsMarker: true))
+  precondition(isUsageReloadButton(help: "重新加载", description: "", title: ""))
+  precondition(isUsageReloadButton(help: "", description: "Reload", title: ""))
+  precondition(!isUsageReloadButton(help: "", description: "", title: ""))
+  precondition(!isUsageReloadButton(help: "隐藏边栏", description: "隐藏边栏", title: ""))
+  precondition(normalizeProgressFragment("已思考 12 秒") == "")
+  precondition(normalizeProgressFragment("Thinking for 45s") == "")
+  precondition(normalizeProgressFragment("更新时间：3 分钟前") == "")
+  precondition(normalizeProgressFragment("正在深入思考") == "正在深入思考")
+  precondition(normalizeProgressFragment("已执行 pytest，32 passed") == "已执行 pytest，32 passed")
+  let fpBase = computeProgressFingerprint(
+    totalRows: 4,
+    tailNodes: [
+      AnswerNode(role: "AXButton", id: "", label: "正在深入思考", text: ""),
+      AnswerNode(role: "AXStaticText", id: "", label: "", text: "已思考 12 秒"),
+      AnswerNode(role: "AXStaticText", id: "", label: "", text: "Step 1"),
+    ]
+  )
+  let fpTimerTick = computeProgressFingerprint(
+    totalRows: 4,
+    tailNodes: [
+      AnswerNode(role: "AXButton", id: "", label: "正在深入思考", text: ""),
+      AnswerNode(role: "AXStaticText", id: "", label: "", text: "已思考 99 秒"),
+      AnswerNode(role: "AXStaticText", id: "", label: "", text: "Step 1"),
+    ]
+  )
+  let fpProgress = computeProgressFingerprint(
+    totalRows: 4,
+    tailNodes: [
+      AnswerNode(role: "AXButton", id: "", label: "正在深入思考", text: ""),
+      AnswerNode(role: "AXStaticText", id: "", label: "", text: "Step 1\nStep 2"),
+    ]
+  )
+  let fpNewRow = computeProgressFingerprint(
+    totalRows: 5,
+    tailNodes: [
+      AnswerNode(role: "AXButton", id: "", label: "正在深入思考", text: ""),
+      AnswerNode(role: "AXStaticText", id: "", label: "", text: "Step 1"),
+    ]
+  )
+  precondition(fpBase == fpTimerTick && fpBase != fpProgress && fpBase != fpNewRow)
+  precondition(!shouldStopForStall(idleSeconds: 599, timeoutSeconds: 600, progressed: false))
+  precondition(!shouldStopForStall(idleSeconds: 900, timeoutSeconds: 600, progressed: true))
+  precondition(shouldStopForStall(idleSeconds: 600, timeoutSeconds: 600, progressed: false))
+  precondition(isGeminiServerErrorReply("出了点问题。请稍后重试。"))
+  precondition(isGeminiServerErrorReply("  Something went wrong. Please try again later. \n"))
+  precondition(!isGeminiServerErrorReply("已完成迁移并验证通过。"))
+  precondition(!isGeminiServerErrorReply("OK"))
+  precondition(shouldAutoClearReturnedDraft(composerText: "  hello task\n", jobPrompt: "hello task"))
+  precondition(!shouldAutoClearReturnedDraft(composerText: "user new draft", jobPrompt: "hello task"))
+  precondition(!shouldAutoClearReturnedDraft(composerText: "", jobPrompt: "hello task"))
+  do {
+    try validateTaskPaths(Request(op: "submit", folder: first.path, project: second.path))
+    fatalError("project escaped folder")
+  } catch is Problem {}
+  let link = root.appendingPathComponent("link")
+  try FileManager.default.createSymbolicLink(at: link, withDestinationURL: first)
+  do {
+    try validateTaskPaths(Request(op: "submit", folder: root.path, project: link.path))
+    fatalError("changed project path accepted")
+  } catch is Problem {}
+  do {
+    try prefs.save(prefs, file: file)
+    fatalError("stale config was overwritten")
+  } catch is Problem {}
+  precondition(WorkerPaths.config.lastPathComponent == "settings.json")
+  if ProcessInfo.processInfo.environment["GEMINI_WORKER_CONFIG"] == nil {
+    precondition(WorkerPaths.config.deletingLastPathComponent().standardizedFileURL == WorkerPaths.data.standardizedFileURL)
+  }
+  var sampleRules = ApprovalRules()
+  sampleRules.allowedCommands = ["/bin/ls -la"]
+  sampleRules.trustedADBHosts = ["192.0.2.1"]
+  sampleRules.reviewCommands = ["git status"]
+  sampleRules.approvalHistory = ["/bin/ls -la"]
+  sampleRules.jevThreshold = 0.85
+  sampleRules.jevInstructions = "custom"
+  var approvalDraft = ApprovalPreferences(rules: sampleRules, backgroundVisits: true)
+  precondition(!approvalDraft.allowAll && approvalDraft.autoAllowDiagnostics && !approvalDraft.jevEnabled && approvalDraft.markedScripts)
+  approvalDraft.allowAll = true
+  approvalDraft.autoAllowDiagnostics = false
+  approvalDraft.jevEnabled = true
+  approvalDraft.markedScripts = false
+  approvalDraft.jevConfigPath = "  /tmp/example.env  "
+  approvalDraft.apply(to: &sampleRules)
+  precondition(sampleRules.allowsEverything && !sampleRules.autoAllowBuiltInDiagnostics && sampleRules.jevEnabled && !sampleRules.markedScriptsEnabled)
+  precondition(sampleRules.jevConfigurationPath == "/tmp/example.env")
+  precondition(sampleRules.allowedCommands == ["/bin/ls -la"] && sampleRules.trustedADBHosts == ["192.0.2.1"] && sampleRules.reviewCommands == ["git status"] && sampleRules.approvalHistory == ["/bin/ls -la"] && sampleRules.jevThreshold == 0.85 && sampleRules.jevInstructions == "custom")
+  approvalDraft.jevConfigPath = "   "
+  approvalDraft.apply(to: &sampleRules)
+  precondition(sampleRules.jevConfigurationPath == nil)
+  print("Queue, restart, duplicate claim, folder exclusion and preferences checks passed.")
+}

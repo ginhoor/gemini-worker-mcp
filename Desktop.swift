@@ -1,0 +1,1235 @@
+import ApplicationServices
+import Cocoa
+
+// All Gemini UI operations (including the approval monitor) share DesktopQueue.shared.
+typealias AX = AXUIElement
+func ax(_ e: AX, _ name: String) -> CFTypeRef? {
+  var v: CFTypeRef?
+  AXUIElementCopyAttributeValue(e, name as CFString, &v)
+  return v
+}
+extension AXUIElement {
+  var role: String { ax(self, "AXRole") as? String ?? "" }
+  var id: String { ax(self, "AXIdentifier") as? String ?? "" }
+  var text: String { ax(self, "AXValue") as? String ?? "" }
+  var label: String {
+    (ax(self, "AXDescription") as? String) ?? (ax(self, "AXTitle") as? String) ?? ""
+  }
+  var selected: Bool { ax(self, "AXSelected") as? Bool == true }
+  var children: [AX] { ax(self, "AXChildren") as? [AX] ?? [] }
+  func press(_ seconds: Float = 1.2) {
+    AXUIElementSetMessagingTimeout(self, seconds)
+    // SwiftUI sometimes invalidates the element before returning. Verify the resulting state instead.
+    AXUIElementPerformAction(self, "AXPress" as CFString)
+  }
+  func walk(_ depth: Int, limit: Int = 350) -> [AX] {
+    var items: [AX] = []
+    func visit(_ node: AX, _ d: Int) {
+      guard items.count < limit else { return }
+      items.append(node)
+      if d > 0 && node.role != "AXColumn" {
+        for child in node.children { visit(child, d - 1) }
+      }
+    }
+    visit(self, depth)
+    return items
+  }
+}
+struct Problem: Error {
+  let message: String
+  init(_ s: String) { message = s }
+}
+func require(_ flag: Bool, _ reason: String) throws { if !flag { throw Problem(reason) } }
+func need<T>(_ x: T?, _ msg: String) throws -> T {
+  guard let x else { throw Problem(msg) }
+  return x
+}
+func nap(_ s: Double = 0.18) { Thread.sleep(forTimeInterval: s) }
+var now: Double { ProcessInfo.processInfo.systemUptime }
+@discardableResult func until<T>(_ timeout: Double, _ msg: String, _ body: () throws -> T?) throws
+  -> T
+{
+  let end = now + timeout
+  repeat {
+    if let v = try body() { return v }
+    nap(0.13)
+  } while now < end
+  throw Problem(msg)
+}
+struct Request: Decodable {
+  let op: String
+  var prompt: String?
+  var model: String?
+  var mode: String?
+  var thinking: String?
+  var folder: String?
+  var project: String?
+  var workScope: String? { project ?? folder }
+  var conversation: String?
+  var previous: String?
+  var timeout: Int?
+  var cancelFile: String?
+}
+func checkAX() throws -> AX {
+  try require(AXIsProcessTrusted(), "accessibility_required")
+  let p = try need(
+    NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.GeminiMacOS").first,
+    "open_gemini")
+  let a = AXUIElementCreateApplication(p.processIdentifier)
+  AXUIElementSetMessagingTimeout(a, 1.5)
+  return a
+}
+struct Screen {
+  let pane: AX, composer: AX, box: AX
+  let buttons: [String: AX], current: String
+  init(_ app: AX) throws {
+    let windows = geminiMainWindows(app)
+    try require(windows.count == 1, "need_one_gemini_window")
+    let w = windows[0]
+    try require(
+      w.id != "open-panel" && !w.children.contains { $0.role == "AXSheet" }
+        && (ax(w, "AXMinimized") as? Bool) != true, "dialog_or_minimized")
+    let split = try need(
+      w.children.filter { $0.role == "AXGroup" }.flatMap { $0.children }.first {
+        $0.role == "AXSplitGroup"
+      }, "open_full_window")
+    let parts = split.children
+    try require(parts.count == 3, "open_sidebar")
+    let left = parts[0]
+    let right = parts[2]
+    let controls = left.children
+    let outline = try need(
+      controls.filter { $0.role == "AXScrollArea" }.flatMap { $0.children }.first {
+        $0.role == "AXOutline"
+      }, "open_sidebar")
+    var b: [String: AX] = [:]
+    b["new"] = controls.first {
+      $0.role == "AXButton" && ["发起新对话", "New chat", "Start new chat"].contains($0.label)
+    }
+    for row in outline.children {
+      if let btn = row.children.first?.children.first, btn.id.hasPrefix("sidebar.conversation.") {
+        b[btn.id] = btn
+      }
+    }
+    let selected = b.filter { $0.value.selected }
+    try require(selected.count == 1, "ambiguous_selection")
+    current = selected.first!.key
+    buttons = b
+    let panel = right.children.count == 1 ? (right.children.first ?? right) : right
+    let areas = panel.children.filter { $0.role == "AXScrollArea" }.compactMap { $0.children.first }
+      .filter { $0.role == "AXTextArea" }
+    try require(areas.count == 1, "composer_not_ready")
+    box = areas[0]
+    composer = panel
+    pane = right
+  }
+  var controls: [AX] { composer.children }
+  func button(_ id: String) -> AX? { controls.first { $0.id == id } }
+  var selector: AX? { button("tab_stop_model_selector") }
+  var mode: String? {
+    let btn = button("chat-input-mode-toggle")?.children.first { $0.selected }
+    switch btn?.id {
+    case "chat-input-mode-ask": return "chat"
+    case "chat-input-mode-assign": return "task"
+    default: return nil
+    }
+  }
+  func idle(leavingRunning: Bool = false) throws {
+    try require(ax(box, "AXValue") as? String == "", "draft_present")
+    try require(
+      (leavingRunning || button("stop_button") == nil) && button("send_button") == nil,
+      "busy_or_draft")
+    try require(
+      !controls.contains { $0.role == "AXMenu" } && selector?.children.isEmpty == true,
+      "menu_or_dialog_open")
+  }
+  var rows: [AX] {
+    guard current != "new" else { return [] }
+    return pane.children.filter { $0.role == "AXScrollArea" }.compactMap { $0.children.first }
+      .flatMap { $0.children }.filter { $0.role == "AXRow" }
+  }
+}
+
+func modelName(_ s: String) -> String? {
+  let v = s.lowercased()
+  if v.hasPrefix("自动") || v.hasPrefix("auto") { return "auto" }
+  return ["hydrogen", "neon", "carbon"].first { v.contains($0) }
+}
+func levelName(_ s: String) -> String? {
+  for (name, cn) in [("low", "低"), ("medium", "中"), ("high", "高")] {
+    if s.hasPrefix(cn) || s.lowercased().hasPrefix(name) { return name }
+  }
+  return nil
+}
+func choices(_ btn: AX) -> [AX] {
+  btn.children.filter { $0.role == "AXPopover" }.flatMap { $0.children }.flatMap { $0.children }
+    .filter { $0.role == "AXButton" }
+}
+func selectModel(_ s: Screen, _ model: String, _ level: String?) throws {
+  let selector = try need(s.selector, "model_picker_missing")
+  func models() throws -> [AX] {
+    selector.press()
+    return try until(2, "model_menu_missing") {
+      let m = choices(selector)
+      return m.isEmpty ? nil : m
+    }
+  }
+  if modelName(selector.label) != model {
+    let options = try models()
+    guard let option = options.first(where: { modelName($0.label) == model }) else {
+      options.first { $0.selected }?.press()
+      throw Problem("model_unavailable")
+    }
+    option.press()
+    try until(3, "model_not_applied") {
+      modelName(selector.label) == model && selector.children.isEmpty ? true : nil
+    }
+  }
+  if let level {
+    for pass in 0...1 {
+      let options = try models()
+      guard
+        let sub = options.first(where: {
+          $0.label.contains("思考等级") || $0.label.lowercased().contains("thinking")
+        })
+      else {
+        options.first { $0.selected }?.press()
+        throw Problem("thinking_unavailable")
+      }
+      sub.press()
+      let levels: [AX] = try until(2, "thinking_menu_missing") {
+        let c = choices(sub)
+        return c.isEmpty ? nil : c
+      }
+      guard let option = levels.first(where: { levelName($0.label) == level }) else {
+        levels.first { $0.selected }?.press()
+        throw Problem("thinking_unavailable")
+      }
+      let already = option.selected
+      option.press()
+      try until(2, "thinking_menu_still_open") { selector.children.isEmpty ? true : nil }
+      if already { return }
+      try require(pass == 0, "thinking_not_applied")
+    }
+  }
+}
+func folderButton(_ s: Screen) -> AX? {
+  s.controls.first { $0.role == "AXButton" && ["文件夹", "Folder", "Folders"].contains($0.label) }
+}
+func containsSelection(_ s: Screen) -> Bool {
+  s.controls.contains { ["移除", "Remove", "移除此选择", "Remove selection"].contains($0.label) }
+}
+func connectedFolderPath(_ item: String) -> String? {
+  guard item == "~" || item.hasPrefix("~/") || item.hasPrefix("/") else { return nil }
+  let path = (item as NSString).expandingTildeInPath
+  let canonical = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+  return canonical == "/" ? nil : canonical
+}
+func attach(_ app: AX, _ s: Screen, _ path: String) throws {
+  let btn = try need(folderButton(s), "folder_button_missing")
+  btn.press(0.35)
+  let menu: AX = try until(3, "folder_menu_missing") { s.controls.first { $0.role == "AXMenu" } }
+  var matches: [AX] = []
+  for item in menu.walk(5, limit: 1500) where item.role == "AXMenuItem" {
+    let paths = item.children.filter { $0.role == "AXStaticText" }.map { $0.text }
+    if paths.contains(where: { connectedFolderPath($0) == path }) {
+      matches.append(item)
+    }
+  }
+  guard matches.count == 1 else {
+    AXUIElementPerformAction(menu, "AXCancel" as CFString)
+    throw Problem("folder_not_connected: Task → 文件夹 → 添加新文件夹，首次授权后移除草稿中的选择，再重试")
+  }
+  matches[0].press()
+  AXUIElementPerformAction(menu, "AXCancel" as CFString)
+  let _: Bool = try until(3, "folder_not_applied") { () -> Bool? in
+    guard let live = try? Screen(app), hasFolder(live, path),
+      !live.controls.contains(where: { $0.role == "AXMenu" })
+    else { return nil }
+    return true
+  }
+}
+func hasFolder(_ s: Screen, _ path: String) -> Bool {
+  let name = URL(fileURLWithPath: path).lastPathComponent
+  return containsSelection(s) && s.controls.contains { $0.role == "AXButton" && $0.label == name }
+}
+func select(_ app: AX, _ target: String, from s: Screen, leavingRunning: Bool = false) throws
+  -> Screen
+{
+  if target == s.current {
+    if target == "new" && containsSelection(s) {
+      try s.idle(leavingRunning: leavingRunning)
+      try require(canDrive(app), "user_interacting")
+      guard let remove = s.controls.first(where: {
+        ["移除", "Remove", "移除此选择", "Remove selection"].contains($0.label)
+      }) else { throw Problem("attachment_remove_unavailable") }
+      remove.press(0.35)
+      return try until(4, "attachment_remove_failed") {
+        guard let clean = try? Screen(app), clean.current == "new", !containsSelection(clean)
+        else { return nil }
+        return clean
+      }
+    }
+    return s
+  }
+  try s.idle(leavingRunning: leavingRunning)
+  try require(canDrive(app), "user_interacting")
+  try require(!containsSelection(s) || s.current != "new", "existing_attachment")
+  for attempt in 0...1 {
+    let live = attempt == 0 ? s : ((try? Screen(app)) ?? s)
+    if live.current == target { return live }
+    if attempt > 0 {
+      try live.idle(leavingRunning: leavingRunning)
+      try require(canDrive(app), "user_interacting")
+    }
+    try need(live.buttons[target], "conversation_not_in_sidebar").press()
+    nap(0.32)
+    if let after = try? until(attempt == 0 ? 4.0 : 5.0, "switch_failed", {
+      guard let cur = try? Screen(app), cur.current == target else { return nil as Screen? }
+      return cur
+    }) {
+      return after
+    }
+  }
+  throw Problem("switch_failed")
+}
+func latest(_ s: Screen) -> [AX] { s.rows.suffix(8).flatMap { $0.walk(12) } }
+func matchesPrompt(_ nodes: [AX], _ prompt: String) -> Bool {
+  let v = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+  return nodes.contains {
+    $0.role == "AXHeading"
+      && [$0.label, $0.text].contains(where: {
+        $0.trimmingCharacters(in: .whitespacesAndNewlines) == v
+      })
+  }
+}
+
+func isTableCopyButton(_ label: String) -> Bool {
+  let lower = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  return lower == "复制表格" || lower == "copy table" || lower.contains("表格") || lower.contains("table")
+}
+
+func isResponseCopyButton(id: String, label: String) -> Bool {
+  guard id == "copy-button" else { return false }
+  return !isTableCopyButton(label)
+}
+
+struct AnswerNode {
+  let role: String
+  let id: String
+  let label: String
+  let text: String
+}
+
+func extractAnswerText(from nodes: [AnswerNode]) -> String? {
+  guard let footerIndex = nodes.lastIndex(where: { isResponseCopyButton(id: $0.id, label: $0.label) }) else {
+    return nil
+  }
+  let texts = nodes.prefix(footerIndex).compactMap { node -> String? in
+    let rich =
+      node.role == "AXButton" && (node.id.contains("code-widget") || node.text.contains("\u{fffc}"))
+    guard rich || ["AXStaticText", "AXTextArea", "AXHeading", "AXLink"].contains(node.role) else {
+      return nil
+    }
+    let value = node.label.isEmpty ? node.text : node.label
+    return value.isEmpty ? nil : value
+  }
+  let value = texts.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+  return value.isEmpty ? nil : value
+}
+
+func isPromptBoundaryRow(_ nodes: [AnswerNode]) -> Bool {
+  guard !nodes.contains(where: { isResponseCopyButton(id: $0.id, label: $0.label) }) else {
+    return false
+  }
+  let hasPromptCopy = nodes.contains(where: {
+    $0.id.contains("copy-button") && !isTableCopyButton($0.label)
+  })
+  return nodes.contains(where: {
+    $0.role == "AXHeading" && ($0.id.hasPrefix("userMessage.") || hasPromptCopy)
+  })
+}
+
+private func isFollowingPromptRow(_ row: [AX]) -> Bool {
+  let nodes = row.map { AnswerNode(role: $0.role, id: $0.id, label: $0.label, text: $0.text) }
+  return isPromptBoundaryRow(nodes)
+}
+
+private func onMain<T>(_ work: () -> T) -> T {
+  Thread.isMainThread ? work() : DispatchQueue.main.sync(execute: work)
+}
+
+struct PasteboardSnapshot {
+  let items: [[(NSPasteboard.PasteboardType, Data)]]
+  let changeCount: Int
+
+  static func capture(_ pb: NSPasteboard = .general) -> PasteboardSnapshot {
+    onMain {
+      autoreleasepool {
+        let saved: [[(NSPasteboard.PasteboardType, Data)]] = (pb.pasteboardItems ?? []).compactMap { item in
+          var pairs: [(NSPasteboard.PasteboardType, Data)] = []
+          for type in item.types {
+            if let data = item.data(forType: type) {
+              pairs.append((type, data))
+            }
+          }
+          return pairs.isEmpty ? nil : pairs
+        }
+        return PasteboardSnapshot(items: saved, changeCount: pb.changeCount)
+      }
+    }
+  }
+
+  func restore(ifChangeCountEquals expectedCount: Int, to pb: NSPasteboard = .general) -> Bool {
+    onMain {
+      autoreleasepool {
+        guard pb.changeCount == expectedCount else { return false }
+        pb.clearContents()
+        guard !items.isEmpty else { return true }
+        let restored: [NSPasteboardItem] = items.map { pairs in
+          let item = NSPasteboardItem()
+          for (type, data) in pairs {
+            item.setData(data, forType: type)
+          }
+          return item
+        }
+        return pb.writeObjects(restored)
+      }
+    }
+  }
+}
+
+private func findCompletedAnswerRow(_ s: Screen, _ prompt: String, allowFollowingTurns: Bool = false) throws -> [AX]? {
+  let rows = s.rows.suffix(12).map { $0.walk(18, limit: 8000) }
+  guard let index = rows.lastIndex(where: { matchesPrompt($0, prompt) }) else { return nil }
+  let rawTail = rows.dropFirst(index + 1)
+  let tail: ArraySlice<[AX]>
+  if allowFollowingTurns {
+    tail = rawTail.prefix(while: { !isFollowingPromptRow($0) })
+  } else {
+    // Do not attribute another turn's response to a worker prompt.
+    if rawTail.contains(where: isFollowingPromptRow) {
+      throw Problem("conversation_modified")
+    }
+    tail = rawTail
+  }
+  if tail.joined().contains(where: { $0.id.hasPrefix("chat.failedTurnErr") }) {
+    throw Problem("gemini_failed_turn")
+  }
+  if tail.joined().contains(where: { ["tab_stop_允许", "tab_stop_Allow"].contains($0.id) }) {
+    return nil
+  }
+  guard s.button("stop_button") == nil,
+    let row = tail.last(where: { $0.contains(where: { isResponseCopyButton(id: $0.id, label: $0.label) }) })
+  else { return nil }
+  return row
+}
+
+// Read-only check used for followup verification and fallback extraction without touching the pasteboard.
+func answer(_ s: Screen, _ prompt: String, allowFollowingTurns: Bool = false) throws -> String? {
+  guard let row = try findCompletedAnswerRow(s, prompt, allowFollowingTurns: allowFollowingTurns) else {
+    return nil
+  }
+  let answerNodes = row.map { AnswerNode(role: $0.role, id: $0.id, label: $0.label, text: $0.text) }
+  guard let value = extractAnswerText(from: answerNodes) else {
+    throw Problem("response_not_text")
+  }
+  return value
+}
+
+private func copyResponseViaButton(_ copyButton: AX) -> String? {
+  let pb = NSPasteboard.general
+  let snapshot = PasteboardSnapshot.capture(pb)
+  var copiedCount: Int?
+  defer {
+    if let copiedCount {
+      _ = snapshot.restore(ifChangeCountEquals: copiedCount, to: pb)
+    }
+  }
+  for attempt in 0...1 {
+    if attempt == 1 {
+      AXUIElementPerformAction(copyButton, "AXScrollToVisible" as CFString)
+      nap(0.25)
+    }
+    let beforePress = onMain { pb.changeCount }
+    copyButton.press(1.2)
+    let deadline = now + (attempt == 0 ? 1.0 : 1.5)
+    while now < deadline {
+      let current: (Int, String?) = onMain { (pb.changeCount, pb.string(forType: .string)) }
+      if current.0 != beforePress {
+        copiedCount = current.0
+        let trimmed = (current.1 ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+          return trimmed
+        }
+      }
+      nap(0.06)
+    }
+  }
+  return nil
+}
+
+// Prefer official "Copy response" button for full lossless Markdown; fall back to AX text extraction.
+func collectAnswer(_ s: Screen, _ prompt: String, allowFollowingTurns: Bool = false) throws -> String? {
+  guard let row = try findCompletedAnswerRow(s, prompt, allowFollowingTurns: allowFollowingTurns) else {
+    return nil
+  }
+  if let copyBtn = row.last(where: { isResponseCopyButton(id: $0.id, label: $0.label) }),
+    let copied = copyResponseViaButton(copyBtn),
+    !copied.isEmpty
+  {
+    return copied
+  }
+  let answerNodes = row.map { AnswerNode(role: $0.role, id: $0.id, label: $0.label, text: $0.text) }
+  guard let value = extractAnswerText(from: answerNodes) else {
+    throw Problem("response_not_text")
+  }
+  return value
+}
+func canceled(_ r: Request) -> Bool {
+  r.cancelFile.map { FileManager.default.fileExists(atPath: $0) } ?? false
+}
+func canDrive(_ app: AX) -> Bool {
+  if ax(app, "AXFrontmost") as? Bool != true { return true }
+  return [.keyDown, .leftMouseDown, .rightMouseDown].allSatisfy {
+    CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) > 4
+  }
+}
+
+func canLeaveActiveScreen(
+  current: String,
+  hasStopButton: Bool,
+  managedRunningConversations: Set<String>
+) -> Bool {
+  !hasStopButton || managedRunningConversations.contains(current)
+}
+
+@discardableResult
+func restore(_ app: AX, _ cid: String, _ original: String) -> Bool {
+  if cid == original { return true }
+  for attempt in 0...1 {
+    if attempt > 0 { nap(0.35) }
+    guard let live = try? Screen(app) else { continue }
+    if live.current == original { return true }
+    guard live.current == cid, live.box.text.isEmpty else { return false }
+    if let back = try? select(app, original, from: live, leavingRunning: true),
+      back.current == original
+    {
+      return true
+    }
+  }
+  return false
+}
+
+func dispatchTurn(
+  _ r: Request, _ app: AX, _ start: Screen, leavingRunning: Bool = false,
+  sending: () throws -> Void
+) throws
+  -> String
+{
+  let prompt = try need(r.prompt, "prompt_required")
+  try require(canDrive(app), "user_interacting")
+  try start.idle(leavingRunning: leavingRunning)
+  let mode = try need(r.mode, "mode_required")
+  let model = try need(r.model, "model_required")
+  let dest = r.conversation ?? "new"
+  var s = try select(app, dest, from: start, leavingRunning: leavingRunning)
+  try s.idle()
+  let existing = Set(s.buttons.keys)
+  if dest == "new" {
+    try require(!containsSelection(s), "existing_attachment")
+    if s.mode != mode {
+      let id = mode == "chat" ? "chat-input-mode-ask" : "chat-input-mode-assign"
+      try need(
+        s.button("chat-input-mode-toggle")?.children.first { $0.id == id }, "mode_not_available"
+      ).press()
+      nap()
+      s = try until(3, "mode_not_applied") {
+        guard let after = try? Screen(app), after.current == dest, after.mode == mode else {
+          return nil
+        }
+        return after
+      }
+    }
+    try s.idle()
+    try require(!containsSelection(s), "existing_attachment")
+    try selectModel(s, model, r.thinking)
+    if let folder = r.folder {
+      let live = try Screen(app)
+      try require(
+        live.current == dest && live.mode == mode && !containsSelection(live), "context_changed")
+      try live.idle()
+      try attach(app, live, folder)
+    }
+  } else {
+    let p = try need(r.previous, "missing_parent")
+    let prior = try until(5, "parent_not_visible") { () -> Screen? in
+      guard let current = try? Screen(app), current.current == dest, try answer(current, p) != nil
+      else { return nil }
+      return current
+    }
+    let last = prior.rows.reversed().first {
+      $0.walk(6).contains { $0.role == "AXHeading" && !$0.id.contains("code-widget") }
+    }
+    try require(last.map { matchesPrompt($0.walk(6), p) } == true, "conversation_modified")
+  }
+  func validate(_ screen: Screen) throws {
+    try require(screen.current == dest && (dest != "new" || screen.mode == mode), "context_changed")
+    try require(modelName(screen.selector?.label ?? "") == model, "model_changed")
+    if let f = r.folder {
+      try require(hasFolder(screen, f), "folder_changed")
+    } else {
+      try require(!containsSelection(screen), "unexpected_attachment")
+    }
+    try require(!canceled(r), "canceled_before_send")
+  }
+  s = try Screen(app)
+  try s.idle()
+  try validate(s)
+  let before = s.rows.count
+  try require(
+    AXUIElementSetAttributeValue(s.box, "AXValue" as CFString, prompt as CFString) == .success,
+    "input_failed")
+  nap()
+  let ready: Screen = try until(3, "cannot_verify_input") {
+    guard let screen = try? Screen(app), screen.box.text == prompt,
+      screen.button("send_button") != nil
+    else { return nil }
+    return screen
+  }
+  try validate(ready)
+  let send = try need(ready.button("send_button"), "send_missing")
+  try require(ax(send, "AXEnabled") as? Bool == true && ready.box.text == prompt, "send_not_ready")
+  try require(canDrive(app), "user_interacting")
+  try sending()
+  send.press()
+  nap(0.35)
+  let active: Screen = try until(16, "send_unconfirmed_do_not_resend") {
+    guard let live = try? Screen(app), live.current != "new",
+      dest == "new" ? !existing.contains(live.current) : live.current == dest,
+      live.box.text.isEmpty, live.rows.count > before || live.button("stop_button") != nil,
+      matchesPrompt(latest(live), prompt)
+    else { return nil }
+    return live
+  }
+  return active.current
+}
+
+enum Inspection {
+  case waiting(fingerprint: UInt64?, hasStop: Bool)
+  case canceled
+  case stalledStopped
+  case complete(String)
+}
+
+func normalizeProgressFragment(_ raw: String) -> String {
+  let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard !trimmed.isEmpty else { return "" }
+  // Ignore pure short ticking timers so a local clock cannot mask a stalled backend.
+  if trimmed.count <= 40,
+    trimmed.range(
+      of: #"^(?:已思考|思考了|耗时|用时|Thinking(?: for)?|Elapsed|Running(?: for)?|Updated:?|更新时间：?)\s*\d+\s*(?:(?:秒|分钟|小时)(?:前)?$|(?:s|sec|secs|m|min|mins|h|hr|hrs)\b.*$)"#,
+      options: [.regularExpression, .caseInsensitive]
+    ) != nil
+  {
+    return ""
+  }
+  return trimmed
+}
+
+func computeProgressFingerprint(totalRows: Int, tailNodes: [AnswerNode]) -> UInt64 {
+  var hash: UInt64 = 14695981039346656037
+  func mix(_ s: String) {
+    for b in s.utf8 {
+      hash ^= UInt64(b)
+      hash = hash &* 1099511628211
+    }
+    hash ^= 0x1F
+    hash = hash &* 1099511628211
+  }
+  mix("rows:\(totalRows)")
+  for node in tailNodes {
+    let label = normalizeProgressFragment(node.label)
+    let text = normalizeProgressFragment(node.text)
+    mix(node.role)
+    mix(node.id)
+    mix(label)
+    mix(text)
+  }
+  return hash
+}
+
+func shouldStopForStall(idleSeconds: Double, timeoutSeconds: Double, progressed: Bool) -> Bool {
+  !progressed && idleSeconds >= max(30, timeoutSeconds)
+}
+
+func isGeminiServerErrorReply(_ text: String) -> Bool {
+  let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard !trimmed.isEmpty, trimmed.count <= 120 else { return false }
+  let normalized = trimmed.lowercased()
+  let exact: Set<String> = [
+    "出了点问题。请稍后重试。",
+    "出了点问题，请稍后重试。",
+    "出了点问题。",
+    "发生错误。请稍后重试。",
+    "发生错误，请稍后重试。",
+    "something went wrong. please try again later.",
+    "something went wrong. please try again.",
+    "something went wrong.",
+    "an error occurred. please try again later.",
+    "an error occurred. please try again.",
+  ]
+  return exact.contains(normalized)
+}
+
+func shouldAutoClearReturnedDraft(composerText: String, jobPrompt: String) -> Bool {
+  let draft = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+  let expected = jobPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+  return !draft.isEmpty && draft == expected
+}
+
+struct ClearReport: Encodable {
+  var unminimized = false
+  var closedMenus = 0
+  var clearedDraft = false
+  var removedAttachments = 0
+  var current = ""
+}
+
+// Clear only user-authorized unsent composer state; never press send or auto-approve system sheets.
+func clearComposer(_ app: AX) throws -> ClearReport {
+  var report = ClearReport()
+  let windows = geminiMainWindows(app)
+  try require(windows.count == 1, "need_one_gemini_window")
+  let w = windows[0]
+  try require(
+    w.id != "open-panel" && !w.children.contains { $0.role == "AXSheet" },
+    "sheet_requires_manual_action")
+  if (ax(w, "AXMinimized") as? Bool) == true {
+    try require(
+      AXUIElementSetAttributeValue(w, "AXMinimized" as CFString, kCFBooleanFalse) == .success,
+      "unminimize_failed")
+    let _: Bool = try until(3, "unminimize_failed") {
+      let ws = geminiMainWindows(app)
+      guard ws.count == 1,
+        (ax(ws[0], "AXMinimized") as? Bool) != true
+      else { return nil }
+      return true
+    }
+    report.unminimized = true
+  }
+  var s = try Screen(app)
+  report.current = s.current
+  for menu in s.controls where menu.role == "AXMenu" {
+    AXUIElementPerformAction(menu, "AXCancel" as CFString)
+    report.closedMenus += 1
+  }
+  if let selector = s.selector, !selector.children.isEmpty {
+    AXUIElementPerformAction(selector, "AXCancel" as CFString)
+    for pop in selector.children where pop.role == "AXPopover" {
+      AXUIElementPerformAction(pop, "AXCancel" as CFString)
+    }
+    report.closedMenus += 1
+  }
+  if report.closedMenus > 0 {
+    nap(0.25)
+    s = try Screen(app)
+  }
+  let existingText = ax(s.box, "AXValue") as? String ?? ""
+  if !existingText.isEmpty {
+    try require(
+      AXUIElementSetAttributeValue(s.box, "AXValue" as CFString, "" as CFString) == .success,
+      "draft_clear_failed")
+    nap(0.2)
+    let _: Bool = try until(3, "draft_clear_failed") {
+      guard let live = try? Screen(app), (ax(live.box, "AXValue") as? String ?? "").isEmpty else {
+        return nil
+      }
+      return true
+    }
+    report.clearedDraft = true
+    s = try Screen(app)
+  }
+  for _ in 0..<5 {
+    guard containsSelection(s) else { break }
+    guard let remove = s.controls.first(where: {
+      ["移除", "Remove", "移除此选择", "Remove selection"].contains($0.label)
+    }) else { throw Problem("attachment_remove_unavailable") }
+    let beforeCount = s.controls.filter {
+      ["移除", "Remove", "移除此选择", "Remove selection"].contains($0.label)
+    }.count
+    remove.press(0.35)
+    s = try until(4, "attachment_remove_failed") {
+      guard let live = try? Screen(app) else { return nil }
+      let afterCount = live.controls.filter {
+        ["移除", "Remove", "移除此选择", "Remove selection"].contains($0.label)
+      }.count
+      return afterCount < beforeCount ? live : nil
+    }
+    report.removedAttachments += 1
+  }
+  try s.idle(leavingRunning: s.button("stop_button") != nil)
+  return report
+}
+
+struct UsageLimitItem: Codable, Equatable {
+  var label: String
+  var window: String
+  var percent_used: Int
+  var percent_remaining: Int
+  var reset_text: String?
+}
+
+struct UsageSnapshot: Codable, Equatable {
+  var fetched_at: Double
+  var fetched_at_iso: String
+  var mode: String
+  var interval_s: Int
+  var updated_text: String?
+  var credits_remaining: Int?
+  var items: [UsageLimitItem]
+  var raw_texts: [String]
+  var summary: String
+}
+
+private func extractFirstInt(_ text: String) -> Int? {
+  var digits = ""
+  for ch in text {
+    if ch.isNumber {
+      digits.append(ch)
+    } else if !digits.isEmpty {
+      break
+    }
+  }
+  return digits.isEmpty ? nil : Int(digits)
+}
+
+private func classifyUsageWindow(_ label: String) -> String {
+  let lower = label.lowercased()
+  if lower.contains("每周") || lower.contains("周限") || lower.contains("weekly") || lower.contains("week") {
+    return "weekly"
+  }
+  if lower.contains("当前") || lower.contains("5") || lower.contains("current") || lower.contains("hour") || lower.contains("session") {
+    return "5h"
+  }
+  return "other"
+}
+
+private func parsePercentUsed(_ line: String) -> Int? {
+  let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard trimmed.contains("%") else { return nil }
+  let lower = trimmed.lowercased()
+  guard trimmed.hasPrefix("已使用") || lower.hasSuffix("used") else { return nil }
+  guard let n = extractFirstInt(trimmed), (0...100).contains(n) else { return nil }
+  return n
+}
+
+private func isResetLine(_ line: String) -> Bool {
+  let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+  return trimmed.hasPrefix("重置时间") || trimmed.lowercased().hasPrefix("resets")
+}
+
+private func isUpdatedLine(_ line: String) -> Bool {
+  let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+  return trimmed.hasPrefix("更新时间") || trimmed.lowercased().hasPrefix("updated")
+}
+
+private func parseCreditsRemaining(_ line: String) -> Int? {
+  let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+  let lower = trimmed.lowercased()
+  guard trimmed.hasPrefix("剩余点数") || lower.contains("credits remaining") else { return nil }
+  return extractFirstInt(trimmed)
+}
+
+func parseUsageSnapshot(
+  texts: [String],
+  mode: String,
+  intervalSeconds: Int,
+  nowDate: Date = Date()
+) throws -> UsageSnapshot {
+  let cleaned = texts
+    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    .filter { !$0.isEmpty }
+  if cleaned.contains(where: {
+    $0.contains("无法加载使用情况信息") || $0.lowercased().contains("unable to load usage information")
+  }) {
+    throw Problem("usage_load_failed")
+  }
+  var updatedText: String?
+  var creditsRemaining: Int?
+  var items: [UsageLimitItem] = []
+
+  var i = 0
+  while i < cleaned.count {
+    let line = cleaned[i]
+    if updatedText == nil && isUpdatedLine(line) {
+      updatedText = line
+    } else if creditsRemaining == nil, let credits = parseCreditsRemaining(line) {
+      creditsRemaining = credits
+    } else if let pct = parsePercentUsed(line) {
+      var label = "用量"
+      if i > 0 {
+        let prev = cleaned[i - 1]
+        if !isUpdatedLine(prev) && !isResetLine(prev) && parsePercentUsed(prev) == nil && prev.count <= 40 {
+          label = prev
+        }
+      }
+      var resetText: String?
+      if i + 1 < cleaned.count && isResetLine(cleaned[i + 1]) {
+        resetText = cleaned[i + 1]
+        i += 1
+      }
+      items.append(
+        UsageLimitItem(
+          label: label,
+          window: classifyUsageWindow(label),
+          percent_used: pct,
+          percent_remaining: max(0, 100 - pct),
+          reset_text: resetText
+        )
+      )
+    }
+    i += 1
+  }
+  try require(!items.isEmpty || creditsRemaining != nil, "usage_parse_empty")
+
+  var summaryParts: [String] = []
+  for item in items {
+    let shortName: String
+    switch item.window {
+    case "5h": shortName = "当前(5h)"
+    case "weekly": shortName = "每周"
+    default: shortName = item.label
+    }
+    summaryParts.append("\(shortName) \(item.percent_used)%")
+  }
+  if let credits = creditsRemaining, credits > 0 || summaryParts.isEmpty {
+    summaryParts.append("点数 \(credits)")
+  }
+  let iso = ISO8601DateFormatter()
+  iso.formatOptions = [.withInternetDateTime]
+  iso.timeZone = .current
+  return UsageSnapshot(
+    fetched_at: nowDate.timeIntervalSince1970,
+    fetched_at_iso: iso.string(from: nowDate),
+    mode: mode,
+    interval_s: intervalSeconds,
+    updated_text: updatedText,
+    credits_remaining: creditsRemaining,
+    items: items,
+    raw_texts: cleaned,
+    summary: summaryParts.joined(separator: " · ")
+  )
+}
+
+let geminiSettingsTitles: Set<String> = [
+  "设置", "Settings", "常规", "General", "用量限额", "Usage limits",
+  "外观", "Appearance", "权限", "Permissions", "快捷键", "Shortcuts",
+  "通知", "Notifications", "关于", "About", "关联的应用", "Connected Apps",
+  "关联的文件夹", "Connected Folders", "扩展程序", "Extensions",
+  "个性化", "个性化智能服务", "Personalization", "浏览器", "Browser",
+  "调试", "Debug", "任务", "Tasks", "Speak to Window",
+  "Gemini 的声音", "Gemini’s voice", "Gemini's voice",
+  "你的虚拟形象", "Your avatar",
+]
+
+func isGeminiSettingsWindowDescriptor(title: String, id: String, hasSettingsMarker: Bool) -> Bool {
+  guard id != "open-panel" else { return false }
+  if geminiSettingsTitles.contains(title) { return true }
+  return hasSettingsMarker && !title.hasPrefix("Gemini")
+}
+
+func isUsageReloadButton(help: String, description: String, title: String) -> Bool {
+  let labels = [help, description, title].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+  return labels.contains(where: { ["重新加载", "Reload", "Refresh", "刷新"].contains($0) })
+}
+
+private func isGeminiSettingsWindow(_ w: AX) -> Bool {
+  let id = w.id
+  guard id != "open-panel" else { return false }
+  let title = ax(w, "AXTitle") as? String ?? ""
+  if geminiSettingsTitles.contains(title) { return true }
+  if title.hasPrefix("Gemini") { return false }
+  let hasSearchField = w.walk(6, limit: 120).contains { $0.id == "settings_search_field" }
+  if hasSearchField { return true }
+  return findUsageTabRow(w) != nil
+}
+
+func geminiMainWindows(_ app: AX) -> [AX] {
+  let ws = ax(app, "AXWindows") as? [AX] ?? []
+  return ws.filter { !isGeminiSettingsWindow($0) }
+}
+
+private func findGeminiSettingsWindow(_ app: AX, excluding knownMain: [AX] = []) -> AX? {
+  let ws = ax(app, "AXWindows") as? [AX] ?? []
+  for w in ws {
+    if knownMain.contains(where: { CFEqual($0, w) }) { continue }
+    if isGeminiSettingsWindow(w) {
+      return w
+    }
+  }
+  return nil
+}
+
+private func findUsageReloadButton(_ sw: AX) -> AX? {
+  for node in sw.walk(6, limit: 160) where node.role == "AXButton" {
+    let help = ax(node, "AXHelp") as? String ?? ""
+    let desc = ax(node, "AXDescription") as? String ?? ""
+    let title = ax(node, "AXTitle") as? String ?? ""
+    if isUsageReloadButton(help: help, description: desc, title: title) {
+      return node
+    }
+  }
+  return nil
+}
+
+private func findUsageTabRow(_ sw: AX) -> AX? {
+  for node in sw.walk(12, limit: 900) {
+    let candidates = [
+      ax(node, "AXTitle") as? String ?? "",
+      ax(node, "AXDescription") as? String ?? "",
+      ax(node, "AXValue") as? String ?? "",
+    ]
+    if candidates.contains(where: { $0 == "用量限额" || $0 == "Usage limits" }) {
+      var cur: AX? = node
+      for _ in 0..<4 {
+        guard let elem = cur else { break }
+        let r = elem.role
+        if r == "AXRow" || r == "AXButton" || r == "AXRadioButton" {
+          return elem
+        }
+        cur = ax(elem, "AXParent").map { $0 as! AX }
+      }
+      return node
+    }
+  }
+  return nil
+}
+
+func deduplicateAdjacentUsageTexts(_ texts: [String]) -> [String] {
+  var out: [String] = []
+  for raw in texts {
+    let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if text.isEmpty || text == "用量限额" || text == "Usage limits" { continue }
+    if out.last != text {
+      out.append(text)
+    }
+  }
+  return out
+}
+
+private func collectUsageTexts(_ sw: AX) -> [String] {
+  var rawTexts: [String] = []
+  for node in sw.walk(16, limit: 1500) {
+    guard node.role == "AXStaticText" || node.role == "AXHeading" else { continue }
+    let raw = (ax(node, "AXValue") as? String) ?? node.label
+    rawTexts.append(raw)
+  }
+  return deduplicateAdjacentUsageTexts(rawTexts)
+}
+
+// Keep Gemini's Settings window open on Usage limits and refresh in place without closing/reopening.
+func readUsageLimits(_ app: AX, mode: String, intervalSeconds: Int) throws -> UsageSnapshot {
+  try require(canDrive(app), "user_interacting")
+  let beforeMain = geminiMainWindows(app)
+  if findGeminiSettingsWindow(app, excluding: beforeMain) == nil {
+    let mbRef = try need(ax(app, "AXMenuBar"), "menu_bar_missing")
+    let mb = mbRef as! AX
+    var settingsItem: AX?
+    outer: for top in mb.children {
+      for menu in top.children {
+        for mi in menu.children {
+          let t = ax(mi, "AXTitle") as? String ?? ""
+          if t == "设置…" || t == "Settings…" || t == "Settings..." {
+            settingsItem = mi
+            break outer
+          }
+        }
+      }
+    }
+    try need(settingsItem, "settings_menu_missing").press(1.0)
+    let _: AX = try until(3, "settings_window_missing") {
+      findGeminiSettingsWindow(app, excluding: beforeMain)
+    }
+  }
+
+  let sw = try need(
+    findGeminiSettingsWindow(app, excluding: beforeMain),
+    "settings_window_missing")
+  let currentTitle = ax(sw, "AXTitle") as? String ?? ""
+  if currentTitle != "用量限额" && currentTitle != "Usage limits" {
+    let tab = try until(3, "usage_tab_missing") { findUsageTabRow(sw) }
+    tab.press(1.0)
+    if tab.role == "AXRow" {
+      AXUIElementSetAttributeValue(tab, "AXSelected" as CFString, kCFBooleanTrue)
+    }
+    let _: Bool = try until(3, "usage_tab_switch_timeout") {
+      guard let live = findGeminiSettingsWindow(app, excluding: beforeMain) else { return nil }
+      let t = ax(live, "AXTitle") as? String ?? ""
+      return (t == "用量限额" || t == "Usage limits") ? true : nil
+    }
+  }
+
+  let liveBeforeReload = try need(
+    findGeminiSettingsWindow(app, excluding: beforeMain),
+    "settings_window_missing")
+  let previousUpdated = collectUsageTexts(liveBeforeReload).first(where: isUpdatedLine)
+  var reloaded = false
+  if let reloadBtn = findUsageReloadButton(liveBeforeReload) {
+    reloadBtn.press(0.8)
+    reloaded = true
+    nap(0.45)
+  }
+  let settleDeadline = now + (reloaded ? 1.5 : 0)
+
+  let texts: [String] = try until(6, "usage_content_timeout") {
+    guard let live = findGeminiSettingsWindow(app, excluding: beforeMain) else {
+      return nil
+    }
+    let collected = collectUsageTexts(live)
+    let hasUsageContent = collected.contains(where: {
+      parsePercentUsed($0) != nil
+        || parseCreditsRemaining($0) != nil
+        || $0.contains("无法加载使用情况信息")
+        || $0.lowercased().contains("unable to load usage information")
+    })
+    guard hasUsageContent else { return nil }
+    if reloaded {
+      let currentUpdated = collected.first(where: isUpdatedLine)
+      if currentUpdated != previousUpdated || now >= settleDeadline {
+        return collected
+      }
+      return nil
+    }
+    return collected
+  }
+  return try parseUsageSnapshot(texts: texts, mode: mode, intervalSeconds: intervalSeconds)
+}
+
+// A visit never sends a prompt. Only a verified ID + exact matching turn can be stopped or collected.
+func inspectTurn(
+  _ app: AX, _ r: Request, _ cid: String, currentOnly: Bool = false,
+  allowFollowingTurns: Bool = false, managedRunningConversations: Set<String> = [],
+  previousFingerprint: UInt64? = nil, stopIfStalled: Bool = false
+) throws -> Inspection {
+  let start = try Screen(app)
+  guard !currentOnly || start.current == cid else {
+    throw Problem("select_matching_conversation_first")
+  }
+  let original = start.current
+  let leavingRunning =
+    start.button("stop_button") != nil && managedRunningConversations.contains(start.current)
+  let live = try select(app, cid, from: start, leavingRunning: leavingRunning)
+  defer { if !currentOnly { restore(app, cid, original) } }
+  guard let prompt = r.prompt, live.current == cid else { throw Problem("conversation_changed") }
+  let allRows = live.rows
+  let rows = allRows.suffix(12).map { $0.walk(18, limit: 8000) }
+  guard let i = rows.lastIndex(where: { matchesPrompt($0, prompt) }) else {
+    let hasStop = live.button("stop_button") != nil
+    if !currentOnly && stopIfStalled {
+      throw Problem(hasStop ? "stalled_timeout_stop_unconfirmed" : "stalled_timeout_check_gemini")
+    }
+    return .waiting(fingerprint: nil, hasStop: hasStop)
+  }
+  let rawTail = rows.dropFirst(i + 1)
+  let tail: ArraySlice<[AX]>
+  if allowFollowingTurns {
+    tail = rawTail.prefix(while: { !isFollowingPromptRow($0) })
+  } else {
+    guard !rawTail.contains(where: isFollowingPromptRow) else {
+      throw Problem("conversation_modified")
+    }
+    tail = rawTail
+  }
+  if tail.joined().contains(where: { $0.id.hasPrefix("chat.failedTurnErr") }) {
+    throw Problem("gemini_failed_turn")
+  }
+  let tailNodes = tail.joined().map {
+    AnswerNode(role: $0.role, id: $0.id, label: $0.label, text: $0.text)
+  }
+  let fp = computeProgressFingerprint(totalRows: allRows.count, tailNodes: tailNodes)
+  let progressed = previousFingerprint == nil || fp != previousFingerprint
+
+  func clearReturnedWorkerDraft() {
+    nap(0.3)
+    guard let after = try? Screen(app), after.current == cid else { return }
+    let existingDraft = ax(after.box, "AXValue") as? String ?? ""
+    guard shouldAutoClearReturnedDraft(composerText: existingDraft, jobPrompt: prompt) else {
+      return
+    }
+    if AXUIElementSetAttributeValue(after.box, "AXValue" as CFString, "" as CFString) == .success {
+      _ = try? until(2, "draft_clear_failed") {
+        guard let live = try? Screen(app), (ax(live.box, "AXValue") as? String ?? "").isEmpty else {
+          return nil as Bool?
+        }
+        return true
+      }
+    }
+    if r.folder != nil, let live = try? Screen(app), live.current == cid, containsSelection(live),
+      let remove = live.controls.first(where: {
+        ["移除", "Remove", "移除此选择", "Remove selection"].contains($0.label)
+      })
+    {
+      remove.press(0.35)
+      _ = try? until(3, "attachment_remove_failed") {
+        guard let clean = try? Screen(app), clean.current == cid, !containsSelection(clean) else {
+          return nil as Bool?
+        }
+        return true
+      }
+    }
+  }
+
+  func pressVerifiedStop(_ stop: AX, failureError: String) throws -> Bool {
+    let confirmed = try Screen(app)
+    let confirmedMatchesPrompt = confirmed.rows.suffix(12).contains {
+      matchesPrompt($0.walk(18, limit: 8000), prompt)
+    }
+    guard confirmed.current == cid, confirmed.box.text.isEmpty, canDrive(app),
+      confirmedMatchesPrompt, let button = confirmed.button("stop_button"),
+      CFEqual(stop, button)
+    else { return false }
+    button.press()
+    try until(4, failureError) {
+      guard let q = try? Screen(app), q.current == cid, q.button("stop_button") == nil else {
+        return nil as Bool?
+      }
+      return true
+    }
+    clearReturnedWorkerDraft()
+    return true
+  }
+
+  if let stop = live.button("stop_button") {
+    if !currentOnly && canceled(r) {
+      if try pressVerifiedStop(stop, failureError: "stop_unconfirmed") {
+        return .canceled
+      }
+      return .waiting(fingerprint: fp, hasStop: true)
+    }
+    if !currentOnly && stopIfStalled && !progressed {
+      if try pressVerifiedStop(stop, failureError: "stalled_timeout_stop_unconfirmed") {
+        return .stalledStopped
+      }
+      return .waiting(fingerprint: fp, hasStop: true)
+    }
+    return .waiting(fingerprint: fp, hasStop: true)
+  }
+  guard try findCompletedAnswerRow(live, prompt, allowFollowingTurns: allowFollowingTurns) != nil else {
+    if !currentOnly && stopIfStalled && !progressed {
+      return .stalledStopped
+    }
+    return .waiting(fingerprint: fp, hasStop: false)
+  }
+  nap(0.45)
+  let final = try Screen(app)
+  guard final.current == cid,
+    let text = try collectAnswer(final, prompt, allowFollowingTurns: allowFollowingTurns)
+  else {
+    return .waiting(fingerprint: fp, hasStop: false)
+  }
+  if isGeminiServerErrorReply(text) {
+    throw Problem("gemini_server_error")
+  }
+  return .complete(text)
+}

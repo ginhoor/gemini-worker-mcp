@@ -1,0 +1,15 @@
+{
+  "chat": {
+    "model": "carbon",
+    "thinking": "low"
+  },
+  "task": {
+    "fixed_home": true,
+    "model": "carbon",
+    "folder": null
+  },
+  "folders": {
+    "sample": "~/.local/share/gemini-worker-mcp/current/sample-workspace"
+  },
+  "max_running": 3
+}

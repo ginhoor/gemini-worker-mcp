@@ -1,0 +1,87 @@
+# Gemini Worker MCP
+
+> **macOS Only** · Wrap the official **Gemini macOS Desktop App** as a standard **stdio MCP Server** + native menu-bar concurrent queue runner.  
+> [中文说明](README.md)
+
+[![Platform: macOS](https://img.shields.io/badge/platform-macOS%20only-000000?logo=apple)](https://github.com/ginhoor/gemini-worker-mcp)
+[![Protocol: MCP stdio](https://img.shields.io/badge/protocol-MCP%20stdio-2563eb)](https://modelcontextprotocol.io)
+[![License: MIT](https://img.shields.io/badge/license-MIT-16a34a)](LICENSE)
+
+## Why This Project?
+
+If you subscribe to **Antigravity** / **Gemini** and spend most of your coding time inside **Codex**, **Claude Code**, **Antigravity (AGY)**, **Cursor**, or **DSH**, your **Gemini macOS Desktop App quota** (5-hour & weekly windows) often sits unused.
+
+**Gemini Worker MCP** connects any stdio MCP client to the official Gemini macOS desktop app so your primary coding agent can delegate research, architecture reviews, and parallel coding tasks to Gemini—and automatically collect lossless Markdown results back.
+
+### Why Official macOS Desktop App + Accessibility?
+
+1. **Native Local File Access**: The official Gemini macOS app's **Task** mode natively supports authorized local folders and file operations, bridging your local workspace directly to Gemini without brittle browser bridges.
+2. **Human-Like UI Automation**: Uses native macOS **Accessibility APIs** to operate the official desktop app—**no reverse-engineered private APIs, no cookie/token scraping, and no binary patching**.
+3. **Local-Only & Zero Network Listeners**: Local SQLite queue + stdio MCP only.
+
+## Key Features
+
+- **9 Standard stdio MCP Tools**: `health_check`, `submit`, `followup`, `status`, `result_by_id`, `recover_answer`, `cancel_job`, `clear_blocker`, `usage_limits`.
+- **True Multi-Conversation Concurrency**: Run up to 5 concurrent Gemini conversations at once by passing disjoint existing subdirectories in `project` (e.g., `src/vm`, `src/gfx`, `src/platform`); identical or parent/child paths serialize automatically with explicit `wait_reason: "project_overlap"`.
+- **Activity-Based Stall Timeout (No Total Wall-Clock Cap)**: Tracks live response fingerprints (ignoring local ticking timers) so active long engineering tasks (60–90+ min) run to completion uninterrupted, while genuinely stalled turns auto-stop after `timeout` seconds of zero progress (default 600s = 10 min) and clean up any bounced-back draft.
+- **Lossless Markdown Collection**: Prefers the official **Copy response** button (with full clipboard snapshot & restore) so long outputs, code blocks, and tables come back intact.
+- **Persistent Usage Limits Tracking**: Keeps Gemini's independent Settings → Usage limits window open and refreshes in place via the toolbar Reload button (1 min while active, 30 min while idle), without flickering open/close or blocking task scheduling.
+- **Zero-Token Event Watcher (`gemini-worker watch`)**: Watch one or multiple jobs with zero LLM token burn; exits immediately with compact JSON when any job finishes, fails, or hits a UI blocker.
+- **Native macOS Menu-Bar App & SwiftUI Settings**: Configure models, concurrency limit, fixed home directory, folder aliases, and optional approval rules (adapted from MIT-licensed [`vorojar/gemini-ax`](https://github.com/vorojar/gemini-ax)).
+
+## Quick Start (macOS)
+
+```sh
+git clone https://github.com/ginhoor/gemini-worker-mcp.git
+cd gemini-worker-mcp
+
+# 1. Deploy out-of-repo runtime + sync shared SKILL.md
+bash scripts/deploy.sh --revision HEAD --sync-skills
+
+# 2. Build & sign Gemini Worker.app
+# Recommended: create a free self-signed Code Signing certificate named
+# "Gemini Worker Local Signing" in Keychain Access so Accessibility trust persists.
+# (Or pass --ad-hoc for a quick one-off build.)
+bash scripts/build.sh
+bash scripts/install-app.sh
+
+# 3. Grant Accessibility permission to "Gemini Worker" in:
+#    System Settings -> Privacy & Security -> Accessibility
+# 4. In the official Gemini macOS app (Task mode), connect your home folder (~) once,
+#    then remove the attachment chip from the empty draft.
+
+# 5. Verify
+"$HOME/.local/share/gemini-worker-mcp/current/gemini-worker" health
+```
+
+## Connect Your MCP Client
+
+- **Codex**:
+  ```sh
+  codex mcp add gemini_desktop -- "$HOME/.local/share/gemini-worker-mcp/current/gemini-worker" mcp
+  ```
+- **Antigravity (AGY)**:
+  ```sh
+  agy mcp add gemini_desktop "$HOME/.local/share/gemini-worker-mcp/current/gemini-worker" mcp
+  ```
+- **Claude Code**:
+  ```sh
+  claude mcp add --transport stdio gemini_desktop -- "$HOME/.local/share/gemini-worker-mcp/current/gemini-worker" mcp
+  ```
+- **Generic stdio MCP JSON**:
+  ```json
+  {
+    "mcpServers": {
+      "gemini_desktop": {
+        "command": "/Users/<your-username>/.local/share/gemini-worker-mcp/current/gemini-worker",
+        "args": ["mcp"]
+      }
+    }
+  }
+  ```
+
+See [README.md](README.md) and [skills/gemini-worker/SKILL.md](skills/gemini-worker/SKILL.md) for full CLI usage, multi-track parallel workflows, DSH adapter configuration, and zero-token `gemini-worker watch` integration.
+
+## License
+
+MIT License — see [LICENSE](LICENSE) and [App/LICENSE](App/LICENSE).
