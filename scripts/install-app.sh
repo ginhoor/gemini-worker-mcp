@@ -9,7 +9,6 @@ bundle="${GEMINI_WORKER_DIST_DIR:-$HOME/.local/share/gemini-worker-mcp/dist}/Gem
 backup_dir="$HOME/.local/share/gemini-worker-mcp/backups"
 default_data_dir="$HOME/Library/Application Support/Gemini Worker"
 legacy_data_dir="$HOME/Library/Application Support/Gemini Desktop Worker"
-legacy_ax_dir="$HOME/Library/Application Support/Gemini AX"
 data_dir="${GEMINI_WORKER_DATA_DIR:-$default_data_dir}"
 custom_data_dir=0
 if [[ -n "${GEMINI_WORKER_DATA_DIR:-}" ]]; then
@@ -123,23 +122,13 @@ if [[ -n "$pids" ]]; then
     done
 fi
 
-# Migrate legacy Application Support directories after stopping the previous app cleanly.
+# Migrate legacy Application Support directory after stopping the previous app cleanly.
 if [[ "$custom_data_dir" -eq 0 ]]; then
     if [[ ! -d "$data_dir" && -d "$legacy_data_dir" ]]; then
         mkdir -p "$(dirname "$data_dir")"
         mv "$legacy_data_dir" "$data_dir"
         chmod 700 "$data_dir"
         echo "Migrated data directory: $legacy_data_dir -> $data_dir"
-    fi
-    if [[ -d "$legacy_ax_dir" ]]; then
-        mkdir -p -m 700 "$data_dir"
-        for legacy_file in rules.json .env last-run.log; do
-            if [[ -f "$legacy_ax_dir/$legacy_file" && ! -f "$data_dir/$legacy_file" ]]; then
-                cp "$legacy_ax_dir/$legacy_file" "$data_dir/$legacy_file"
-                chmod 600 "$data_dir/$legacy_file"
-                echo "Migrated approval data: $legacy_ax_dir/$legacy_file -> $data_dir/$legacy_file"
-            fi
-        done
     fi
 fi
 

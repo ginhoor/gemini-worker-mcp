@@ -159,7 +159,7 @@ WORKER="/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker"
 "$WORKER" install-cli
 ```
 
-Runtime data (`settings.json`, `queue.sqlite`, `rules.json`, `ready.json`, `usage.json`) is stored in `~/Library/Application Support/Gemini Worker/` (auto-migrated from legacy `Gemini Desktop Worker` / `Gemini AX` directories on upgrade).
+Runtime data (`settings.json`, `queue.sqlite`, `rules.json`, `ready.json`, `usage.json`) is stored in `~/Library/Application Support/Gemini Worker/` (auto-migrated from legacy `Gemini Desktop Worker` on upgrade).
 
 See [README.md](README.md) and [skills/gemini-worker/SKILL.md](skills/gemini-worker/SKILL.md) for full CLI usage, multi-track parallel workflows, DSH adapter configuration, and zero-token `watch` integration.
 

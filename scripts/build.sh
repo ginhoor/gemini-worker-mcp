@@ -10,8 +10,8 @@ universal=0
 dist_dir="${GEMINI_WORKER_DIST_DIR:-$HOME/.local/share/gemini-worker-mcp/dist}"
 sign_identity="${GEMINI_WORKER_SIGN_IDENTITY:-}"
 bundle_id="${GEMINI_WORKER_BUNDLE_ID:-io.github.ginhoor.gemini-worker}"
-app_version="3.0.0"
-app_build="42"
+app_version="3.0.1"
+app_build="43"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -125,13 +125,8 @@ else
         cert=$(find_cert_hash "$sign_identity")
         chosen_name="$sign_identity"
     else
-        for candidate in "Gemini Worker Local Signing" "Gemini AX Local Signing"; do
-            cert=$(find_cert_hash "$candidate")
-            if [[ -n "$cert" ]]; then
-                chosen_name="$candidate"
-                break
-            fi
-        done
+        cert=$(find_cert_hash "Gemini Worker Local Signing")
+        chosen_name="Gemini Worker Local Signing"
     fi
     if [[ ! "$cert" =~ ^[0-9A-Fa-f]{40}$ ]]; then
         echo "No local code-signing certificate found." >&2

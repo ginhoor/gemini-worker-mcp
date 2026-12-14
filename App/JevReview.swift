@@ -106,16 +106,7 @@ enum JevReview {
 
     static func configurationURL(at path: String?) -> URL {
         if let path { return URL(fileURLWithPath: path) }
-        let preferred = WorkerPaths.data.appendingPathComponent(".env")
-        if FileManager.default.fileExists(atPath: preferred.path) {
-            return preferred
-        }
-        let legacy = WorkerPaths.legacyApprovalData.appendingPathComponent(".env")
-        if ProcessInfo.processInfo.environment["GEMINI_WORKER_DATA_DIR"] == nil,
-           FileManager.default.fileExists(atPath: legacy.path) {
-            return legacy
-        }
-        return preferred
+        return WorkerPaths.data.appendingPathComponent(".env")
     }
 
     private static let envKeyPrefix = "TYPESAFE_API_KEY" + "="

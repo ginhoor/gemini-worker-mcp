@@ -120,7 +120,7 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
 
     def test_version_and_bundled_resources(self) -> None:
         proc = self._run_cli("--version")
-        self.assertEqual(proc.stdout.strip(), "3.0.0")
+        self.assertEqual(proc.stdout.strip(), "3.0.1")
         assert self._bin_path is not None
         resources = self._bin_path.parent.parent / "Resources"
         self.assertTrue((resources / "SKILL.md").is_file())
@@ -328,7 +328,7 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
             }
         )
         self.assertEqual(init["result"]["serverInfo"]["name"], "gemini_worker")
-        self.assertEqual(init["result"]["serverInfo"]["version"], "3.0.0")
+        self.assertEqual(init["result"]["serverInfo"]["version"], "3.0.1")
 
         # Notification must not elicit a response.
         proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")

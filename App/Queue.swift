@@ -4,8 +4,6 @@ import SQLite3
 struct WorkerPaths {
   static let legacyData: URL = FileManager.default.homeDirectoryForCurrentUser
     .appendingPathComponent("Library/Application Support/Gemini Desktop Worker", isDirectory: true)
-  static let legacyApprovalData: URL = FileManager.default.homeDirectoryForCurrentUser
-    .appendingPathComponent("Library/Application Support/Gemini AX", isDirectory: true)
   static let data: URL = {
     if let custom = ProcessInfo.processInfo.environment["GEMINI_WORKER_DATA_DIR"], !custom.isEmpty {
       return URL(fileURLWithPath: (custom as NSString).expandingTildeInPath, isDirectory: true)
@@ -94,7 +92,7 @@ struct WorkerPaths {
     try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
   }
 
-  /// One-time migration from legacy `Gemini Desktop Worker` / `Gemini AX` directories into `Gemini Worker`.
+  /// One-time migration from legacy `Gemini Desktop Worker` directory into `Gemini Worker`.
   static func migrateLegacyStorageIfNeeded() {
     if let custom = ProcessInfo.processInfo.environment["GEMINI_WORKER_DATA_DIR"], !custom.isEmpty {
       return
@@ -104,17 +102,6 @@ struct WorkerPaths {
       try? fm.createDirectory(
         at: data.deletingLastPathComponent(), withIntermediateDirectories: true)
       try? fm.moveItem(at: legacyData, to: data)
-    }
-    guard fm.fileExists(atPath: legacyApprovalData.path) else { return }
-    try? fm.createDirectory(
-      at: data, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-    for name in ["rules.json", ".env", "last-run.log"] {
-      let src = legacyApprovalData.appendingPathComponent(name)
-      let dst = data.appendingPathComponent(name)
-      if fm.fileExists(atPath: src.path), !fm.fileExists(atPath: dst.path) {
-        try? fm.copyItem(at: src, to: dst)
-        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: dst.path)
-      }
     }
   }
 }
@@ -354,16 +341,38 @@ final class DesktopQueue {
       if let retry {
         try recover(jobs, app, retry, active: active)
       } else {
-        if active.isEmpty { try screen.idle() }
-        if limit == nil { snap.state = "config_error" }
-        if !probe && maint == nil {
-          try schedule(jobs, app, screen, active, waiting, paused ? 0 : (limit ?? 0))
-          if usageDue {
-            attemptAutoUsageRefresh(
-              app,
-              mode: isBusyForUsage ? "active" : "idle",
-              intervalSeconds: Int(usageInterval)
-            )
+        do {
+          if active.isEmpty { try screen.idle() }
+          if limit == nil { snap.state = "config_error" }
+          if !probe && maint == nil {
+            try schedule(jobs, app, screen, active, waiting, paused ? 0 : (limit ?? 0))
+            if usageDue {
+              attemptAutoUsageRefresh(
+                app,
+                mode: isBusyForUsage ? "active" : "idle",
+                intervalSeconds: Int(usageInterval)
+              )
+            }
+          }
+        } catch let e as Problem
+          where e.message == "draft_present" || e.message == "busy_or_draft"
+        {
+          if tryAutoClearReturnedWorkerDraft(app, recentWorkerPrompts: recentWorkerPrompts(jobs)) {
+            let fresh = try Screen(app)
+            if active.isEmpty { try fresh.idle() }
+            if limit == nil { snap.state = "config_error" }
+            if !probe && maint == nil {
+              try schedule(jobs, app, fresh, active, waiting, paused ? 0 : (limit ?? 0))
+              if usageDue {
+                attemptAutoUsageRefresh(
+                  app,
+                  mode: isBusyForUsage ? "active" : "idle",
+                  intervalSeconds: Int(usageInterval)
+                )
+              }
+            }
+          } else {
+            throw e
           }
         }
       }
@@ -416,6 +425,24 @@ final class DesktopQueue {
     var r = try JSONDecoder().decode(Request.self, from: Data((job["request"] ?? "").utf8))
     r.cancelFile = WorkerPaths.cancel(try need(job["id"], "invalid_job")).path
     return r
+  }
+
+  private func recentWorkerPrompts(_ jobs: Jobs) -> [String] {
+    guard let rows = try? jobs.query("SELECT request FROM jobs ORDER BY rowid DESC LIMIT 50") else {
+      return []
+    }
+    var prompts: [String] = []
+    var seen: Set<String> = []
+    for row in rows {
+      guard let raw = row["request"],
+        let req = try? JSONDecoder().decode(Request.self, from: Data(raw.utf8)),
+        let prompt = req.prompt?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !prompt.isEmpty,
+        seen.insert(prompt).inserted
+      else { continue }
+      prompts.append(prompt)
+    }
+    return prompts
   }
 
   private func schedule(
@@ -881,6 +908,14 @@ func checkQueue() throws {
   precondition(shouldAutoClearReturnedDraft(composerText: "  hello task\n", jobPrompt: "hello task"))
   precondition(!shouldAutoClearReturnedDraft(composerText: "user new draft", jobPrompt: "hello task"))
   precondition(!shouldAutoClearReturnedDraft(composerText: "", jobPrompt: "hello task"))
+  precondition(
+    findMatchingWorkerDraftPrompt(
+      composerText: "  worker prompt B \n", recentWorkerPrompts: ["worker prompt A", "worker prompt B"])
+      == "worker prompt B")
+  precondition(
+    findMatchingWorkerDraftPrompt(
+      composerText: "manual user draft", recentWorkerPrompts: ["worker prompt A", "worker prompt B"])
+      == nil)
   do {
     try validateTaskPaths(Request(op: "submit", folder: first.path, project: second.path))
     fatalError("project escaped folder")

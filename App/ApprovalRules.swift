@@ -118,14 +118,6 @@ struct ApprovalRules: Codable, Equatable {
             preferences.set(true, forKey: migrationKey)
             return existing
         }
-        let legacyFile = WorkerPaths.legacyApprovalData.appendingPathComponent("rules.json")
-        if ProcessInfo.processInfo.environment["GEMINI_WORKER_DATA_DIR"] == nil,
-           FileManager.default.fileExists(atPath: legacyFile.path) {
-            let existing = try load(from: legacyFile)
-            try? existing.save(to: file)
-            preferences.set(true, forKey: migrationKey)
-            return existing
-        }
         if preferences.bool(forKey: migrationKey) { throw CocoaError(.fileNoSuchFile) }
 
         var rules = Self()
