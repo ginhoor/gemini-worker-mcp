@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "mcp": {
+      "command": "/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker",
+      "args": ["mcp"]
+    }
+  }
+}
