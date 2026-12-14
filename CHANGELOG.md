@@ -12,6 +12,7 @@ All notable changes to **Gemini Worker MCP** are documented in this file.
   - Added `GeminiWorker install-plugin [--target antigravity|claude|all] [--uninstall]` and `GeminiWorker connect <agy|codex|claude|cursor|opencode|dsh> [--write|--remove]` (with `0600` backups and clean rollback).
 - **Opt-In Tailscale-Hardened Remote HTTP MCP (`GeminiWorker mcp-http`)**: Added zero-dependency pure Swift Streamable HTTP MCP gateway (off by default, loopback-only unless opted in) with 8-layer defense-in-depth (192-bit hidden path prefix, HMAC-SHA256 expiring `gwt1.` tokens with CIDR & `readonly` scope + JTI revocation, Fail2Ban, Origin/Host isolation, session-token binding, idle auto-shutdown watchdog, `0600` audit log, and `tailscale serve`/`funnel` helpers).
 - **Machine-Readable `client_action` & Contracts Documentation**: Added `client_action` guidance to job summaries and published [docs/CONTRACTS_AND_LIMITS.md](docs/CONTRACTS_AND_LIMITS.md) documenting the complete state machine, failure dispositions, locks, concurrency invariants, hard limits, and remote security model.
+- **Visible App Version in Menu Bar & Settings UI**: Display `v<version>` directly in the menu bar dropdown header/tooltip, the Settings window title bar, and a header version pill badge (with build tooltip) for instant at-a-glance verification.
 - **AI One-Click Setup Prompt**: Added copy-paste AI agent auto-setup prompt blocks to both `README.md` and `README.en.md`.
 
 ## [3.1.1] - 2026-12-14

@@ -17,7 +17,10 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
   private let state = MenuState()
   private var settingsWindow: NSWindow?
   private let headline = NSMenuItem(
-    title: L("Gemini Worker · 正在启动", "Gemini Worker · Starting"), action: nil, keyEquivalent: "")
+    title: L(
+      "Gemini Worker v\(resolvedAppVersion) · 正在启动",
+      "Gemini Worker v\(resolvedAppVersion) · Starting"),
+    action: nil, keyEquivalent: "")
   private let counts = NSMenuItem(title: "", action: nil, keyEquivalent: "")
   private let usageLine = NSMenuItem(
     title: L("额度 · 尚未读取", "Usage · Not Loaded"), action: nil, keyEquivalent: "")
@@ -297,7 +300,7 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let paused = FileManager.default.fileExists(atPath: WorkerPaths.paused.path)
     pause.title = paused ? L("继续派单", "Resume Dispatch") : L("暂停派单", "Pause Dispatch")
     let subtitle = paused ? L("已暂停派单", "Dispatch Paused") : value.description
-    headline.title = "Gemini Worker · " + subtitle
+    headline.title = "Gemini Worker v\(resolvedAppVersion) · " + subtitle
     counts.title = L(
       "运行中 \(value.running) / \(value.limit)    排队 \(value.waiting)",
       "Running \(value.running) / \(value.limit)    Queued \(value.waiting)")
@@ -380,7 +383,9 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         styleMask: [.titled, .closable, .miniaturizable],
         backing: .buffered,
         defer: false)
-      window.title = L("Gemini Worker 设置", "Gemini Worker Settings", lang: prefs.language)
+      window.title = L(
+        "Gemini Worker 设置 · v\(resolvedAppVersion)",
+        "Gemini Worker Settings · v\(resolvedAppVersion)", lang: prefs.language)
       window.isReleasedWhenClosed = false
       window.contentView = NSHostingView(
         rootView: SettingsView(
