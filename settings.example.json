@@ -9,5 +9,6 @@
     "folder": null
   },
   "folders": {},
-  "max_running": 5
+  "max_running": 5,
+  "auto_restart_gemini_mb": 3072
 }

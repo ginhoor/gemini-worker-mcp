@@ -29,6 +29,7 @@ If you subscribe to **Antigravity** / **Gemini** and spend most of your coding t
 - **Lossless Markdown Collection**: Prefers the official **Copy response** button (with full clipboard snapshot & restore) so long outputs, code blocks, and tables come back intact.
 - **Persistent Usage Limits Tracking**: Keeps Gemini's independent Settings → Usage limits window open and refreshes in place via the toolbar Reload button (1 min while active, 30 min while idle), without flickering open/close or blocking task scheduling.
 - **Zero-Token Event Watcher (`gemini-worker watch`)**: Watch one or multiple jobs with zero LLM token burn; exits immediately with compact JSON when any job finishes, fails, or hits a UI blocker.
+- **Idle Memory Guard & Low-Overhead AX**: Coalesced Accessibility scanning, progressive row walks, adaptive multi-track polling, and optional automatic graceful restart of bloated `Gemini.app` instances (default 3 GB threshold, idle & background only) with automatic reconnect.
 - **Native macOS Menu-Bar App & SwiftUI Settings**: Configure models, adjustable concurrency limit (`1–50`), fixed home directory, folder aliases, and optional approval rules (with portions of the macOS Accessibility & approval implementation adapted from MIT-licensed [`vorojar/gemini-ax`](https://github.com/vorojar/gemini-ax)).
 
 ## Screenshots & Preview

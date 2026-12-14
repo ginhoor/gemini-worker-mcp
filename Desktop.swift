@@ -79,6 +79,79 @@ func checkAX() throws -> AX {
   AXUIElementSetMessagingTimeout(a, 1.5)
   return a
 }
+
+func processResidentMemoryMB(pid: pid_t) -> Int? {
+  var info = proc_taskinfo()
+  let size = Int32(MemoryLayout<proc_taskinfo>.size)
+  let rc = proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, size)
+  guard rc == size else { return nil }
+  return Int(info.pti_resident_size / (1024 * 1024))
+}
+
+func geminiResidentMemoryMB() -> Int? {
+  guard
+    let app = NSRunningApplication.runningApplications(
+      withBundleIdentifier: "com.google.GeminiMacOS"
+    ).first
+  else { return nil }
+  return processResidentMemoryMB(pid: app.processIdentifier)
+}
+
+func shouldAutoRestartGemini(
+  rssMB: Int,
+  thresholdMB: Int,
+  activeCount: Int,
+  queuedCount: Int,
+  hasPendingRecoveryOrMaintenance: Bool,
+  isFrontmost: Bool,
+  hasDraft: Bool,
+  cooldownElapsed: Bool
+) -> Bool {
+  thresholdMB > 0
+    && rssMB >= thresholdMB
+    && activeCount == 0
+    && queuedCount == 0
+    && !hasPendingRecoveryOrMaintenance
+    && !isFrontmost
+    && !hasDraft
+    && cooldownElapsed
+}
+
+@discardableResult
+func restartGeminiAppGracefully() -> Bool {
+  guard
+    let running = NSRunningApplication.runningApplications(
+      withBundleIdentifier: "com.google.GeminiMacOS"
+    ).first
+  else { return false }
+  let oldPID = running.processIdentifier
+  guard running.terminate() else { return false }
+  let stopDeadline = now + 8.0
+  while now < stopDeadline && !running.isTerminated {
+    nap(0.25)
+  }
+  guard running.isTerminated else { return false }
+  let proc = Process()
+  proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+  proc.arguments = ["-g", "-b", "com.google.GeminiMacOS"]
+  do {
+    try proc.run()
+    proc.waitUntilExit()
+    guard proc.terminationStatus == 0 else { return false }
+  } catch {
+    return false
+  }
+  let startDeadline = now + 10.0
+  while now < startDeadline {
+    if let fresh = NSRunningApplication.runningApplications(
+      withBundleIdentifier: "com.google.GeminiMacOS"
+    ).first, fresh.processIdentifier != oldPID {
+      return true
+    }
+    nap(0.25)
+  }
+  return false
+}
 struct Screen {
   let pane: AX, composer: AX, box: AX
   let buttons: [String: AX], current: String
@@ -1194,8 +1267,15 @@ func inspectTurn(
   defer { if !currentOnly { restore(app, cid, original) } }
   guard let prompt = r.prompt, live.current == cid else { throw Problem("conversation_changed") }
   let allRows = live.rows
-  let rows = allRows.suffix(12).map { $0.walk(18, limit: 8000) }
-  guard let i = rows.lastIndex(where: { matchesPrompt($0, prompt) }) else {
+  // Progressive walk: inspect only the tail 4 rows first to avoid walking tens of thousands of
+  // old AX nodes on every poll; fall back to 12 rows only if the prompt is further up.
+  var rows = allRows.suffix(4).map { $0.walk(16, limit: 2500) }
+  var promptIndex = rows.lastIndex(where: { matchesPrompt($0, prompt) })
+  if promptIndex == nil && allRows.count > 4 {
+    rows = allRows.suffix(12).map { $0.walk(18, limit: 8000) }
+    promptIndex = rows.lastIndex(where: { matchesPrompt($0, prompt) })
+  }
+  guard let i = promptIndex else {
     let hasStop = live.button("stop_button") != nil
     if !currentOnly && stopIfStalled {
       throw Problem(hasStop ? "stalled_timeout_stop_unconfirmed" : "stalled_timeout_check_gemini")

@@ -405,6 +405,8 @@ final class Monitor {
     private let work = DesktopQueue.shared
     private var scanScheduled = false
     private var rescanRequested = false
+    private var lastScanUptime: TimeInterval = 0
+    private let minScanInterval: TimeInterval = 0.85
     private var initial = true
     private var sidebarTimer: Timer?
     private var sweepRequested = false
@@ -441,12 +443,12 @@ final class Monitor {
         }
         observer = result
         if onPrompts != nil {
-            let timer = Timer(timeInterval: 4, repeats: true) { [weak self] _ in
+            let timer = Timer(timeInterval: 8, repeats: true) { [weak self] _ in
                 guard let self else { return }
                 self.sweepRequested = true
                 self.scheduleScan()
             }
-            timer.tolerance = 0.5
+            timer.tolerance = 1.0
             RunLoop.main.add(timer, forMode: .common)
             sidebarTimer = timer
         }
@@ -459,16 +461,19 @@ final class Monitor {
         return true
     }
 
-    func scheduleScan() {
+    func scheduleScan(immediate: Bool = false) {
         guard !scanScheduled else {
             rescanRequested = true
             return
         }
         scanScheduled = true
-        DispatchQueue.main.async { [weak self] in
+        let elapsed = ProcessInfo.processInfo.systemUptime - lastScanUptime
+        let delay = immediate ? 0 : max(0, minScanInterval - elapsed)
+        let trigger: () -> Void = { [weak self] in
             guard let self else { return }
             let sweep = self.sweepRequested
             self.sweepRequested = false
+            self.lastScanUptime = ProcessInfo.processInfo.systemUptime
             self.work.async {
                 self.scan()
                 if sweep { self.visitPendingConversation() }
@@ -480,6 +485,11 @@ final class Monitor {
                     }
                 }
             }
+        }
+        if delay > 0.01 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: trigger)
+        } else {
+            DispatchQueue.main.async(execute: trigger)
         }
     }
 
