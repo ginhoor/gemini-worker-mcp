@@ -92,7 +92,7 @@ fi
 
 find_cert_hash() {
     local name="$1"
-    security find-identity -v -p codesigning 2>/dev/null \
+    security find-identity -p codesigning 2>/dev/null \
         | awk -F '"' -v target="$name" '$2==target {split($1,f," "); print f[2]}' \
         | sort -u | head -n 1
 }
