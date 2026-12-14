@@ -120,7 +120,7 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
 
     def test_version_and_bundled_resources(self) -> None:
         proc = self._run_cli("--version")
-        self.assertEqual(proc.stdout.strip(), "3.0.2")
+        self.assertEqual(proc.stdout.strip(), "3.0.3")
         assert self._bin_path is not None
         resources = self._bin_path.parent.parent / "Resources"
         self.assertTrue((resources / "SKILL.md").is_file())
@@ -279,6 +279,96 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
         self.assertEqual(done_evt["triggered_ids"], [job["job_id"]])
         self.assertEqual(done_evt["jobs"][0]["answer_len"], len("finished!"))
 
+    def test_history_wal_and_prune_retention(self) -> None:
+        # Submit one real job so ClientDB initializes queue.sqlite in WAL mode.
+        active = json.loads(
+            self._run_cli("submit", "--mode", "chat", "--prompt", "still queued").stdout
+        )
+        now = time.time()
+        old = now - 45 * 86400
+        recent = now - 120
+        conn = self._db()
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS maintenance (id TEXT PRIMARY KEY, op TEXT, requested REAL, done REAL, result TEXT, error TEXT)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS recovery (id TEXT PRIMARY KEY, requested REAL, error TEXT, allow_switch INTEGER)"
+        )
+        req_json = json.dumps({"mode": "chat", "model": "carbon", "prompt": "x"})
+        conn.execute(
+            "INSERT INTO jobs(id,created,changed,state,request,answer) VALUES(?,?,?,?,?,?)",
+            ("old-done", old, old, "done", req_json, "old answer"),
+        )
+        conn.execute(
+            "INSERT INTO jobs(id,created,changed,state,request,error) VALUES(?,?,?,?,?,?)",
+            ("old-err", old, old, "error", req_json, "gemini_server_error"),
+        )
+        conn.execute(
+            "INSERT INTO jobs(id,created,changed,state,request,error) VALUES(?,?,?,?,?,?)",
+            ("old-unconf", old, old, "unconfirmed", req_json, "runner_interrupted_check_gemini"),
+        )
+        conn.execute(
+            "INSERT INTO jobs(id,created,changed,state,request,answer) VALUES(?,?,?,?,?,?)",
+            ("recent-done", recent, recent, "done", req_json, "fresh answer"),
+        )
+        conn.execute(
+            "INSERT INTO maintenance(id,op,requested,done) VALUES(?,?,?,?)",
+            ("m-old", "refresh_usage", old, old),
+        )
+        conn.execute(
+            "INSERT INTO maintenance(id,op,requested,done) VALUES(?,?,?,NULL)",
+            ("m-pending", "clear_composer", old),
+        )
+        conn.execute(
+            "INSERT INTO recovery(id,requested,error,allow_switch) VALUES(?,?,?,1)",
+            ("old-done", old, "no_complete_answer"),
+        )
+        conn.commit()
+
+        hist = json.loads(self._run_cli("history", "--limit", "10").stdout)
+        self.assertTrue(hist["wal_mode"])
+        self.assertEqual(hist["journal_mode"], "wal")
+        self.assertEqual(hist["total_jobs"], 5)
+        self.assertEqual(hist["retention"], {"days": 30, "max_jobs": 1000})
+        self.assertEqual(hist["by_state"]["done"], 2)
+        self.assertEqual(hist["by_error"]["gemini_server_error"], 1)
+        self.assertEqual(len(hist["jobs"]), 5)
+
+        only_done = json.loads(self._run_cli("history", "--state", "done", "--limit", "5").stdout)
+        self.assertEqual({j["job_id"] for j in only_done["jobs"]}, {"old-done", "recent-done"})
+
+        stats_only = json.loads(self._run_cli("history", "--stats").stdout)
+        self.assertNotIn("jobs", stats_only)
+        self.assertEqual(stats_only["total_jobs"], 5)
+
+        dry = json.loads(self._run_cli("prune", "--dry-run").stdout)
+        self.assertTrue(dry["dry_run"])
+        self.assertEqual(dry["retention_days"], 30)
+        self.assertEqual(dry["retention_max_jobs"], 1000)
+        self.assertEqual(dry["deleted_jobs"], 2)
+        self.assertEqual(dry["deleted_maintenance"], 1)
+        self.assertEqual(dry["deleted_recovery"], 1)
+        self.assertEqual(dry["remaining_jobs"], 3)
+
+        # Dry run must not mutate DB.
+        after_dry = json.loads(self._run_cli("history", "--stats").stdout)
+        self.assertEqual(after_dry["total_jobs"], 5)
+
+        pruned = json.loads(self._run_cli("prune", "--vacuum").stdout)
+        self.assertFalse(pruned["dry_run"])
+        self.assertEqual(pruned["deleted_jobs"], 2)
+        self.assertEqual(pruned["deleted_maintenance"], 1)
+        self.assertEqual(pruned["deleted_recovery"], 1)
+        self.assertEqual(pruned["remaining_jobs"], 3)
+        self.assertTrue(pruned["wal_mode"])
+        self.assertTrue(pruned["vacuumed"])
+
+        remaining = json.loads(self._run_cli("history", "--limit", "10").stdout)
+        kept_ids = {j["job_id"] for j in remaining["jobs"]}
+        self.assertEqual(kept_ids, {active["job_id"], "old-unconf", "recent-done"})
+        self.assertEqual(remaining["maintenance_count"], 1)
+        self.assertEqual(remaining["recovery_count"], 0)
+
     def test_stdio_mcp_jsonrpc_protocol(self) -> None:
         assert self._bin_path is not None
         proc = subprocess.Popen(
@@ -328,7 +418,7 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
             }
         )
         self.assertEqual(init["result"]["serverInfo"]["name"], "gemini_worker")
-        self.assertEqual(init["result"]["serverInfo"]["version"], "3.0.2")
+        self.assertEqual(init["result"]["serverInfo"]["version"], "3.0.3")
 
         # Notification must not elicit a response.
         proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
