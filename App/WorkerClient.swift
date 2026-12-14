@@ -1,7 +1,7 @@
 import Foundation
 import SQLite3
 
-let workerAppVersion = "3.0.0"
+let workerAppVersion = "3.0.1"
 
 struct WorkerClient {
   static let busyStates: Set<String> = ["queued", "starting", "sending", "running"]

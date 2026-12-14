@@ -287,7 +287,7 @@ WORKER="/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker"
 - **实时快照 / 额度缓存**：`ready.json`、`usage.json`
 - **应用本体**：`/Applications/Gemini Worker.app`（内置菜单栏调度器、CLI、stdio MCP Server、共享 `SKILL.md` 与 DSH 适配器）
 
-> 从旧版本（v2.x 的 `Gemini Desktop Worker` / `Gemini AX`）升级时，App 启动与安装脚本会自动迁移已有配置、队列与审批规则，无需手动复制。
+> 从旧版本（v2.x 的 `Gemini Desktop Worker`）升级时，App 启动与安装脚本会自动迁移已有配置、队列与审批规则，无需手动复制。
 
 ---
 

@@ -587,9 +587,18 @@ func dispatchTurn(
   try s.idle()
   try validate(s)
   let before = s.rows.count
+  var wrotePrompt = false
+  var didPressSend = false
+  defer {
+    if wrotePrompt && !didPressSend {
+      clearExactWorkerDraft(
+        app, expectedPrompt: prompt, removeAttachment: dest == "new" && r.folder != nil)
+    }
+  }
   try require(
     AXUIElementSetAttributeValue(s.box, "AXValue" as CFString, prompt as CFString) == .success,
     "input_failed")
+  wrotePrompt = true
   nap()
   let ready: Screen = try until(3, "cannot_verify_input") {
     guard let screen = try? Screen(app), screen.box.text == prompt,
@@ -602,6 +611,7 @@ func dispatchTurn(
   try require(ax(send, "AXEnabled") as? Bool == true && ready.box.text == prompt, "send_not_ready")
   try require(canDrive(app), "user_interacting")
   try sending()
+  didPressSend = true
   send.press()
   nap(0.35)
   let active: Screen = try until(16, "send_unconfirmed_do_not_resend") {
@@ -686,6 +696,67 @@ func shouldAutoClearReturnedDraft(composerText: String, jobPrompt: String) -> Bo
   let draft = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
   let expected = jobPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
   return !draft.isEmpty && draft == expected
+}
+
+func findMatchingWorkerDraftPrompt(composerText: String, recentWorkerPrompts: [String]) -> String? {
+  let draft = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard !draft.isEmpty else { return nil }
+  return recentWorkerPrompts.first {
+    shouldAutoClearReturnedDraft(composerText: draft, jobPrompt: $0)
+  }
+}
+
+@discardableResult
+func clearExactWorkerDraft(
+  _ app: AX, expectedPrompt: String, removeAttachment: Bool
+) -> Bool {
+  guard let live = try? Screen(app) else { return false }
+  let existingDraft = ax(live.box, "AXValue") as? String ?? ""
+  guard shouldAutoClearReturnedDraft(composerText: existingDraft, jobPrompt: expectedPrompt) else {
+    return false
+  }
+  guard AXUIElementSetAttributeValue(live.box, "AXValue" as CFString, "" as CFString) == .success
+  else {
+    return false
+  }
+  let cleared: Bool =
+    (try? until(2, "draft_clear_failed") {
+      guard let cur = try? Screen(app), (ax(cur.box, "AXValue") as? String ?? "").isEmpty else {
+        return nil as Bool?
+      }
+      return true
+    }) ?? false
+  guard cleared else { return false }
+  if removeAttachment, let cur = try? Screen(app), containsSelection(cur),
+    let remove = cur.controls.first(where: {
+      ["移除", "Remove", "移除此选择", "Remove selection"].contains($0.label)
+    })
+  {
+    remove.press(0.35)
+    _ = try? until(3, "attachment_remove_failed") {
+      guard let clean = try? Screen(app), !containsSelection(clean) else {
+        return nil as Bool?
+      }
+      return true
+    }
+  }
+  return true
+}
+
+@discardableResult
+func tryAutoClearReturnedWorkerDraft(_ app: AX, recentWorkerPrompts: [String]) -> Bool {
+  guard !recentWorkerPrompts.isEmpty, canDrive(app), let live = try? Screen(app) else {
+    return false
+  }
+  let existingDraft = ax(live.box, "AXValue") as? String ?? ""
+  guard
+    let matched = findMatchingWorkerDraftPrompt(
+      composerText: existingDraft, recentWorkerPrompts: recentWorkerPrompts)
+  else {
+    return false
+  }
+  return clearExactWorkerDraft(
+    app, expectedPrompt: matched, removeAttachment: live.current == "new")
 }
 
 struct ClearReport: Encodable {
@@ -1153,31 +1224,7 @@ func inspectTurn(
   func clearReturnedWorkerDraft() {
     nap(0.3)
     guard let after = try? Screen(app), after.current == cid else { return }
-    let existingDraft = ax(after.box, "AXValue") as? String ?? ""
-    guard shouldAutoClearReturnedDraft(composerText: existingDraft, jobPrompt: prompt) else {
-      return
-    }
-    if AXUIElementSetAttributeValue(after.box, "AXValue" as CFString, "" as CFString) == .success {
-      _ = try? until(2, "draft_clear_failed") {
-        guard let live = try? Screen(app), (ax(live.box, "AXValue") as? String ?? "").isEmpty else {
-          return nil as Bool?
-        }
-        return true
-      }
-    }
-    if r.folder != nil, let live = try? Screen(app), live.current == cid, containsSelection(live),
-      let remove = live.controls.first(where: {
-        ["移除", "Remove", "移除此选择", "Remove selection"].contains($0.label)
-      })
-    {
-      remove.press(0.35)
-      _ = try? until(3, "attachment_remove_failed") {
-        guard let clean = try? Screen(app), clean.current == cid, !containsSelection(clean) else {
-          return nil as Bool?
-        }
-        return true
-      }
-    }
+    _ = clearExactWorkerDraft(app, expectedPrompt: prompt, removeAttachment: r.folder != nil)
   }
 
   func pressVerifiedStop(_ stop: AX, failureError: String) throws -> Bool {
