@@ -5,10 +5,10 @@ import os
 let axLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? defaultBundleID, category: "Accessibility")
 
 let geminiBundleID = "com.google.GeminiMacOS"
-private let allowButtonIDs: Set<String> = ["tab_stop_允许", "tab_stop_Allow"]
-private let denyButtonIDs: Set<String> = ["tab_stop_拒绝", "tab_stop_Deny"]
-private let commandTitles: Set<String> = ["运行命令", "Run command"]
-private let inlineCommandLabels: Set<String> = ["命令", "Command"]
+private let allowButtonIDs: Set<String> = ["tab_stop_允许", "tab_stop_允許", "tab_stop_Allow", "tab_stop_許可"]
+private let denyButtonIDs: Set<String> = ["tab_stop_拒绝", "tab_stop_拒絕", "tab_stop_Deny", "tab_stop_拒否"]
+private let commandTitles: Set<String> = ["运行命令", "執行命令", "Run command", "コマンドを実行"]
+private let inlineCommandLabels: Set<String> = ["命令", "Command", "コマンド"]
 private let recentConversationRowCount = 8
 let readOnlyCommands = ["/usr/bin/true", "/bin/pwd", "/usr/bin/uname -m"]
 let defaultReadOnlyCommands = Set(readOnlyCommands)
@@ -38,8 +38,7 @@ private func axChildTail(_ element: AXUIElement, limit: Int) -> [AXUIElement]? {
 }
 
 func log(_ message: String) {
-    print(message)
-    fflush(stdout)
+    WorkerLogger.info(message)
 }
 
 func allowsReadOnlyCommand(_ command: String?, allowed: Set<String> = defaultReadOnlyCommands) -> Bool {
@@ -327,7 +326,11 @@ struct SidebarQueue {
     private var retryAfter: [String: TimeInterval] = [:]
 
     static func needsAttention(_ label: String) -> Bool {
-        ["，需要注意", ", Needs attention", ", Needs Attention", "，需要注意。"].contains { label.hasSuffix($0) }
+        [
+            "，需要注意", "，需要注意。", "，需要注意！",
+            ", Needs attention", ", Needs Attention",
+            "，要注意", "、要注意",
+        ].contains { label.hasSuffix($0) }
     }
 
     mutating func next(_ ids: [String], now: TimeInterval, excluding visible: Set<String> = []) -> String? {
@@ -361,9 +364,12 @@ private struct Sidebar {
         var buttons: [String: AXUIElement] = [:]
         var selection: [String] = []
         var pending: [String] = []
-        if let newChat = controls.first(where: {
-            $0.role == kAXButtonRole && ["发起新对话", "New chat", "Start new chat"].contains($0.label ?? "")
-        }) {
+        let newChatCandidate = controls.first(where: {
+            $0.role == kAXButtonRole && isNewChatButtonLabel($0.label ?? "")
+        }) ?? controls.first(where: {
+            $0.role == kAXButtonRole && $0.identifier != "sidebar_toggle" && !$0.identifier.hasPrefix("sidebar.conversation.")
+        })
+        if let newChat = newChatCandidate {
             buttons[Self.newChat] = newChat.element
             if axValue(newChat.element, kAXSelectedAttribute) as? Bool == true { selection.append(Self.newChat) }
         }
@@ -540,37 +546,32 @@ final class Monitor {
     }
 
     private func copyMarkdownFromReplyButton(_ copyButton: AXUIElement) -> String? {
-        let (previousString, previousChangeCount): (String?, Int) = runOnMain {
-            let pb = NSPasteboard.general
-            return (pb.string(forType: .string), pb.changeCount)
+        let pb = NSPasteboard.general
+        let snapshot = PasteboardSnapshot.capture(pb)
+        var copiedCount: Int?
+        defer {
+            if let copiedCount {
+                _ = snapshot.restore(ifChangeCountEquals: copiedCount, to: pb)
+            }
         }
+        let beforePress = runOnMain { pb.changeCount }
         AXUIElementSetMessagingTimeout(copyButton, 1.5)
         let status = AXUIElementPerformAction(copyButton, kAXPressAction as CFString)
         guard status == .success || status == .cannotComplete else {
             axLog.notice("copy-button AXPress failed: \(status.rawValue, privacy: .public)")
             return nil
         }
-        var copied: String?
         for _ in 0..<15 {
             Thread.sleep(forTimeInterval: 0.05)
-            let result: String? = runOnMain {
-                let pb = NSPasteboard.general
-                guard pb.changeCount != previousChangeCount else { return nil }
-                return pb.string(forType: .string)
-            }
-            if let result {
-                copied = result
-                break
+            let current: (Int, String?) = runOnMain { (pb.changeCount, pb.string(forType: .string)) }
+            if current.0 != beforePress {
+                copiedCount = current.0
+                if let text = current.1, !text.isEmpty {
+                    return text
+                }
             }
         }
-        runOnMain {
-            if let previousString {
-                let pb = NSPasteboard.general
-                pb.clearContents()
-                pb.setString(previousString, forType: .string)
-            }
-        }
-        return copied
+        return nil
     }
 
     private func recordInspectedReply(_ replyID: String) {
@@ -841,14 +842,6 @@ final class Monitor {
         return true
     }
 
-    private func reviewCandidate() -> (count: Int, review: CommandReview?) {
-        let prompts = findPrompts().prompts
-        guard prompts.count == 1, let prompt = prompts.first, let command = prompt.command else {
-            return (prompts.count, nil)
-        }
-        return (1, CommandReview(prompt: prompt, command: command))
-    }
-
     private func pressReviewedPrompt(_ review: CommandReview) -> ApprovalResult {
         guard case .geminiCard(let prompt) = review.target else { return .changed }
         let current: Prompt
@@ -895,81 +888,6 @@ final class Monitor {
         work.async {
             let result = self.pressReviewedPrompt(review)
             DispatchQueue.main.async { completion(result) }
-        }
-    }
-
-    func approveOnce() -> Int32 {
-        let (count, candidate) = reviewCandidate()
-        guard let candidate else {
-            log("需要恰好一张可读取命令文本的 Gemini 确认卡片。当前找到 \(count) 张。")
-            return 69
-        }
-
-        log("Gemini 卡片的命令文本\n\n\(candidate.displayCommand)\n")
-        log("请核对 Gemini 中的完整命令。输入 ALLOW 并回车，仅确认这一张卡片。")
-        guard readLine() == "ALLOW" else {
-            log("已退出。")
-            return 1
-        }
-
-        switch pressReviewedPrompt(candidate) {
-        case .changed:
-            log("卡片已变化或按钮不可用。")
-            return 75
-        case .pressed(let result, let dismissed):
-            log("向当前 Gemini 卡片的「允许」发送了一次 AXPress，返回码 \(result.rawValue)。")
-            if dismissed {
-                log("已确认原命令卡片消失。请在 Gemini 查看脚本执行结果。")
-                return 0
-            }
-            log("尚未确认卡片关闭，请在 Gemini 中查看当前状态。")
-            return 75
-        }
-    }
-
-    func inspectRecentAX() {
-        let windows = axValue(application, kAXWindowsAttribute) as? [AXUIElement] ?? []
-        log("扫描到 \(windows.count) 个 Gemini 窗口：")
-        for (wIndex, window) in windows.enumerated() {
-            let root = Node(window)
-            guard let conversation = findConversation(in: root) else {
-                log("窗口 \(wIndex)：未找到标准会话容器")
-                continue
-            }
-            log("窗口 \(wIndex)：找到会话容器，最近 \(conversation.rows.count) 行")
-            for (rIndex, row) in conversation.rows.enumerated() {
-                var stack: [(node: Node, depth: Int)] = [(row, 0)]
-                var visited = 0
-                var hasCodeWidget = false
-                var lines: [String] = []
-                while let (node, depth) = stack.popLast(), visited < 200 {
-                    visited += 1
-                    var attrNames: CFArray?
-                    let attrs = (AXUIElementCopyAttributeNames(node.element, &attrNames) == .success ? attrNames as? [String] : nil) ?? []
-                    var actionNames: CFArray?
-                    let actions = (AXUIElementCopyActionNames(node.element, &actionNames) == .success ? actionNames as? [String] : nil) ?? []
-                    let value = axValue(node.element, kAXValueAttribute) as? String
-                    let title = axValue(node.element, kAXTitleAttribute) as? String
-                    let desc = axValue(node.element, kAXDescriptionAttribute) as? String
-                    let help = axValue(node.element, kAXHelpAttribute) as? String
-                    let combined = [value, title, desc, help].compactMap { $0 }.joined(separator: " | ")
-                    if node.identifier.contains("code-widget") || combined.contains("ax-probe") {
-                        hasCodeWidget = true
-                    }
-                    let indent = String(repeating: "  ", count: min(depth, 8))
-                    let preview = combined.replacingOccurrences(of: "\n", with: "\\n").prefix(100)
-                    lines.append("\(indent)[\(depth)] \(node.role) id=\(node.identifier.prefix(40)) kids=\(node.children.count) actions=\(actions.prefix(6)) attrs=\(attrs.count) \"\(preview)\"")
-                    if !node.children.isEmpty && depth < 12 {
-                        for child in node.children.suffix(40).reversed() {
-                            stack.append((Node(child), depth + 1))
-                        }
-                    }
-                }
-                if hasCodeWidget {
-                    log("=== 窗口 \(wIndex) 含代码块的行 row \(rIndex) ===")
-                    for line in lines.prefix(40) { log(line) }
-                }
-            }
         }
     }
 

@@ -1,0 +1,95 @@
+import AppKit
+import ApplicationServices
+
+public func runGeminiWorkerMain() -> Never {
+  let arguments = Array(CommandLine.arguments.dropFirst())
+  if (arguments.isEmpty || arguments == ["--settings"]) && Bundle.main.bundleIdentifier != nil {
+    umask(0o077)
+    WorkerPaths.migrateLegacyStorageIfNeeded()
+    WorkerPaths.ensureDefaultSettingsIfNeeded()
+    guard DesktopQueue.takeOwnership() else { exit(73) }
+    let app = NSApplication.shared
+    let menu = GeminiMenu()
+    app.setActivationPolicy(.accessory)
+    app.delegate = menu
+    withExtendedLifetime(menu) { app.run() }
+    exit(0)
+  }
+
+  switch arguments {
+  case ["--help"], ["-h"]:
+    print(
+      """
+      Gemini Worker \(workerAppVersion) — macOS Menu-Bar Scheduler, CLI & stdio MCP Server
+      Usage:
+        GeminiWorker [--settings]                  Run menu-bar app (inside Gemini Worker.app)
+        GeminiWorker mcp                           Start stdio MCP server (gemini_worker)
+        GeminiWorker health                        Check worker health, queue and usage
+        GeminiWorker doctor [--ax]                 Run diagnostics (optional redacted AX tree)
+        GeminiWorker submit [--mode chat|task] [--model ...] [--project DIR] [--prompt TEXT]
+        GeminiWorker followup <job_id> [--prompt TEXT]
+        GeminiWorker status <job_id>
+        GeminiWorker result <job_id> [--wait N]
+        GeminiWorker watch [job_ids...] [--all-active] [--poll SEC] [--max-wait SEC] [--idle-alert SEC]
+        GeminiWorker recover <job_id> [--current-only]
+        GeminiWorker cancel <job_id>
+        GeminiWorker clear-blocker --confirm [--keep-draft] [--cancel-queued]
+        GeminiWorker usage [--refresh]
+        GeminiWorker history [--limit N] [--state STATE] [--stats]
+        GeminiWorker prune [--days N] [--keep N] [--dry-run] [--vacuum]
+        GeminiWorker sync-skills [--target DIR]    Copy bundled SKILL.md to local agent skill dirs
+        GeminiWorker install-cli                   Symlink ~/.local/bin/gemini-worker
+        GeminiWorker serve                         Ensure menu-bar app is running
+        GeminiWorker --check | --version | --help
+      """)
+    exit(0)
+  case ["--version"], ["-v"]:
+    print(resolvedAppVersion)
+    exit(0)
+  case ["--check"]:
+    do {
+      try runLightweightSelfCheck()
+      print("Gemini Worker \(workerAppVersion) self-check passed.")
+      exit(0)
+    } catch let e as Problem {
+      fputs("Self-check failed: \(e.message)\n", stderr)
+      exit(1)
+    } catch {
+      fputs("Self-check failed: \(error.localizedDescription)\n", stderr)
+      exit(1)
+    }
+  default:
+    umask(0o077)
+    do {
+      let code = try runWorkerCLI(arguments)
+      exit(code)
+    } catch let e as Problem {
+      fputs("Error: \(e.message)\n", stderr)
+      exit(1)
+    } catch {
+      fputs("Error: \(error.localizedDescription)\n", stderr)
+      exit(1)
+    }
+  }
+}
+
+/// Fast release-binary smoke check (comprehensive unit tests live in tests/GeminiWorkerTests).
+private func runLightweightSelfCheck() throws {
+  let fm = FileManager.default
+  let dir = fm.temporaryDirectory.appendingPathComponent("gemini-worker-smoke-\(UUID().uuidString)")
+  try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+  defer { try? fm.removeItem(at: dir) }
+
+  let cfg = dir.appendingPathComponent("settings.json")
+  WorkerPaths.ensureDefaultSettingsIfNeeded(at: cfg)
+  let prefs = try Preferences.load(cfg)
+  try require(prefs.maxRunning == Preferences.defaultMaxRunning, "default_max_running")
+
+  let store = try QueueStore(inDataDir: dir)
+  try require(store.currentJournalMode() == "wal", "wal_mode_required")
+
+  let server = MCPServer(client: WorkerClient(dataDir: dir, configURL: cfg, allowLaunch: false))
+  let listResp = server.handleRequest(id: 1, method: "tools/list", params: [:])
+  let tools = (listResp["result"] as? [String: Any])?["tools"] as? [[String: Any]] ?? []
+  try require(tools.count == 10, "expected_10_mcp_tools")
+}

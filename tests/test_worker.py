@@ -18,6 +18,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+REPO_VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
 EXPECTED_TOOLS = {
     "health_check",
     "submit",
@@ -28,6 +29,7 @@ EXPECTED_TOOLS = {
     "cancel_job",
     "clear_blocker",
     "usage_limits",
+    "list_jobs",
 }
 
 
@@ -120,12 +122,68 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
 
     def test_version_and_bundled_resources(self) -> None:
         proc = self._run_cli("--version")
-        self.assertEqual(proc.stdout.strip(), "3.0.3")
+        self.assertEqual(proc.stdout.strip(), REPO_VERSION)
         assert self._bin_path is not None
         resources = self._bin_path.parent.parent / "Resources"
         self.assertTrue((resources / "SKILL.md").is_file())
         self.assertTrue((resources / "adapters/dsh/dsh-project.mjs").is_file())
         self.assertTrue((resources / "adapters/dsh/dsh-project-context.mjs").is_file())
+
+    def test_doctor_custom_models_bilingual_prompt_and_sync_skills(self) -> None:
+        doc = json.loads(self._run_cli("doctor").stdout)
+        self.assertEqual(doc["app_version"], REPO_VERSION)
+        self.assertTrue(doc["config_valid"])
+        self.assertIsInstance(doc["checks"], list)
+
+        # Custom models configured in settings.json work in submit.
+        cfg = json.loads(self.config_file.read_text(encoding="utf-8"))
+        cfg["custom_models"] = ["oxygen"]
+        self.config_file.write_text(json.dumps(cfg), encoding="utf-8")
+
+        home_tmp = Path(tempfile.mkdtemp(prefix="gw-i18n-", dir=str(Path.home())))
+        self.addCleanup(lambda: home_tmp.rmdir() if home_tmp.exists() else None)
+
+        en_job = json.loads(
+            self._run_cli(
+                "submit",
+                "--mode",
+                "task",
+                "--model",
+                "oxygen",
+                "--project",
+                str(home_tmp),
+                "--prompt",
+                "Inspect build pipeline",
+            ).stdout
+        )
+        self.assertEqual(en_job["model"], "oxygen")
+
+        zh_job = json.loads(
+            self._run_cli(
+                "submit",
+                "--mode",
+                "task",
+                "--project",
+                str(home_tmp),
+                "--prompt",
+                "检查构建流程",
+            ).stdout
+        )
+
+        conn = self._db()
+        en_req = json.loads(
+            conn.execute("SELECT request FROM jobs WHERE id=?", (en_job["job_id"],)).fetchone()["request"]
+        )
+        zh_req = json.loads(
+            conn.execute("SELECT request FROM jobs WHERE id=?", (zh_job["job_id"],)).fetchone()["request"]
+        )
+        self.assertTrue(en_req["prompt"].startswith("Current project directory:"))
+        self.assertTrue(zh_req["prompt"].startswith("当前项目目录："))
+
+        skill_target = Path(self.tmp.name) / "custom-skills"
+        synced = json.loads(self._run_cli("sync-skills", "--target", str(skill_target)).stdout)
+        self.assertEqual(synced["count"], 1)
+        self.assertTrue((skill_target / "gemini-worker/SKILL.md").is_file())
 
     def test_submit_dedup_followup_and_cancel(self) -> None:
         first = json.loads(
@@ -418,7 +476,7 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
             }
         )
         self.assertEqual(init["result"]["serverInfo"]["name"], "gemini_worker")
-        self.assertEqual(init["result"]["serverInfo"]["version"], "3.0.3")
+        self.assertEqual(init["result"]["serverInfo"]["version"], REPO_VERSION)
 
         # Notification must not elicit a response.
         proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
@@ -429,8 +487,12 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
         self.assertIn("result", ping)
 
         listed = rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}})
-        tool_names = {t["name"] for t in listed["result"]["tools"]}
+        tools = listed["result"]["tools"]
+        tool_names = {t["name"] for t in tools}
         self.assertEqual(tool_names, EXPECTED_TOOLS)
+        for tool in tools:
+            self.assertIn("annotations", tool)
+            self.assertIn("readOnlyHint", tool["annotations"])
 
         bad_submit = rpc(
             {
@@ -452,6 +514,17 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
         )
         self.assertTrue(bad_clear["result"]["isError"])
 
+        # Strict JSON boolean validation: numeric 1 must NOT pass confirm_clear.
+        bad_clear_int = rpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 51,
+                "method": "tools/call",
+                "params": {"name": "clear_blocker", "arguments": {"confirm_clear": 1}},
+            }
+        )
+        self.assertTrue(bad_clear_int["result"]["isError"])
+
         good_submit = rpc(
             {
                 "jsonrpc": "2.0",
@@ -464,6 +537,20 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
         submitted = json.loads(good_submit["result"]["content"][0]["text"])
         self.assertEqual(submitted["state"], "queued")
 
+        # Strict JSON int validation: boolean True must NOT pass wait_seconds.
+        bad_wait_bool = rpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 61,
+                "method": "tools/call",
+                "params": {
+                    "name": "result_by_id",
+                    "arguments": {"job_id": submitted["job_id"], "wait_seconds": True},
+                },
+            }
+        )
+        self.assertTrue(bad_wait_bool["result"]["isError"])
+
         status = rpc(
             {
                 "jsonrpc": "2.0",
@@ -475,8 +562,50 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
         self.assertFalse(status["result"]["isError"])
         self.assertEqual(json.loads(status["result"]["content"][0]["text"])["job_id"], submitted["job_id"])
 
+        listed_jobs = rpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {"name": "list_jobs", "arguments": {"limit": 10}},
+            }
+        )
+        self.assertFalse(listed_jobs["result"]["isError"])
+        lj_payload = json.loads(listed_jobs["result"]["content"][0]["text"])
+        self.assertEqual(lj_payload["total_jobs"], 1)
+
+        # Cancel an in-flight long wait via notifications/cancelled so shutdown doesn't block 15s.
+        proc.stdin.write(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "result_by_id",
+                        "arguments": {"job_id": submitted["job_id"], "wait_seconds": 15},
+                    },
+                }
+            )
+            + "\n"
+        )
+        proc.stdin.flush()
+        time.sleep(0.15)
+        proc.stdin.write(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": {"requestId": 9, "reason": "client_cancelled"},
+                }
+            )
+            + "\n"
+        )
+        proc.stdin.flush()
+        t0 = time.monotonic()
         proc.stdin.close()
         proc.wait(timeout=5)
+        self.assertLess(time.monotonic() - t0, 3.0)
         self.assertEqual(proc.returncode, 0)
 
     def test_stdio_mcp_with_official_python_sdk_if_available(self) -> None:

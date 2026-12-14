@@ -56,7 +56,7 @@ repo_root=$(cd "$script_dir/.." && pwd)
 cd "$repo_root"
 
 if [[ -z "$version" ]]; then
-    raw_ver=$(awk -F'"' '/^app_version=/ {print $2; exit}' scripts/build.sh)
+    raw_ver=$(tr -d ' \t\r\n' < "$repo_root/VERSION")
     version="v${raw_ver#v}"
 fi
 clean_ver="${version#v}"

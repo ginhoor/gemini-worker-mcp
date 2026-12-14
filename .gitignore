@@ -1,4 +1,6 @@
 .DS_Store
+.build/
+.swiftpm/
 __pycache__/
 *.pyc
 .pytest_cache/

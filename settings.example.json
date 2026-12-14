@@ -1,4 +1,5 @@
 {
+  "language": "auto",
   "chat": {
     "model": "carbon",
     "thinking": "high"
@@ -8,9 +9,11 @@
     "model": "carbon",
     "folder": null
   },
+  "custom_models": [],
   "folders": {},
   "max_running": 5,
   "auto_restart_gemini_mb": 3072,
   "retention_days": 30,
-  "retention_max_jobs": 1000
+  "retention_max_jobs": 1000,
+  "queue_expire_seconds": 3600
 }

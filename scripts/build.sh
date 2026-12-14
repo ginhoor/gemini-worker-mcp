@@ -10,8 +10,16 @@ universal=0
 dist_dir="${GEMINI_WORKER_DIST_DIR:-$HOME/.local/share/gemini-worker-mcp/dist}"
 sign_identity="${GEMINI_WORKER_SIGN_IDENTITY:-}"
 bundle_id="${GEMINI_WORKER_BUNDLE_ID:-io.github.ginhoor.gemini-worker}"
-app_version="3.0.3"
-app_build="45"
+script_dir=$(cd "$(dirname "$0")" && pwd)
+repo_root=$(cd "$script_dir/.." && pwd)
+cd "$repo_root"
+
+if [[ ! -f "$repo_root/VERSION" ]]; then
+    echo "Missing VERSION file at $repo_root/VERSION" >&2
+    exit 1
+fi
+app_version=$(tr -d ' \t\r\n' < "$repo_root/VERSION")
+app_build="46"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -50,9 +58,12 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-script_dir=$(cd "$(dirname "$0")" && pwd)
-repo_root=$(cd "$script_dir/.." && pwd)
-cd "$repo_root"
+# Verify VERSION matches workerAppVersion in App/L10n.swift to prevent version drift.
+swift_ver=$(awk -F'"' '/^let workerAppVersion = / {print $2; exit}' App/L10n.swift)
+if [[ -n "$swift_ver" && "$swift_ver" != "$app_version" ]]; then
+    echo "Version mismatch: VERSION='$app_version' vs App/L10n.swift='$swift_ver'" >&2
+    exit 1
+fi
 
 stage=$(mktemp -d "${TMPDIR:-/tmp}/gemini-worker-build.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
@@ -75,11 +86,11 @@ if [[ -d "adapters/dsh" ]]; then
 fi
 
 if [[ "$universal" -eq 1 ]]; then
-    xcrun swiftc -warnings-as-errors -O -target arm64-apple-macos14.0 Desktop.swift App/*.swift -o "$stage/GeminiWorker-arm64"
-    xcrun swiftc -warnings-as-errors -O -target x86_64-apple-macos14.0 Desktop.swift App/*.swift -o "$stage/GeminiWorker-x86_64"
+    xcrun swiftc -warnings-as-errors -O -target arm64-apple-macos14.0 App/*.swift Entry/*.swift -o "$stage/GeminiWorker-arm64"
+    xcrun swiftc -warnings-as-errors -O -target x86_64-apple-macos14.0 App/*.swift Entry/*.swift -o "$stage/GeminiWorker-x86_64"
     lipo -create "$stage/GeminiWorker-arm64" "$stage/GeminiWorker-x86_64" -output "$app/Contents/MacOS/GeminiWorker"
 else
-    xcrun swiftc -warnings-as-errors -O Desktop.swift App/*.swift -o "$app/Contents/MacOS/GeminiWorker"
+    xcrun swiftc -warnings-as-errors -O App/*.swift Entry/*.swift -o "$app/Contents/MacOS/GeminiWorker"
 fi
 
 cat > "$app/Contents/Info.plist" <<PLIST

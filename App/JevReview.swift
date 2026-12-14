@@ -98,7 +98,7 @@ enum JevReview {
         guard let reply = try? JSONDecoder().decode(Reply.self, from: data),
               let answer = reply.answers[questionID], answer.type == "noul",
               answer.noul.isFinite else {
-            return .unavailable(reason: "响应格式无法解析")
+            return .unavailable(reason: L("响应格式无法解析", "Unable to parse review response"))
         }
         let clampedThreshold = min(max(threshold, 0.5), 1.0)
         return answer.noul >= clampedThreshold ? .approved(score: answer.noul) : .rejected(score: answer.noul)
@@ -127,14 +127,14 @@ enum JevReview {
     static func review(command: String, configuration: URL, threshold: Double = defaultThreshold,
                        instructions: String? = nil) async -> Decision {
         guard let key = apiKey(in: configuration) else {
-            return .unavailable(reason: "未配置有效 TYPESAFE_API_KEY")
+            return .unavailable(reason: L("未配置有效 TYPESAFE_API_KEY", "Missing valid TYPESAFE_API_KEY"))
         }
         let trimmedInstructions = instructions?.trimmingCharacters(in: .whitespacesAndNewlines)
         let prompt = (trimmedInstructions?.isEmpty == false) ? trimmedInstructions! : defaultInstructions
         guard let request = try? request(for: command, key: key, instructions: prompt) else {
-            return .unavailable(reason: "请求构建失败")
+            return .unavailable(reason: L("请求构建失败", "Failed to build review request"))
         }
-        guard !Task.isCancelled else { return .unavailable(reason: "已取消") }
+        guard !Task.isCancelled else { return .unavailable(reason: L("已取消", "Cancelled")) }
 
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForResource = 8.0
@@ -142,13 +142,13 @@ enum JevReview {
         defer { session.finishTasksAndInvalidate() }
         do {
             let (data, response) = try await session.data(for: request)
-            guard !Task.isCancelled else { return .unavailable(reason: "已取消") }
+            guard !Task.isCancelled else { return .unavailable(reason: L("已取消", "Cancelled")) }
             guard let http = response as? HTTPURLResponse else {
-                return .unavailable(reason: "无效网络响应")
+                return .unavailable(reason: L("无效网络响应", "Invalid network response"))
             }
             return evaluate(data, status: http.statusCode, threshold: threshold)
         } catch {
-            return .unavailable(reason: "请求超时或网络异常")
+            return .unavailable(reason: L("请求超时或网络异常", "Request timed out or network error"))
         }
     }
 }
