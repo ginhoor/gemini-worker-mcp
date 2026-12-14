@@ -594,20 +594,49 @@ func restore(_ app: AX, _ cid: String, _ original: String) -> Bool {
   return false
 }
 
+func ensureIdleScreen(
+  _ app: AX,
+  _ screen: Screen,
+  leavingRunning: Bool = false,
+  recentWorkerPrompts: [String] = []
+) throws -> Screen {
+  do {
+    try screen.idle(leavingRunning: leavingRunning)
+    return screen
+  } catch let e as Problem where e.message == "draft_present" || e.message == "busy_or_draft" {
+    // Allow brief SwiftUI AX settling right after switching conversations before judging draft state.
+    nap(0.25)
+    if let settled = try? Screen(app), settled.current == screen.current {
+      if (try? settled.idle(leavingRunning: leavingRunning)) != nil {
+        return settled
+      }
+    }
+    if tryAutoClearReturnedWorkerDraft(app, recentWorkerPrompts: recentWorkerPrompts) {
+      let cleaned = try Screen(app)
+      try require(cleaned.current == screen.current, "context_changed")
+      try cleaned.idle(leavingRunning: leavingRunning)
+      return cleaned
+    }
+    throw e
+  }
+}
+
 func dispatchTurn(
   _ r: Request, _ app: AX, _ start: Screen, leavingRunning: Bool = false,
+  recentWorkerPrompts: [String] = [],
   sending: () throws -> Void
 ) throws
   -> String
 {
   let prompt = try need(r.prompt, "prompt_required")
   try require(canDrive(app), "user_interacting")
-  try start.idle(leavingRunning: leavingRunning)
+  let readyStart = try ensureIdleScreen(
+    app, start, leavingRunning: leavingRunning, recentWorkerPrompts: recentWorkerPrompts)
   let mode = try need(r.mode, "mode_required")
   let model = try need(r.model, "model_required")
   let dest = r.conversation ?? "new"
-  var s = try select(app, dest, from: start, leavingRunning: leavingRunning)
-  try s.idle()
+  var s = try select(app, dest, from: readyStart, leavingRunning: leavingRunning)
+  s = try ensureIdleScreen(app, s, recentWorkerPrompts: recentWorkerPrompts)
   let existing = Set(s.buttons.keys)
   if dest == "new" {
     try require(!containsSelection(s), "existing_attachment")
@@ -624,7 +653,7 @@ func dispatchTurn(
         return after
       }
     }
-    try s.idle()
+    s = try ensureIdleScreen(app, s, recentWorkerPrompts: recentWorkerPrompts)
     try require(!containsSelection(s), "existing_attachment")
     try selectModel(s, model, r.thinking)
     if let folder = r.folder {
@@ -657,7 +686,7 @@ func dispatchTurn(
     try require(!canceled(r), "canceled_before_send")
   }
   s = try Screen(app)
-  try s.idle()
+  s = try ensureIdleScreen(app, s, recentWorkerPrompts: recentWorkerPrompts)
   try validate(s)
   let before = s.rows.count
   var wrotePrompt = false
