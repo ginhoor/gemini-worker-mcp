@@ -71,8 +71,9 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         worker.onStatus = { [weak self] value in
             guard let self else {return}
             self.state.snapshot=value
+            self.refreshSystemPermissions()
             self.refreshIcon()
-            if self.monitor == nil && AXIsProcessTrusted() && !NSRunningApplication.runningApplications(withBundleIdentifier:geminiBundleID).isEmpty {self.connect()}
+            if self.monitor == nil && self.state.accessibilityTrusted && !NSRunningApplication.runningApplications(withBundleIdentifier:geminiBundleID).isEmpty {self.connect()}
         }
         worker.onUsage = { [weak self] usage in
             guard let self else { return }
@@ -176,8 +177,25 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         jevRequest = nil
     }
 
-    private func connect(force: Bool = false) {
+    private func refreshSystemPermissions() {
         let trusted = AXIsProcessTrusted()
+        if state.accessibilityTrusted != trusted {
+            state.accessibilityTrusted = trusted
+        }
+        let loginStatus = SMAppService.mainApp.status
+        if state.login != loginStatus {
+            state.login = loginStatus
+        }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        refreshSystemPermissions()
+        connect()
+    }
+
+    private func connect(force: Bool = false) {
+        refreshSystemPermissions()
+        let trusted = state.accessibilityTrusted
         let apps = trusted ? NSRunningApplication.runningApplications(withBundleIdentifier: geminiBundleID) : []
         let pid = apps.count == 1 ? apps.first?.processIdentifier : nil
         if !force && pid != nil && pid == activePID && monitor != nil { return }
@@ -284,12 +302,11 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func openSettings() {
         NSApp.activate(ignoringOtherApps:true)
+        refreshSystemPermissions()
         if let w=settingsWindow,w.isVisible {w.makeKeyAndOrderFront(nil);return}
         do {
             let prefs=try Preferences.load()
             reloadRules()
-            state.login=SMAppService.mainApp.status
-            state.accessibilityTrusted=AXIsProcessTrusted()
             let window=NSWindow(contentRect:NSRect(x:0,y:0,width:600,height:560),styleMask:[.titled,.closable,.miniaturizable],backing:.buffered,defer:false)
             window.title="Gemini Worker 设置"
             window.isReleasedWhenClosed=false
