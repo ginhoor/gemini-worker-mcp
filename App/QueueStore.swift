@@ -320,24 +320,85 @@ final class QueueStore {
     return parseJob(raw)
   }
 
-  func bootstrap(queueExpireSeconds: Int = Preferences.defaultQueueExpireSeconds) throws {
+  private static func decodeRequest(_ raw: String?) -> Request? {
+    guard let raw, !raw.isEmpty else { return nil }
+    return try? JSONDecoder().decode(Request.self, from: Data(raw.utf8))
+  }
+
+  func bootstrap(
+    queueExpireSeconds: Int = Preferences.defaultQueueExpireSeconds,
+    capacity: Int? = nil
+  ) throws {
     let nowTS = Date().timeIntervalSince1970
     // A crash between AXPress and acknowledgement must never replay a send.
     try exec(
       "UPDATE jobs SET state='unconfirmed', error='runner_interrupted_check_gemini', changed=? WHERE state IN ('starting','sending')",
       [.double(nowTS)])
-    try expireStaleQueued(maxAge: TimeInterval(queueExpireSeconds))
+    try expireStaleQueued(maxAge: TimeInterval(queueExpireSeconds), capacity: capacity, nowTS: nowTS)
   }
 
-  func expireStaleQueued(maxAge: TimeInterval = TimeInterval(Preferences.defaultQueueExpireSeconds))
-    throws
-  {
+  func expireStaleQueued(
+    maxAge: TimeInterval = TimeInterval(Preferences.defaultQueueExpireSeconds),
+    capacity: Int? = nil,
+    nowTS: Double = Date().timeIntervalSince1970
+  ) throws {
     guard maxAge > 0 else { return }
-    let nowTS = Date().timeIntervalSince1970
-    try exec(
-      "UPDATE jobs SET state='error', error='queue_expired', changed=?, parent=NULL WHERE state='queued' AND created<?",
-      [.double(nowTS), .double(nowTS - maxAge)])
-    if changes > 0 {
+    let queuedRows = try query(
+      "SELECT id, created, changed, request FROM jobs WHERE state='queued' ORDER BY rowid")
+    guard !queuedRows.isEmpty else { return }
+
+    let activeRows = try query(
+      "SELECT conversation, request FROM jobs WHERE state IN ('starting','sending','running')")
+    let atCapacity = (capacity ?? 0) > 0 && activeRows.count >= (capacity ?? 0)
+    let activeScopes = activeRows.compactMap {
+      Self.decodeRequest($0["request"] as? String)?.workScope
+    }
+    var activeConversations = Set<String>()
+    for row in activeRows {
+      if let cid = row["conversation"] as? String, !cid.isEmpty {
+        activeConversations.insert(cid)
+      }
+      if let reqCid = Self.decodeRequest(row["request"] as? String)?.conversation, !reqCid.isEmpty {
+        activeConversations.insert(reqCid)
+      }
+    }
+
+    let cutoff = nowTS - maxAge
+    let refreshInterval = min(60.0, max(1.0, maxAge / 4.0))
+    var anyExpired = false
+
+    for row in queuedRows {
+      guard let id = row["id"] as? String else { continue }
+      let req = Self.decodeRequest(row["request"] as? String)
+      let blockedByScope =
+        req?.workScope != nil && activeScopes.contains { overlap($0, req?.workScope) }
+      let blockedByConversation =
+        req?.conversation.map { !$0.isEmpty && activeConversations.contains($0) } ?? false
+      let blockedByActive = atCapacity || blockedByScope || blockedByConversation
+
+      let created = Self.doubleValue(row["created"])
+      let changed = row["changed"] != nil ? Self.doubleValue(row["changed"]) : created
+      let waitSince = max(created, changed)
+
+      if blockedByActive {
+        // Keep the unblocked-wait baseline fresh while legitimately serialized behind active work
+        // so the job does not expire the instant its predecessor finishes after > maxAge.
+        if nowTS - waitSince >= refreshInterval {
+          try exec(
+            "UPDATE jobs SET changed=? WHERE id=? AND state='queued'",
+            [.double(nowTS), .text(id)])
+        }
+        continue
+      }
+
+      if waitSince < cutoff {
+        try exec(
+          "UPDATE jobs SET state='error', error='queue_expired', changed=?, parent=NULL WHERE id=? AND state='queued'",
+          [.double(nowTS), .text(id)])
+        if changes > 0 { anyExpired = true }
+      }
+    }
+    if anyExpired {
       QueueNotify.postQueueChanged()
     }
   }
@@ -346,6 +407,22 @@ final class QueueStore {
     try exec(
       "UPDATE jobs SET state='starting', changed=? WHERE id=? AND state='queued'",
       [.double(Date().timeIntervalSince1970), .text(id)])
+    let ok = changes == 1
+    if ok { QueueNotify.postQueueChanged() }
+    return ok
+  }
+
+  @discardableResult
+  func requeue(_ id: String, restoreChanged: Double? = nil) throws -> Bool {
+    if let restoreChanged {
+      try exec(
+        "UPDATE jobs SET state='queued', changed=? WHERE id=? AND state='starting'",
+        [.double(restoreChanged), .text(id)])
+    } else {
+      try exec(
+        "UPDATE jobs SET state='queued' WHERE id=? AND state='starting'",
+        [.text(id)])
+    }
     let ok = changes == 1
     if ok { QueueNotify.postQueueChanged() }
     return ok

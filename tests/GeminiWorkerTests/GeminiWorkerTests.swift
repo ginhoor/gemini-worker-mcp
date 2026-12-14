@@ -51,6 +51,91 @@ final class GeminiWorkerTests: XCTestCase {
     XCTAssertEqual(expired.error, "queue_expired")
     XCTAssertEqual(try db.getJob("fresh-queued").state, "queued")
 
+    // Serialized queued jobs (project overlap, same conversation, full capacity) must NOT falsely expire.
+    let expiryDB = try QueueStore(at: dir.appendingPathComponent("expiry.sqlite"))
+    let t0: Double = 1_800_000_000
+    let reqRoot = #"{"op":"submit","mode":"task","folder":"/home/example","project":"/home/example/repo"}"#
+    let reqChild = #"{"op":"submit","mode":"task","folder":"/home/example","project":"/home/example/repo/sub"}"#
+    let reqOther = #"{"op":"submit","mode":"task","folder":"/home/example","project":"/home/example/other"}"#
+    let reqConvRun = #"{"op":"submit","mode":"chat","prompt":"first"}"#
+    let reqConvFollow = #"{"op":"submit","mode":"chat","conversation":"conv-a","prompt":"second"}"#
+    try expiryDB.exec(
+      "INSERT INTO jobs(id,created,changed,state,request) VALUES(?,?,?,?,?)",
+      [.text("active-root"), .double(t0), .double(t0), .text("running"), .text(reqRoot)])
+    try expiryDB.exec(
+      "INSERT INTO jobs(id,created,changed,state,request) VALUES(?,?,?,?,?)",
+      [.text("queued-same"), .double(t0), .double(t0), .text("queued"), .text(reqRoot)])
+    try expiryDB.exec(
+      "INSERT INTO jobs(id,created,changed,state,request) VALUES(?,?,?,?,?)",
+      [.text("queued-child"), .double(t0), .double(t0), .text("queued"), .text(reqChild)])
+    try expiryDB.exec(
+      "INSERT INTO jobs(id,created,changed,state,request) VALUES(?,?,?,?,?)",
+      [.text("queued-unrelated"), .double(t0), .double(t0), .text("queued"), .text(reqOther)])
+    try expiryDB.exec(
+      "INSERT INTO jobs(id,created,changed,state,request,conversation) VALUES(?,?,?,?,?,?)",
+      [
+        .text("active-chat"), .double(t0), .double(t0), .text("running"), .text(reqConvRun),
+        .text("conv-a"),
+      ])
+    try expiryDB.exec(
+      "INSERT INTO jobs(id,created,changed,state,request,parent) VALUES(?,?,?,?,?,?)",
+      [
+        .text("queued-followup"), .double(t0), .double(t0), .text("queued"), .text(reqConvFollow),
+        .text("parent-chat"),
+      ])
+
+    let t1 = t0 + 4000
+    try expiryDB.expireStaleQueued(maxAge: 3600, capacity: 5, nowTS: t1)
+    XCTAssertEqual(try expiryDB.getJob("queued-same").state, "queued")
+    XCTAssertEqual(try expiryDB.getJob("queued-same").changed, t1)
+    XCTAssertEqual(try expiryDB.getJob("queued-child").state, "queued")
+    XCTAssertEqual(try expiryDB.getJob("queued-unrelated").state, "error")
+    XCTAssertEqual(try expiryDB.getJob("queued-unrelated").error, "queue_expired")
+    XCTAssertEqual(try expiryDB.getJob("queued-followup").state, "queued")
+    XCTAssertEqual(try expiryDB.getJob("queued-followup").parent, "parent-chat")
+
+    try expiryDB.finish("active-root", "done", answer: "done")
+    try expiryDB.expireStaleQueued(maxAge: 3600, capacity: 5, nowTS: t1 + 5)
+    XCTAssertEqual(try expiryDB.getJob("queued-same").state, "queued")
+    XCTAssertEqual(try expiryDB.getJob("queued-child").state, "queued")
+
+    try expiryDB.expireStaleQueued(maxAge: 3600, capacity: 5, nowTS: t1 + 3605)
+    XCTAssertEqual(try expiryDB.getJob("queued-same").state, "error")
+    XCTAssertEqual(try expiryDB.getJob("queued-child").state, "error")
+
+    // Capacity limit protects queued jobs while active count >= capacity.
+    let t2 = t1 + 4000
+    try expiryDB.exec(
+      "INSERT INTO jobs(id,created,changed,state,request) VALUES(?,?,?,?,?)",
+      [.text("queued-cap"), .double(t2), .double(t2), .text("queued"), .text(reqOther)])
+    try expiryDB.expireStaleQueued(maxAge: 3600, capacity: 1, nowTS: t2 + 4000)
+    XCTAssertEqual(try expiryDB.getJob("queued-cap").state, "queued")
+    try expiryDB.expireStaleQueued(maxAge: 3600, capacity: 2, nowTS: t2 + 4000 + 3605)
+    XCTAssertEqual(try expiryDB.getJob("queued-cap").state, "error")
+
+    // Launch failure disposition & QueueStore.requeue safety checks.
+    XCTAssertEqual(launchFailureAction(code: "draft_present", pressed: true, isCanceled: false), .unconfirmed)
+    XCTAssertEqual(launchFailureAction(code: "canceled_before_send", pressed: true, isCanceled: true), .unconfirmed)
+    XCTAssertEqual(launchFailureAction(code: "canceled_before_send", pressed: false, isCanceled: false), .canceled)
+    XCTAssertEqual(launchFailureAction(code: "draft_present", pressed: false, isCanceled: true), .canceled)
+    XCTAssertEqual(launchFailureAction(code: "draft_present", pressed: false, isCanceled: false), .requeue)
+    XCTAssertEqual(launchFailureAction(code: "user_interacting", pressed: false, isCanceled: false), .requeue)
+    XCTAssertEqual(launchFailureAction(code: "model_unavailable", pressed: false, isCanceled: false), .fail)
+
+    let rqDB = try QueueStore(at: dir.appendingPathComponent("requeue.sqlite"))
+    try rqDB.exec(
+      "INSERT INTO jobs(id,created,changed,state,request,parent) VALUES(?,?,?,?,?,?)",
+      [.text("rq-job"), .double(t0), .double(t0), .text("queued"), .text(reqConvFollow), .text("parent-rq")])
+    XCTAssertTrue(try rqDB.claim("rq-job"))
+    XCTAssertTrue(try rqDB.requeue("rq-job", restoreChanged: t0))
+    let rqRow = try rqDB.getJob("rq-job")
+    XCTAssertEqual(rqRow.state, "queued")
+    XCTAssertEqual(rqRow.changed, t0)
+    XCTAssertEqual(rqRow.parent, "parent-rq")
+    try rqDB.exec("UPDATE jobs SET state='sending' WHERE id='rq-job'")
+    XCTAssertFalse(try rqDB.requeue("rq-job", restoreChanged: t0))
+    XCTAssertEqual(try rqDB.getJob("rq-job").state, "sending")
+
     // Retention & pruning with dry-run + vacuum + protected parent/unconfirmed.
     let pruneDB = try QueueStore(at: dir.appendingPathComponent("prune.sqlite"))
     XCTAssertEqual(pruneDB.currentJournalMode(), "wal")

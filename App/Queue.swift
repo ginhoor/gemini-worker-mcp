@@ -160,6 +160,40 @@ func overlap(_ a: String?, _ b: String?) -> Bool {
   return left.hasPrefix(right) || right.hasPrefix(left)
 }
 
+let recoverableLaunchBlockers: Set<String> = [
+  "draft_present",
+  "busy_or_draft",
+  "existing_attachment",
+  "user_interacting",
+  "menu_or_dialog_open",
+  "dialog_or_minimized",
+  "open_sidebar",
+  "open_full_window",
+  "need_one_gemini_window",
+  "open_gemini",
+  "accessibility_required",
+  "composer_not_ready",
+  "ambiguous_selection",
+]
+
+func isRecoverableLaunchBlocker(_ code: String) -> Bool {
+  recoverableLaunchBlockers.contains(code)
+}
+
+enum LaunchFailureAction: Equatable {
+  case unconfirmed
+  case canceled
+  case requeue
+  case fail
+}
+
+func launchFailureAction(code: String, pressed: Bool, isCanceled: Bool) -> LaunchFailureAction {
+  if pressed { return .unconfirmed }
+  if code == "canceled_before_send" || isCanceled { return .canceled }
+  if isRecoverableLaunchBlocker(code) { return .requeue }
+  return .fail
+}
+
 func validateTaskPaths(_ r: Request) throws {
   for path in [r.folder, r.project].compactMap({ $0 }) {
     let url = URL(fileURLWithPath: path)
@@ -243,20 +277,21 @@ final class DesktopQueue {
     var info = lastStatus
     do {
       let loadedPrefs = try? Preferences.load()
+      let limit = loadedPrefs?.maxRunning
       let queueExpireSeconds =
         loadedPrefs?.queueExpireSeconds ?? Preferences.defaultQueueExpireSeconds
       let extraModels = loadedPrefs?.customModels ?? []
       if db == nil {
         let jobs = try QueueStore(at: WorkerPaths.data.appendingPathComponent("queue.sqlite"))
-        try jobs.bootstrap(queueExpireSeconds: queueExpireSeconds)
+        try jobs.bootstrap(queueExpireSeconds: queueExpireSeconds, capacity: limit)
         db = jobs
       }
       guard let jobs = db else { return }
-      try jobs.expireStaleQueued(maxAge: TimeInterval(queueExpireSeconds))
+      try jobs.expireStaleQueued(maxAge: TimeInterval(queueExpireSeconds), capacity: limit)
       let active = try jobs.queryRecords(
         "SELECT id,changed,conversation,request FROM jobs WHERE state='running' ORDER BY changed")
       let waiting = try jobs.queryRecords(
-        "SELECT id,request FROM jobs WHERE state='queued' ORDER BY rowid")
+        "SELECT id,created,changed,request FROM jobs WHERE state='queued' ORDER BY rowid")
       let retry = try jobs.queryRecords(
         "SELECT j.id,j.state,j.request,j.conversation,r.allow_switch FROM recovery r JOIN jobs j ON j.id=r.id WHERE r.error IS NULL AND j.state IN ('unconfirmed','done') LIMIT 1"
       ).first
@@ -265,7 +300,6 @@ final class DesktopQueue {
       ).first
       snap.running = active.count
       snap.waiting = waiting.count
-      let limit = loadedPrefs?.maxRunning
       let restartThresholdMB =
         loadedPrefs?.autoRestartGeminiMB ?? Preferences.defaultAutoRestartGeminiMB
       let retentionDays = loadedPrefs?.retentionDays ?? Preferences.defaultRetentionDays
@@ -571,6 +605,7 @@ final class DesktopQueue {
     _ jobs: QueueStore, _ app: AX, _ screen: Screen, _ job: Record, _ r: Request,
     leavingRunning: Bool = false, extraModels: [String] = []
   ) throws {
+    let previousChanged = Double(job["changed"] ?? job["created"] ?? "")
     guard let id = job["id"], try jobs.claim(id) else { return }
     var pressed = false
     do {
@@ -580,8 +615,15 @@ final class DesktopQueue {
           r.folder == FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath().path,
           "reload_mcp_client_for_fixed_home")
       }
+      var knownPrompts = recentWorkerPrompts(jobs)
+      if let prev = r.previous?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !prev.isEmpty, !knownPrompts.contains(prev)
+      {
+        knownPrompts.append(prev)
+      }
       let cid = try dispatchTurn(
-        r, app, screen, leavingRunning: leavingRunning, extraModels: extraModels
+        r, app, screen, leavingRunning: leavingRunning,
+        extraModels: extraModels, recentWorkerPrompts: knownPrompts
       ) {
         try require(!canceled(r), "canceled_before_send")
         try jobs.exec(
@@ -602,9 +644,17 @@ final class DesktopQueue {
       try jobs.exec("UPDATE jobs SET restored=? WHERE id=?", [.bool(restored), .text(id)])
     } catch {
       let code = (error as? Problem)?.message ?? "worker_error"
-      try jobs.finish(
-        id, pressed ? "unconfirmed" : (code == "canceled_before_send" ? "canceled" : "error"),
-        error: code)
+      switch launchFailureAction(code: code, pressed: pressed, isCanceled: canceled(r)) {
+      case .unconfirmed:
+        try jobs.finish(id, "unconfirmed", error: code)
+      case .canceled:
+        try jobs.finish(id, "canceled", error: code)
+      case .requeue:
+        try jobs.requeue(id, restoreChanged: previousChanged)
+        throw error
+      case .fail:
+        try jobs.finish(id, "error", error: code)
+      }
     }
   }
 

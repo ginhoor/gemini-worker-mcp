@@ -28,6 +28,9 @@ All notable changes to **Gemini Worker MCP** are documented in this file.
 - Folded optional Jev review and ADB rule summary into an expandable *Advanced* section in Settings → Approvals.
 - Removed unreferenced legacy dead code (`approveOnce`, `inspectRecentAX`) and normalized Swift formatting in `App/GeminiMenu.swift`.
 
+## [3.0.4] - 2026-12-14
+- Protected legitimately serialized queued jobs (overlapping directory, same conversation, or full capacity) from false `queue_expired` expiry, requeued jobs on recoverable pre-send UI blockers, and added brief AX settling + worker-draft self-recovery before dispatch.
+
 ## [3.0.3] - 2026-12-14
 - Added SQLite WAL mode, configurable retention pruning (`retention_days` / `retention_max_jobs`), Settings DB controls, and `history` / `prune` CLI subcommands.
 
