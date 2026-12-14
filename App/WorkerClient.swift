@@ -1,10 +1,13 @@
 import Foundation
 import SQLite3
 
-let workerAppVersion = "3.0.2"
+let workerAppVersion = "3.0.3"
 
 struct WorkerClient {
   static let busyStates: Set<String> = ["queued", "starting", "sending", "running"]
+  static let knownStates: Set<String> = [
+    "queued", "starting", "sending", "running", "done", "error", "canceled", "unconfirmed",
+  ]
   static let validModels: Set<String> = ["auto", "hydrogen", "neon", "carbon"]
   static let validThinking: Set<String> = ["low", "medium", "high"]
   static let normalStates: Set<String> = ["ready", "busy", "starting", "user_interacting"]
@@ -80,6 +83,8 @@ struct WorkerClient {
         throw Problem("Failed to open queue.sqlite")
       }
       sqlite3_busy_timeout(db, 8000)
+      _ = try? exec("PRAGMA journal_mode=WAL")
+      _ = try? exec("PRAGMA synchronous=NORMAL")
       try exec(
         """
         CREATE TABLE IF NOT EXISTS jobs (
@@ -87,6 +92,8 @@ struct WorkerClient {
           conversation TEXT, answer TEXT, error TEXT, parent TEXT UNIQUE, restored INTEGER,
           dedup TEXT UNIQUE)
         """)
+      try exec("CREATE INDEX IF NOT EXISTS worker_state ON jobs(state)")
+      try exec("CREATE INDEX IF NOT EXISTS worker_state_changed ON jobs(state, changed)")
     }
 
     deinit {
@@ -1110,6 +1117,141 @@ struct WorkerClient {
     return out
   }
 
+  // MARK: - Queue History & Retention Pruning
+
+  func history(limit: Int = 20, state: String? = nil, statsOnly: Bool = false) throws
+    -> [String: Any]
+  {
+    let normalizedState: String?
+    if let raw = state?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+      let lower = raw.lowercased()
+      guard Self.knownStates.contains(lower) else {
+        throw Problem(
+          "Unknown state '\(raw)'. Choose one of: queued, starting, sending, running, done, error, canceled, unconfirmed."
+        )
+      }
+      normalizedState = lower
+    } else {
+      normalizedState = nil
+    }
+    let clampedLimit = max(1, min(limit, 500))
+    let db = try ClientDB(at: dataDir)
+    let dbURL = dataDir.appendingPathComponent("queue.sqlite")
+    let journalMode =
+      (try? db.query("PRAGMA journal_mode").first?["journal_mode"] as? String)?.lowercased()
+      ?? "unknown"
+
+    func intVal(_ raw: Any?) -> Int {
+      if let n = raw as? Int64 { return Int(n) }
+      if let n = raw as? Int { return n }
+      if let s = raw as? String, let n = Int(s) { return n }
+      return 0
+    }
+
+    var byState: [String: Int] = [:]
+    var totalJobs = 0
+    for row in try db.query("SELECT state, COUNT(*) AS c FROM jobs GROUP BY state") {
+      let st = (row["state"] as? String) ?? "unknown"
+      let count = intVal(row["c"])
+      byState[st] = count
+      totalJobs += count
+    }
+
+    var byError: [String: Int] = [:]
+    for row in try db.query(
+      "SELECT error, COUNT(*) AS c FROM jobs WHERE error IS NOT NULL AND error != '' GROUP BY error ORDER BY c DESC"
+    ) {
+      if let err = row["error"] as? String, !err.isEmpty {
+        byError[err] = intVal(row["c"])
+      }
+    }
+
+    let maintCount =
+      (try? db.query("SELECT COUNT(*) AS c FROM maintenance").first).map { intVal($0["c"]) } ?? 0
+    let recoveryCount =
+      (try? db.query("SELECT COUNT(*) AS c FROM recovery").first).map { intVal($0["c"]) } ?? 0
+
+    let cfg = try? loadSettings()
+    let retentionDays = (cfg?["retention_days"] as? Int) ?? Preferences.defaultRetentionDays
+    let retentionMaxJobs = (cfg?["retention_max_jobs"] as? Int) ?? Preferences.defaultRetentionMaxJobs
+
+    var out: [String: Any] = [
+      "db_path": dbURL.path,
+      "db_size_bytes": Jobs.databaseTotalBytes(at: dbURL),
+      "journal_mode": journalMode,
+      "wal_mode": journalMode == "wal",
+      "total_jobs": totalJobs,
+      "by_state": byState,
+      "by_error": byError,
+      "maintenance_count": maintCount,
+      "recovery_count": recoveryCount,
+      "retention": [
+        "days": retentionDays,
+        "max_jobs": retentionMaxJobs,
+      ],
+    ]
+
+    if !statsOnly {
+      let rows: [JobRow]
+      if let st = normalizedState {
+        rows = try db.query(
+          "SELECT * FROM jobs WHERE state=? ORDER BY COALESCE(changed, created, 0) DESC, rowid DESC LIMIT ?",
+          [st, clampedLimit]
+        ).map(db.parseJob)
+      } else {
+        rows = try db.query(
+          "SELECT * FROM jobs ORDER BY COALESCE(changed, created, 0) DESC, rowid DESC LIMIT ?",
+          [clampedLimit]
+        ).map(db.parseJob)
+      }
+      let nowTS = Date().timeIntervalSince1970
+      out["jobs"] = rows.map { row -> [String: Any] in
+        let req = decodeJSONDict(row.request)
+        let endTS = Self.busyStates.contains(row.state) ? nowTS : row.changed
+        var item: [String: Any] = [
+          "job_id": row.id,
+          "state": row.state,
+          "created": row.created,
+          "changed": row.changed,
+          "elapsed_s": max(0, Int(endTS - row.created)),
+          "mode": req["mode"] ?? NSNull(),
+          "model": req["model"] ?? NSNull(),
+          "project": req["project"] ?? NSNull(),
+          "answer_len": row.answer?.count ?? 0,
+        ]
+        if let parent = row.parent, !parent.isEmpty { item["parent"] = parent }
+        if let conv = row.conversation, !conv.isEmpty { item["conversation"] = conv }
+        if let err = row.error, !err.isEmpty { item["error"] = err }
+        return item
+      }
+    }
+    return out
+  }
+
+  func prune(
+    days: Int? = nil,
+    keep: Int? = nil,
+    dryRun: Bool = false,
+    vacuum: Bool = false
+  ) throws -> [String: Any] {
+    let cfg = try? loadSettings()
+    let effectiveDays = days ?? (cfg?["retention_days"] as? Int) ?? Preferences.defaultRetentionDays
+    let effectiveKeep =
+      keep ?? (cfg?["retention_max_jobs"] as? Int) ?? Preferences.defaultRetentionMaxJobs
+    guard effectiveDays >= 0 else { throw Problem("Choose --days >= 0.") }
+    guard effectiveKeep >= 0 else { throw Problem("Choose --keep >= 0.") }
+    try FileManager.default.createDirectory(
+      at: dataDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    let jobs = try Jobs(dataDir.appendingPathComponent("queue.sqlite"))
+    let report = try jobs.prune(
+      maxAgeDays: effectiveDays,
+      maxTerminalJobs: effectiveKeep,
+      dryRun: dryRun,
+      vacuum: vacuum
+    )
+    return report.asDictionary
+  }
+
   // MARK: - Skill Sync & CLI Symlink Helpers
 
   static func syncSharedSkill() throws -> [String] {
@@ -1269,6 +1411,60 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
     }
     try printResult(try client.usageLimits(refresh: refresh))
     return 0
+  case "history":
+    var limit = 20
+    var stateFilter: String? = nil
+    var statsOnly = false
+    var i = 0
+    while i < rest.count {
+      let a = rest[i]
+      switch a {
+      case "--limit":
+        guard let v = Int(try nextValue(&i, a)), v >= 1 else {
+          throw Problem("Invalid --limit value")
+        }
+        limit = v
+      case "--state":
+        stateFilter = try nextValue(&i, a)
+      case "--stats":
+        statsOnly = true
+      default:
+        throw Problem("Unknown option: \(a)")
+      }
+      i += 1
+    }
+    try printResult(try client.history(limit: limit, state: stateFilter, statsOnly: statsOnly))
+    return 0
+  case "prune":
+    var days: Int? = nil
+    var keep: Int? = nil
+    var dryRun = false
+    var vacuum = false
+    var i = 0
+    while i < rest.count {
+      let a = rest[i]
+      switch a {
+      case "--days":
+        guard let v = Int(try nextValue(&i, a)), v >= 0 else {
+          throw Problem("Invalid --days value")
+        }
+        days = v
+      case "--keep":
+        guard let v = Int(try nextValue(&i, a)), v >= 0 else {
+          throw Problem("Invalid --keep value")
+        }
+        keep = v
+      case "--dry-run":
+        dryRun = true
+      case "--vacuum":
+        vacuum = true
+      default:
+        throw Problem("Unknown option: \(a)")
+      }
+      i += 1
+    }
+    try printResult(try client.prune(days: days, keep: keep, dryRun: dryRun, vacuum: vacuum))
+    return 0
   case "clear-blocker":
     var confirm = false
     var keepDraft = false
@@ -1425,4 +1621,11 @@ func checkWorkerClient() throws {
   // Watch exits immediately on already-finished job.
   let watched = try client.watch(jobIDs: [jid], pollSeconds: 0.1, maxWait: 1.0)
   precondition((watched["event"] as? String) == "job_finished")
+
+  // History & prune work cleanly offline and confirm WAL mode.
+  let hist = try client.history(limit: 10, state: nil, statsOnly: false)
+  precondition((hist["wal_mode"] as? Bool) == true)
+  precondition((hist["total_jobs"] as? Int) == 1)
+  let dryPrune = try client.prune(days: 0, keep: 0, dryRun: true, vacuum: false)
+  precondition((dryPrune["deleted_jobs"] as? Int) == 0)
 }

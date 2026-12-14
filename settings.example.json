@@ -10,5 +10,7 @@
   },
   "folders": {},
   "max_running": 5,
-  "auto_restart_gemini_mb": 3072
+  "auto_restart_gemini_mb": 3072,
+  "retention_days": 30,
+  "retention_max_jobs": 1000
 }

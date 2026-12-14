@@ -10,8 +10,8 @@ universal=0
 dist_dir="${GEMINI_WORKER_DIST_DIR:-$HOME/.local/share/gemini-worker-mcp/dist}"
 sign_identity="${GEMINI_WORKER_SIGN_IDENTITY:-}"
 bundle_id="${GEMINI_WORKER_BUNDLE_ID:-io.github.ginhoor.gemini-worker}"
-app_version="3.0.2"
-app_build="44"
+app_version="3.0.3"
+app_build="45"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in

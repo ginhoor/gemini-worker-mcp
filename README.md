@@ -42,6 +42,7 @@
   - `clear_blocker(confirm_clear=True)` 仅在用户明确确认后清理未发送草稿/附件/还原最小化，绝不自动按发送或批准系统弹窗；
   - 自动识别「`出了点问题。请稍后重试。`」等通用服务端报错，避免假 `done`；
   - 支持**空闲自动重启高内存 Gemini 客户端**（默认 3 GB 阈值，可在设置窗调整或关闭；仅在队列空闲、无草稿且不在最前台时触发，重启后自动重连且不丢云端对话），配合 AX 防抖与渐进扫描大幅降低长跑卡顿；
+  - **SQLite WAL 持久化队列 + 自动保留清理**：启用 `WAL` 并发模式避免多 MCP 进程写锁冲突；默认保留 **30 天内且最多 1000 条**已结束任务（`done` / `error` / `canceled`），每 6 小时队列空闲时自动清理（进行中与 `unconfirmed` 记录永不自动删除），支持在「设置 → 后台运行」图形界面自定义保留天数/条数或一键立即清理，也支持 `history` / `prune` 命令行审计与压缩；
   - 内置可选审批规则引擎与原生 SwiftUI 设置窗口（部分 macOS Accessibility 自动化与审批规则代码直接借鉴/改编并致敬 MIT 开源项目 [`vorojar/gemini-ax`](https://github.com/vorojar/gemini-ax)）。
 
 ---
@@ -273,6 +274,8 @@ WORKER="/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker"
 "$WORKER" cancel <JOB_ID>
 "$WORKER" clear-blocker --confirm               # 需人工确认后执行
 "$WORKER" usage [--refresh]
+"$WORKER" history [--limit 20] [--state done] [--stats]  # 查看历史任务记录、状态/错误统计与队列库体积
+"$WORKER" prune [--days 30] [--keep 1000] [--dry-run] [--vacuum]  # 手动清理过期历史记录并可选压缩数据库
 "$WORKER" sync-skills                           # 将内置 SKILL.md 同步到本机已存在的 Agent 客户端
 "$WORKER" install-cli                           # 创建 ~/.local/bin/gemini-worker 快捷软链
 ```
@@ -283,8 +286,8 @@ WORKER="/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker"
 
 所有运行数据均存放在仓外，权限为当前用户独占（`0700` / `0600`）：
 
-- **配置文件**：`~/Library/Application Support/Gemini Worker/settings.json`（首次打开 App 自动初始化，可通过菜单栏图标 →「设置…」图形界面调整默认模型、并发上限、`fixed_home`、别名目录、审批规则与 MCP 接入）
-- **队列数据库与审批规则**：`~/Library/Application Support/Gemini Worker/queue.sqlite`、`rules.json`、`last-run.log`
+- **配置文件**：`~/Library/Application Support/Gemini Worker/settings.json`（首次打开 App 自动初始化，可通过菜单栏图标 →「设置…」图形界面调整默认模型、并发上限、高内存自动重启阈值、历史记录保留天数/条数、`fixed_home`、别名目录、审批规则与 MCP 接入）
+- **队列数据库与审批规则**：`~/Library/Application Support/Gemini Worker/queue.sqlite`（SQLite WAL 模式，默认保留 30 天 / 1000 条已结束任务）、`rules.json`、`last-run.log`
 - **实时快照 / 额度缓存**：`ready.json`、`usage.json`
 - **应用本体**：`/Applications/Gemini Worker.app`（内置菜单栏调度器、CLI、stdio MCP Server、共享 `SKILL.md` 与 DSH 适配器）
 

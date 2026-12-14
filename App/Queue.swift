@@ -82,6 +82,8 @@ struct WorkerPaths {
       "task": ["model": "carbon", "fixed_home": true, "folder": NSNull()],
       "max_running": Preferences.defaultMaxRunning,
       "auto_restart_gemini_mb": Preferences.defaultAutoRestartGeminiMB,
+      "retention_days": Preferences.defaultRetentionDays,
+      "retention_max_jobs": Preferences.defaultRetentionMaxJobs,
       "folders": [String: String](),
     ]
     guard let raw = try? JSONSerialization.data(
@@ -110,15 +112,55 @@ struct WorkerPaths {
 private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 typealias Record = [String: String]
 
+struct QueuePruneReport {
+  let dryRun: Bool
+  let retentionDays: Int
+  let retentionMaxJobs: Int
+  let deletedJobs: Int
+  let deletedMaintenance: Int
+  let deletedRecovery: Int
+  let remainingJobs: Int
+  let remainingTerminalJobs: Int
+  let dbSizeBeforeBytes: Int64
+  let dbSizeAfterBytes: Int64
+  let journalMode: String
+  let walMode: Bool
+  let checkpointed: Bool
+  let vacuumed: Bool
+
+  var asDictionary: [String: Any] {
+    [
+      "dry_run": dryRun,
+      "retention_days": retentionDays,
+      "retention_max_jobs": retentionMaxJobs,
+      "deleted_jobs": deletedJobs,
+      "deleted_maintenance": deletedMaintenance,
+      "deleted_recovery": deletedRecovery,
+      "remaining_jobs": remainingJobs,
+      "remaining_terminal_jobs": remainingTerminalJobs,
+      "db_size_before_bytes": dbSizeBeforeBytes,
+      "db_size_after_bytes": dbSizeAfterBytes,
+      "journal_mode": journalMode,
+      "wal_mode": walMode,
+      "checkpointed": checkpointed,
+      "vacuumed": vacuumed,
+    ]
+  }
+}
+
 final class Jobs {
   private var db: OpaquePointer?
+  let url: URL
   init(_ url: URL) throws {
+    self.url = url
     guard
       sqlite3_open_v2(
         url.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil)
         == SQLITE_OK
     else { throw Problem("db_open") }
-    sqlite3_busy_timeout(db, 3000)
+    sqlite3_busy_timeout(db, 5000)
+    _ = try? query("PRAGMA journal_mode=WAL")
+    _ = try? query("PRAGMA synchronous=NORMAL")
     try query(
       """
       CREATE TABLE IF NOT EXISTS jobs (
@@ -127,6 +169,7 @@ final class Jobs {
       dedup TEXT UNIQUE)
       """)
     try query("CREATE INDEX IF NOT EXISTS worker_state ON jobs(state)")
+    try query("CREATE INDEX IF NOT EXISTS worker_state_changed ON jobs(state, changed)")
     try query(
       "CREATE TABLE IF NOT EXISTS recovery (id TEXT PRIMARY KEY, requested REAL, error TEXT, allow_switch INTEGER)")
     _ = try? query("ALTER TABLE recovery ADD COLUMN allow_switch INTEGER")
@@ -135,6 +178,217 @@ final class Jobs {
   }
   deinit { sqlite3_close(db) }
   var changes: Int32 { sqlite3_changes(db) }
+
+  static func databaseTotalBytes(at dbURL: URL) -> Int64 {
+    let fm = FileManager.default
+    let candidates = [dbURL.path, dbURL.path + "-wal", dbURL.path + "-shm"]
+    var total: Int64 = 0
+    for path in candidates {
+      if let attrs = try? fm.attributesOfItem(atPath: path),
+        let size = attrs[.size] as? NSNumber
+      {
+        total += size.int64Value
+      }
+    }
+    return total
+  }
+
+  func currentJournalMode() -> String {
+    (try? query("PRAGMA journal_mode").first?["journal_mode"])?.lowercased() ?? "unknown"
+  }
+
+  private func deleteIDs(_ ids: [String], table: String, extraPredicate: String) throws -> Int {
+    guard !ids.isEmpty else { return 0 }
+    var deleted = 0
+    let chunkSize = 200
+    var idx = 0
+    while idx < ids.count {
+      let end = min(idx + chunkSize, ids.count)
+      let slice = Array(ids[idx..<end])
+      let placeholders = Array(repeating: "?", count: slice.count).joined(separator: ",")
+      try query(
+        "DELETE FROM \(table) WHERE id IN (\(placeholders)) AND \(extraPredicate)",
+        slice.map { Optional($0) }
+      )
+      deleted += Int(changes)
+      idx = end
+    }
+    return deleted
+  }
+
+  func prune(
+    maxAgeDays: Int = Preferences.defaultRetentionDays,
+    maxTerminalJobs: Int = Preferences.defaultRetentionMaxJobs,
+    dryRun: Bool = false,
+    vacuum: Bool = false,
+    nowTS: Double = Date().timeIntervalSince1970
+  ) throws -> QueuePruneReport {
+    try require(maxAgeDays >= 0 && maxTerminalJobs >= 0, "invalid_retention_params")
+    let sizeBefore = Self.databaseTotalBytes(at: url)
+    let mode = currentJournalMode()
+    let isWAL = (mode == "wal")
+    let retentionEnabled = maxAgeDays > 0 || maxTerminalJobs > 0
+    let cutoff: Double? = maxAgeDays > 0 ? (nowTS - Double(maxAgeDays) * 86400.0) : nil
+    let auxKeep = maxTerminalJobs > 0 ? min(maxTerminalJobs, 200) : 0
+
+    var inTxn = false
+    if !dryRun {
+      try query("BEGIN IMMEDIATE")
+      inTxn = true
+    }
+    defer {
+      if inTxn { _ = try? query("ROLLBACK") }
+    }
+
+    let totalBefore = Int((try query("SELECT COUNT(*) AS c FROM jobs").first?["c"]) ?? "0") ?? 0
+    let terminalRows = try query(
+      """
+      SELECT id, COALESCE(changed, created, 0) AS ts FROM jobs
+      WHERE state IN ('done','error','canceled')
+      ORDER BY COALESCE(changed, created, 0) DESC, rowid DESC
+      """)
+
+    var jobIDsToDelete: [String] = []
+    var maintIDsToDelete: [String] = []
+    var recoveryIDsToDelete: [String] = []
+
+    if retentionEnabled {
+      let protectedRows = try query(
+        """
+        SELECT DISTINCT parent AS id FROM jobs
+          WHERE parent IS NOT NULL AND state NOT IN ('done','error','canceled')
+        UNION
+        SELECT DISTINCT id FROM recovery WHERE error IS NULL
+        """)
+      let protectedIDs = Set(protectedRows.compactMap { $0["id"] })
+
+      var keptJobs = 0
+      for row in terminalRows {
+        guard let id = row["id"] else { continue }
+        let ts = Double(row["ts"] ?? "") ?? 0
+        if protectedIDs.contains(id) {
+          continue
+        }
+        let expiredByAge = cutoff.map { ts < $0 } ?? false
+        let exceededByCount = maxTerminalJobs > 0 && keptJobs >= maxTerminalJobs
+        if expiredByAge || exceededByCount {
+          jobIDsToDelete.append(id)
+        } else {
+          keptJobs += 1
+        }
+      }
+
+      let maintRows = try query(
+        """
+        SELECT id, COALESCE(done, requested, 0) AS ts FROM maintenance
+        WHERE done IS NOT NULL
+        ORDER BY COALESCE(done, requested, 0) DESC, rowid DESC
+        """)
+      var keptMaint = 0
+      for row in maintRows {
+        guard let id = row["id"] else { continue }
+        let ts = Double(row["ts"] ?? "") ?? 0
+        let expiredByAge = cutoff.map { ts < $0 } ?? false
+        let exceededByCount = auxKeep > 0 && keptMaint >= auxKeep
+        if expiredByAge || exceededByCount {
+          maintIDsToDelete.append(id)
+        } else {
+          keptMaint += 1
+        }
+      }
+
+      let deleteJobSet = Set(jobIDsToDelete)
+      let recoveryRows = try query(
+        """
+        SELECT r.id AS id, COALESCE(r.requested, 0) AS ts,
+          CASE WHEN j.id IS NULL THEN 1 ELSE 0 END AS orphan
+        FROM recovery r LEFT JOIN jobs j ON j.id = r.id
+        WHERE r.error IS NOT NULL
+        ORDER BY COALESCE(r.requested, 0) DESC, r.rowid DESC
+        """)
+      var keptRecovery = 0
+      for row in recoveryRows {
+        guard let id = row["id"] else { continue }
+        let ts = Double(row["ts"] ?? "") ?? 0
+        let isOrphan = row["orphan"] == "1" || deleteJobSet.contains(id)
+        let expiredByAge = cutoff.map { ts < $0 } ?? false
+        let exceededByCount = auxKeep > 0 && keptRecovery >= auxKeep
+        if isOrphan || expiredByAge || exceededByCount {
+          recoveryIDsToDelete.append(id)
+        } else {
+          keptRecovery += 1
+        }
+      }
+    }
+
+    var deletedJobs = jobIDsToDelete.count
+    var deletedMaint = maintIDsToDelete.count
+    var deletedRecovery = recoveryIDsToDelete.count
+    var remainingJobs = max(0, totalBefore - deletedJobs)
+    var remainingTerminal = max(0, terminalRows.count - deletedJobs)
+    var checkpointed = false
+    var vacuumed = false
+
+    if !dryRun {
+      deletedJobs = try deleteIDs(
+        jobIDsToDelete, table: "jobs", extraPredicate: "state IN ('done','error','canceled')")
+      deletedMaint = try deleteIDs(
+        maintIDsToDelete, table: "maintenance", extraPredicate: "done IS NOT NULL")
+      deletedRecovery = try deleteIDs(
+        recoveryIDsToDelete, table: "recovery", extraPredicate: "error IS NOT NULL")
+      try query("COMMIT")
+      inTxn = false
+
+      let dataDir = url.deletingLastPathComponent()
+      let fm = FileManager.default
+      for id in jobIDsToDelete {
+        let cancelPath = dataDir.appendingPathComponent(id + ".cancel").path
+        if fm.fileExists(atPath: cancelPath) {
+          try? fm.removeItem(atPath: cancelPath)
+        }
+      }
+
+      if vacuum {
+        if isWAL {
+          _ = try? query("PRAGMA wal_checkpoint(TRUNCATE)")
+        }
+        if (try? query("VACUUM")) != nil {
+          vacuumed = true
+        }
+        if isWAL, (try? query("PRAGMA wal_checkpoint(TRUNCATE)")) != nil {
+          checkpointed = true
+        }
+      } else if isWAL {
+        if (try? query("PRAGMA wal_checkpoint(PASSIVE)")) != nil {
+          checkpointed = true
+        }
+      }
+
+      remainingJobs = Int((try query("SELECT COUNT(*) AS c FROM jobs").first?["c"]) ?? "0") ?? 0
+      remainingTerminal =
+        Int(
+          (try query("SELECT COUNT(*) AS c FROM jobs WHERE state IN ('done','error','canceled')")
+            .first?["c"]) ?? "0") ?? 0
+    }
+
+    let sizeAfter = Self.databaseTotalBytes(at: url)
+    return QueuePruneReport(
+      dryRun: dryRun,
+      retentionDays: maxAgeDays,
+      retentionMaxJobs: maxTerminalJobs,
+      deletedJobs: deletedJobs,
+      deletedMaintenance: deletedMaint,
+      deletedRecovery: deletedRecovery,
+      remainingJobs: remainingJobs,
+      remainingTerminalJobs: remainingTerminal,
+      dbSizeBeforeBytes: sizeBefore,
+      dbSizeAfterBytes: sizeAfter,
+      journalMode: mode,
+      walMode: isWAL,
+      checkpointed: checkpointed,
+      vacuumed: vacuumed
+    )
+  }
   @discardableResult
   func query(_ sql: String, _ params: [String?] = []) throws -> [Record] {
     var stmt: OpaquePointer?
@@ -271,6 +525,8 @@ final class DesktopQueue {
   private var lastUsageRefresh = -1e9
   private var lastUsageAttempt = -1e9
   private var lastGeminiAutoRestart = -1e9
+  private var lastAutoPrune = -1e9
+  private var lastAutoPrunePolicy: (Int, Int)?
   private var latestUsage: UsageSnapshot?
   private var snapshot = WorkerStatus()
   private var lastStatus = [String: Any]()
@@ -280,6 +536,7 @@ final class DesktopQueue {
   static let activeUsageInterval: Double = 60
   static let idleUsageInterval: Double = 1800
   static let geminiAutoRestartCooldown: Double = 1800
+  static let autoPruneInterval: Double = 6 * 3600
 
   func start() {
     if let data = try? Data(contentsOf: WorkerPaths.usage),
@@ -327,7 +584,31 @@ final class DesktopQueue {
       let loadedPrefs = try? Preferences.load()
       let limit = loadedPrefs?.maxRunning
       let restartThresholdMB = loadedPrefs?.autoRestartGeminiMB ?? Preferences.defaultAutoRestartGeminiMB
+      let retentionDays = loadedPrefs?.retentionDays ?? Preferences.defaultRetentionDays
+      let retentionMaxJobs = loadedPrefs?.retentionMaxJobs ?? Preferences.defaultRetentionMaxJobs
       snap.limit = limit ?? 1
+      if active.isEmpty && waiting.isEmpty && retry == nil && maint == nil {
+        let policy = (retentionDays, retentionMaxJobs)
+        let policyChanged = lastAutoPrunePolicy.map { $0 != policy } ?? false
+        if (retentionDays > 0 || retentionMaxJobs > 0)
+          && (policyChanged || now - lastAutoPrune >= Self.autoPruneInterval)
+        {
+          lastAutoPrune = now
+          lastAutoPrunePolicy = policy
+          if let report = try? jobs.prune(
+            maxAgeDays: retentionDays,
+            maxTerminalJobs: retentionMaxJobs,
+            dryRun: false,
+            vacuum: false
+          ), report.deletedJobs > 0 || report.deletedMaintenance > 0 || report.deletedRecovery > 0 {
+            log(
+              "已自动清理历史记录：jobs -\(report.deletedJobs)，maintenance -\(report.deletedMaintenance)，recovery -\(report.deletedRecovery)，剩余 \(report.remainingJobs) 条。"
+            )
+          }
+        } else if retentionDays == 0 && retentionMaxJobs == 0 {
+          lastAutoPrunePolicy = policy
+        }
+      }
       let isBusyForUsage = !active.isEmpty || !waiting.isEmpty
       let usageInterval = isBusyForUsage ? Self.activeUsageInterval : Self.idleUsageInterval
       let usageDue =
@@ -727,6 +1008,7 @@ func checkQueue() throws {
   try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
   defer { try? FileManager.default.removeItem(at: dir) }
   let db = try Jobs(dir.appendingPathComponent("queue"))
+  precondition(db.currentJournalMode() == "wal")
   for state in ["queued", "sending", "running"] {
     try db.query(
       "INSERT INTO jobs(id,state,changed,created) VALUES(?,?,?,?)", [state, state, stamp, stamp])
@@ -832,6 +1114,7 @@ func checkQueue() throws {
   ).write(to: file)
   let prefs = try Preferences.load(file)
   precondition(prefs.maxRunning == Preferences.defaultMaxRunning && prefs.maxRunning == 5)
+  precondition(prefs.retentionDays == 30 && prefs.retentionMaxJobs == 1000)
   let home = FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath().path
   precondition(prefs.folderIssue("~", alias: "example", editing: "") == nil)
   precondition(prefs.folderIssue("/", alias: "example", editing: "") != nil)
@@ -842,15 +1125,17 @@ func checkQueue() throws {
   var next = prefs
   next.level = "high"
   next.maxRunning = 50
+  next.retentionDays = 14
+  next.retentionMaxJobs = 500
   next.folders = ["test": "~"]
   next.folder = "test"
   next.fixedHome = true
   try next.save(prefs, file: file)
   let saved = try Preferences.load(file)
-  precondition(saved == next && saved.maxRunning == 50)
+  precondition(saved == next && saved.maxRunning == 50 && saved.retentionDays == 14 && saved.retentionMaxJobs == 500)
   let retained = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
   precondition(retained["future"] as? Int == 1)
-  // Out-of-range max_running values (0 or 51) must fail validation.
+  // Out-of-range max_running / retention values must fail validation.
   for badLimit in [0, 51] {
     let badFile = dir.appendingPathComponent("bad-\(badLimit).json")
     try Data(
@@ -861,6 +1146,77 @@ func checkQueue() throws {
     do { _ = try Preferences.load(badFile) } catch { threw = true }
     precondition(threw)
   }
+  for (key, badVal) in [("retention_days", -1), ("retention_days", 3651), ("retention_max_jobs", 5)] {
+    let badFile = dir.appendingPathComponent("bad-\(key)-\(badVal).json")
+    try Data(
+      #"{"chat":{"model":"neon","thinking":"low"},"task":{"model":"carbon","folder":null},"folders":{},"\#(key)":\#(badVal)}"#
+        .utf8
+    ).write(to: badFile)
+    var threw = false
+    do { _ = try Preferences.load(badFile) } catch { threw = true }
+    precondition(threw)
+  }
+  // Queue retention & pruning checks.
+  let pruneDB = try Jobs(dir.appendingPathComponent("prune.sqlite"))
+  precondition(pruneDB.currentJournalMode() == "wal")
+  let baseTS = Date().timeIntervalSince1970
+  let oldTS = String(baseTS - 40 * 86400)
+  let midTS = String(baseTS - 5 * 86400)
+  let newTS = String(baseTS - 60)
+  // Old terminal rows (eligible by age), recent terminal rows (eligible by count cap),
+  // plus active, unconfirmed, and an old done parent referenced by an active child (must be kept).
+  try pruneDB.query(
+    "INSERT INTO jobs(id,created,changed,state,request) VALUES(?,?,?,?,?)",
+    ["old-done", oldTS, oldTS, "done", "{}"])
+  try pruneDB.query(
+    "INSERT INTO jobs(id,created,changed,state,request) VALUES(?,?,?,?,?)",
+    ["old-err", oldTS, oldTS, "error", "{}"])
+  try pruneDB.query(
+    "INSERT INTO jobs(id,created,changed,state,request) VALUES(?,?,?,?,?)",
+    ["old-parent", oldTS, oldTS, "done", "{}"])
+  try pruneDB.query(
+    "INSERT INTO jobs(id,created,changed,state,request,parent) VALUES(?,?,?,?,?,?)",
+    ["active-child", oldTS, oldTS, "running", "{}", "old-parent"])
+  try pruneDB.query(
+    "INSERT INTO jobs(id,created,changed,state,request) VALUES(?,?,?,?,?)",
+    ["old-unconfirmed", oldTS, oldTS, "unconfirmed", "{}"])
+  try pruneDB.query(
+    "INSERT INTO jobs(id,created,changed,state,request) VALUES(?,?,?,?,?)",
+    ["mid-done-1", midTS, midTS, "done", "{}"])
+  try pruneDB.query(
+    "INSERT INTO jobs(id,created,changed,state,request) VALUES(?,?,?,?,?)",
+    ["mid-done-2", String(baseTS - 4 * 86400), String(baseTS - 4 * 86400), "canceled", "{}"])
+  try pruneDB.query(
+    "INSERT INTO jobs(id,created,changed,state,request) VALUES(?,?,?,?,?)",
+    ["new-done", newTS, newTS, "done", "{}"])
+  try pruneDB.query(
+    "INSERT INTO maintenance(id,op,requested,done) VALUES(?,?,?,?)",
+    ["m-old", "refresh_usage", oldTS, oldTS])
+  try pruneDB.query(
+    "INSERT INTO maintenance(id,op,requested,done) VALUES(?,?,?,NULL)",
+    ["m-pending", "clear_composer", oldTS])
+  try pruneDB.query(
+    "INSERT INTO recovery(id,requested,error) VALUES(?,?,?)",
+    ["old-done", oldTS, "failed"])
+  try pruneDB.query(
+    "INSERT INTO recovery(id,requested,error) VALUES(?,?,NULL)",
+    ["old-unconfirmed", oldTS])
+  // Dry-run with days=30, keep=2 (keeps newest 2 recent terminal rows + protected old-parent -> deletes old-done, old-err, mid-done-1).
+  let dryReport = try pruneDB.prune(
+    maxAgeDays: 30, maxTerminalJobs: 2, dryRun: true, vacuum: false, nowTS: baseTS)
+  precondition(dryReport.deletedJobs == 3 && dryReport.deletedMaintenance == 1 && dryReport.deletedRecovery == 1)
+  precondition(dryReport.remainingJobs == 5)
+  // Real prune + vacuum.
+  let realReport = try pruneDB.prune(
+    maxAgeDays: 30, maxTerminalJobs: 2, dryRun: false, vacuum: true, nowTS: baseTS)
+  precondition(realReport.deletedJobs == 3 && realReport.deletedMaintenance == 1 && realReport.deletedRecovery == 1)
+  precondition(realReport.remainingJobs == 5 && realReport.walMode && realReport.vacuumed)
+  let keptIDs = Set(try pruneDB.query("SELECT id FROM jobs").compactMap { $0["id"] })
+  precondition(keptIDs == Set(["old-parent", "active-child", "old-unconfirmed", "mid-done-2", "new-done"]))
+  let keptMaint = try pruneDB.query("SELECT id FROM maintenance").compactMap { $0["id"] }
+  precondition(keptMaint == ["m-pending"])
+  let keptRec = try pruneDB.query("SELECT id FROM recovery").compactMap { $0["id"] }
+  precondition(keptRec == ["old-unconfirmed"])
   let root = dir.resolvingSymlinksInPath()
   let first = root.appendingPathComponent("first"), second = root.appendingPathComponent("second")
   try FileManager.default.createDirectory(at: first, withIntermediateDirectories: false)

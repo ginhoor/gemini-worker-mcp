@@ -33,6 +33,8 @@ case ["--help"], ["-h"]:
           GeminiWorker cancel <job_id>
           GeminiWorker clear-blocker --confirm [--keep-draft] [--cancel-queued]
           GeminiWorker usage [--refresh]
+          GeminiWorker history [--limit N] [--state STATE] [--stats]
+          GeminiWorker prune [--days N] [--keep N] [--dry-run] [--vacuum]
           GeminiWorker sync-skills                   Copy bundled SKILL.md to local agent skill dirs
           GeminiWorker install-cli                   Symlink ~/.local/bin/gemini-worker
           GeminiWorker serve                         Ensure menu-bar app is running

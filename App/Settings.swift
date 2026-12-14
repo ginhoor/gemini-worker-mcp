@@ -8,8 +8,14 @@ struct Preferences: Equatable {
   static let defaultAutoRestartGeminiMB = 3072
   static let autoRestartGeminiRange = 1024...16384
   static let autoRestartPresetsMB = [2048, 3072, 4096, 6144]
+  static let defaultRetentionDays = 30
+  static let retentionDaysRange = 1...3650
+  static let defaultRetentionMaxJobs = 1000
+  static let retentionMaxJobsRange = 10...100000
   var chat = "carbon", level = "low", task = "carbon", folder = "", maxRunning = Preferences.defaultMaxRunning
   var autoRestartGeminiMB = Preferences.defaultAutoRestartGeminiMB
+  var retentionDays = Preferences.defaultRetentionDays
+  var retentionMaxJobs = Preferences.defaultRetentionMaxJobs
   var fixedHome = false
   var folders = [String: String]()
   static var homePath: String { FileManager.default.homeDirectoryForCurrentUser.path }
@@ -35,19 +41,34 @@ struct Preferences: Equatable {
     let level = c["thinking"] as? String ?? ""
     let limit = json["max_running"] as? Int ?? Self.defaultMaxRunning
     let restartMB = json["auto_restart_gemini_mb"] as? Int ?? Self.defaultAutoRestartGeminiMB
+    let retentionDays = json["retention_days"] as? Int ?? Self.defaultRetentionDays
+    let retentionMaxJobs = json["retention_max_jobs"] as? Int ?? Self.defaultRetentionMaxJobs
     try require(
       Self.maxRunningRange.contains(limit)
         && (restartMB == 0 || Self.autoRestartGeminiRange.contains(restartMB))
+        && (retentionDays == 0 || Self.retentionDaysRange.contains(retentionDays))
+        && (retentionMaxJobs == 0 || Self.retentionMaxJobsRange.contains(retentionMaxJobs))
         && ["", "low", "medium", "high"].contains(level), "config_error")
     return Self(
       chat: chat, level: level, task: task, folder: t["folder"] as? String ?? "", maxRunning: limit,
       autoRestartGeminiMB: restartMB,
+      retentionDays: retentionDays,
+      retentionMaxJobs: retentionMaxJobs,
       fixedHome: t["fixed_home"] as? Bool ?? false, folders: json["folders"] as? [String: String] ?? [:])
   }
   func save(_ original: Self, file: URL = WorkerPaths.config) throws {
     try require(
       Self.maxRunningRange.contains(maxRunning),
       "同时运行的会话上限需在 \(Self.maxRunningRange.lowerBound)–\(Self.maxRunningRange.upperBound) 之间。")
+    try require(
+      autoRestartGeminiMB == 0 || Self.autoRestartGeminiRange.contains(autoRestartGeminiMB),
+      "高内存重启阈值需为 0（关闭）或 \(Self.autoRestartGeminiRange.lowerBound)–\(Self.autoRestartGeminiRange.upperBound) MB。")
+    try require(
+      retentionDays == 0 || Self.retentionDaysRange.contains(retentionDays),
+      "历史保留天数需为 0（不限）或 \(Self.retentionDaysRange.lowerBound)–\(Self.retentionDaysRange.upperBound) 天。")
+    try require(
+      retentionMaxJobs == 0 || Self.retentionMaxJobsRange.contains(retentionMaxJobs),
+      "历史保留条数需为 0（不限）或 \(Self.retentionMaxJobsRange.lowerBound)–\(Self.retentionMaxJobsRange.upperBound) 条。")
     guard try Self.load(file) == original else { throw Problem("配置已由其他程序更改，请重新打开设置。") }
     let old = try Data(contentsOf: file)
     var json = try JSONSerialization.jsonObject(with: old) as! [String: Any]
@@ -63,6 +84,8 @@ struct Preferences: Equatable {
     json["folders"] = folders
     json["max_running"] = maxRunning
     json["auto_restart_gemini_mb"] = autoRestartGeminiMB
+    json["retention_days"] = retentionDays
+    json["retention_max_jobs"] = retentionMaxJobs
     let data = try JSONSerialization.data(
       withJSONObject: json, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
     guard try Data(contentsOf: file) == old else { throw Problem("配置有更新，请重新打开设置。") }
@@ -133,6 +156,12 @@ struct SettingsView: View {
   @State private var sheet = false
   @State private var login: Bool
   @State private var maxRunningText: String
+  @State private var autoPruneEnabled: Bool
+  @State private var retentionDaysText: String
+  @State private var retentionMaxJobsText: String
+  @State private var dbSummaryText = "读取中…"
+  @State private var pruneNotice = ""
+  @State private var isPruningNow = false
   @State private var integrationNotice = ""
 
   init(
@@ -156,6 +185,9 @@ struct SettingsView: View {
     _approval = State(initialValue: initialApproval)
     _login = State(initialValue: state.login == .enabled || state.login == .requiresApproval)
     _maxRunningText = State(initialValue: String(saved.maxRunning))
+    _autoPruneEnabled = State(initialValue: saved.retentionDays > 0 || saved.retentionMaxJobs > 0)
+    _retentionDaysText = State(initialValue: String(saved.retentionDays))
+    _retentionMaxJobsText = State(initialValue: String(saved.retentionMaxJobs))
   }
 
   var body: some View {
@@ -532,6 +564,135 @@ struct SettingsView: View {
         Text("默认并发 5（可调 1–50）；独立项目并行，同项目或父子项目排队。空闲自动重启仅在队列为空、无草稿且 Gemini 不在最前台时触发（冷却 30 分钟），重启后自动重连且不影响云端对话。")
           .foregroundStyle(.secondary)
       }
+      Section("历史记录与数据库") {
+        Toggle(
+          "空闲时自动清理历史任务",
+          isOn: Binding(
+            get: { autoPruneEnabled },
+            set: { enabled in
+              autoPruneEnabled = enabled
+              if enabled {
+                if config.retentionDays == 0 && config.retentionMaxJobs == 0 {
+                  config.retentionDays = Preferences.defaultRetentionDays
+                  config.retentionMaxJobs = Preferences.defaultRetentionMaxJobs
+                }
+              } else {
+                config.retentionDays = 0
+                config.retentionMaxJobs = 0
+              }
+              retentionDaysText = String(config.retentionDays)
+              retentionMaxJobsText = String(config.retentionMaxJobs)
+            }
+          )
+        )
+        if autoPruneEnabled {
+          LabeledContent("保留天数") {
+            HStack(spacing: 6) {
+              TextField("", text: $retentionDaysText)
+                .labelsHidden()
+                .multilineTextAlignment(.trailing)
+                .monospacedDigit()
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 72)
+                .onChange(of: retentionDaysText) { _, raw in
+                  let digits = raw.filter(\.isNumber)
+                  if digits != raw {
+                    retentionDaysText = digits
+                    return
+                  }
+                  if let parsed = Int(digits),
+                    parsed == 0 || Preferences.retentionDaysRange.contains(parsed)
+                  {
+                    if config.retentionDays != parsed { config.retentionDays = parsed }
+                  }
+                }
+                .onSubmit { clampRetentionDaysText() }
+              Stepper(
+                "",
+                value: Binding(
+                  get: { config.retentionDays },
+                  set: { newValue in
+                    let clamped =
+                      newValue <= 0 ? 0 : min(newValue, Preferences.retentionDaysRange.upperBound)
+                    config.retentionDays = clamped
+                    retentionDaysText = String(clamped)
+                  }
+                ),
+                in: 0...Preferences.retentionDaysRange.upperBound
+              )
+              .labelsHidden()
+              Text("天（0 不限）")
+                .foregroundStyle(.secondary)
+                .font(.caption)
+            }
+          }
+          LabeledContent("最多保留条数") {
+            HStack(spacing: 6) {
+              TextField("", text: $retentionMaxJobsText)
+                .labelsHidden()
+                .multilineTextAlignment(.trailing)
+                .monospacedDigit()
+                .textFieldStyle(.roundedBorder)
+                .frame(width: 72)
+                .onChange(of: retentionMaxJobsText) { _, raw in
+                  let digits = raw.filter(\.isNumber)
+                  if digits != raw {
+                    retentionMaxJobsText = digits
+                    return
+                  }
+                  if let parsed = Int(digits),
+                    parsed == 0 || Preferences.retentionMaxJobsRange.contains(parsed)
+                  {
+                    if config.retentionMaxJobs != parsed { config.retentionMaxJobs = parsed }
+                  }
+                }
+                .onSubmit { clampRetentionMaxJobsText() }
+              Stepper(
+                "",
+                value: Binding(
+                  get: { config.retentionMaxJobs },
+                  set: { newValue in
+                    let clamped: Int
+                    if newValue <= 0 {
+                      clamped = 0
+                    } else if config.retentionMaxJobs == 0 {
+                      clamped = max(Preferences.retentionMaxJobsRange.lowerBound, newValue)
+                    } else {
+                      clamped = min(
+                        max(newValue, Preferences.retentionMaxJobsRange.lowerBound),
+                        Preferences.retentionMaxJobsRange.upperBound)
+                    }
+                    config.retentionMaxJobs = clamped
+                    retentionMaxJobsText = String(clamped)
+                  }
+                ),
+                in: 0...Preferences.retentionMaxJobsRange.upperBound,
+                step: 100
+              )
+              .labelsHidden()
+              Text("条（0 不限）")
+                .foregroundStyle(.secondary)
+                .font(.caption)
+            }
+          }
+        }
+        LabeledContent("当前队列库") {
+          HStack(spacing: 8) {
+            Text(dbSummaryText)
+              .foregroundStyle(.secondary)
+              .monospacedDigit()
+            Button(isPruningNow ? "清理中…" : "立即清理") { runManualPruneNow() }
+              .disabled(isPruningNow)
+          }
+        }
+        if !pruneNotice.isEmpty {
+          Text(pruneNotice)
+            .font(.callout)
+            .foregroundStyle(.secondary)
+        }
+        Text("默认保留 30 天内且最多 1000 条已结束任务（done / error / canceled），每 6 小时在队列空闲时自动清理。进行中与 unconfirmed 记录不会被自动删除；SQLite 已启用 WAL 并发模式。")
+          .foregroundStyle(.secondary)
+      }
       Section("配置文件") {
         LabeledContent("Worker 配置") {
           Text((WorkerPaths.config.path as NSString).abbreviatingWithTildeInPath)
@@ -542,7 +703,7 @@ struct SettingsView: View {
         }
       }
       Text("关闭窗口后 Worker 继续运行。菜单栏仅保留状态、暂停派单和待审命令处理。").foregroundStyle(.secondary)
-    }.formStyle(.grouped)
+    }.formStyle(.grouped).onAppear { refreshDBSummary() }
   }
 
   private var mcpExecutablePath: String {
@@ -664,6 +825,130 @@ struct SettingsView: View {
     maxRunningText = String(clamped)
   }
 
+  private func clampRetentionDaysText() {
+    let trimmed = retentionDaysText.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let parsed = Int(trimmed) else {
+      retentionDaysText = String(config.retentionDays)
+      return
+    }
+    let clamped = parsed <= 0 ? 0 : min(parsed, Preferences.retentionDaysRange.upperBound)
+    config.retentionDays = clamped
+    retentionDaysText = String(clamped)
+  }
+
+  private func clampRetentionMaxJobsText() {
+    let trimmed = retentionMaxJobsText.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let parsed = Int(trimmed) else {
+      retentionMaxJobsText = String(config.retentionMaxJobs)
+      return
+    }
+    let clamped =
+      parsed <= 0
+      ? 0
+      : min(
+        max(parsed, Preferences.retentionMaxJobsRange.lowerBound),
+        Preferences.retentionMaxJobsRange.upperBound)
+    config.retentionMaxJobs = clamped
+    retentionMaxJobsText = String(clamped)
+  }
+
+  private func parseRetentionInputs() throws -> (days: Int, maxJobs: Int) {
+    if !autoPruneEnabled { return (0, 0) }
+    let trimmedDays = retentionDaysText.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmedMax = retentionMaxJobsText.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let parsedDays = Int(trimmedDays),
+      parsedDays == 0 || Preferences.retentionDaysRange.contains(parsedDays)
+    else {
+      throw Problem(
+        "历史保留天数需为 0（不限）或 \(Preferences.retentionDaysRange.lowerBound)–\(Preferences.retentionDaysRange.upperBound) 之间的整数。")
+    }
+    guard let parsedMax = Int(trimmedMax),
+      parsedMax == 0 || Preferences.retentionMaxJobsRange.contains(parsedMax)
+    else {
+      throw Problem(
+        "历史保留条数需为 0（不限）或 \(Preferences.retentionMaxJobsRange.lowerBound)–\(Preferences.retentionMaxJobsRange.upperBound) 之间的整数。")
+    }
+    guard parsedDays > 0 || parsedMax > 0 else {
+      throw Problem("保留天数与最多保留条数不能同时为 0；如需关闭请关闭上方自动清理开关。")
+    }
+    return (parsedDays, parsedMax)
+  }
+
+  private func refreshDBSummary() {
+    DispatchQueue.global(qos: .utility).async {
+      let client = WorkerClient(dataDir: WorkerPaths.data, configURL: WorkerPaths.config, allowLaunch: false)
+      let text: String
+      if let stats = try? client.history(limit: 1, state: nil, statsOnly: true) {
+        let total = (stats["total_jobs"] as? Int) ?? 0
+        let bytes = (stats["db_size_bytes"] as? Int64) ?? Int64((stats["db_size_bytes"] as? Int) ?? 0)
+        let sizeStr = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        let mode = ((stats["journal_mode"] as? String) ?? "unknown").uppercased()
+        text = "\(total) 条记录 · \(sizeStr) · \(mode)"
+      } else {
+        text = "暂无队列数据库"
+      }
+      DispatchQueue.main.async {
+        dbSummaryText = text
+      }
+    }
+  }
+
+  private func runManualPruneNow() {
+    guard autoPruneEnabled else {
+      pruneNotice = "当前已关闭自动清理；请先开启并设置保留天数/条数，或使用 gemini-worker prune 命令。"
+      return
+    }
+    let parsed: (days: Int, maxJobs: Int)
+    do {
+      parsed = try parseRetentionInputs()
+      error = ""
+    } catch let e as Problem {
+      error = e.message
+      return
+    } catch {
+      self.error = error.localizedDescription
+      return
+    }
+    isPruningNow = true
+    pruneNotice = ""
+    DispatchQueue.global(qos: .userInitiated).async {
+      let client = WorkerClient(dataDir: WorkerPaths.data, configURL: WorkerPaths.config, allowLaunch: false)
+      do {
+        let res = try client.prune(
+          days: parsed.days, keep: parsed.maxJobs, dryRun: false, vacuum: true)
+        let delJobs = (res["deleted_jobs"] as? Int) ?? 0
+        let delMaint = (res["deleted_maintenance"] as? Int) ?? 0
+        let delRec = (res["deleted_recovery"] as? Int) ?? 0
+        let rem = (res["remaining_jobs"] as? Int) ?? 0
+        let afterBytes =
+          (res["db_size_after_bytes"] as? Int64) ?? Int64((res["db_size_after_bytes"] as? Int) ?? 0)
+        let sizeStr = ByteCountFormatter.string(fromByteCount: afterBytes, countStyle: .file)
+        let notice: String
+        if delJobs + delMaint + delRec == 0 {
+          notice = "暂无过期记录（当前 \(rem) 条，\(sizeStr)）。"
+        } else {
+          notice =
+            "已清理 \(delJobs) 条历史任务（维护 \(delMaint) · 恢复 \(delRec)），剩余 \(rem) 条（\(sizeStr)）。"
+        }
+        DispatchQueue.main.async {
+          isPruningNow = false
+          pruneNotice = notice
+          refreshDBSummary()
+        }
+      } catch let e as Problem {
+        DispatchQueue.main.async {
+          isPruningNow = false
+          error = "清理失败：\(e.message)"
+        }
+      } catch {
+        DispatchQueue.main.async {
+          isPruningNow = false
+          self.error = "清理失败：\(error.localizedDescription)"
+        }
+      }
+    }
+  }
+
   private func save() {
     do {
       let trimmedLimit = maxRunningText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -673,6 +958,11 @@ struct SettingsView: View {
       }
       config.maxRunning = parsedLimit
       maxRunningText = String(parsedLimit)
+      let parsedRetention = try parseRetentionInputs()
+      config.retentionDays = parsedRetention.days
+      config.retentionMaxJobs = parsedRetention.maxJobs
+      retentionDaysText = String(parsedRetention.days)
+      retentionMaxJobsText = String(parsedRetention.maxJobs)
       if config != original { try config.save(original) }
       var approvalTouched = false
       if let originalRules, approval.ruleFieldsChanged(from: originalApproval) {
