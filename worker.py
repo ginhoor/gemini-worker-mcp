@@ -30,7 +30,7 @@ DATA = _default_data_dir()
 APP = Path("/Applications/Gemini Worker.app")
 BUSY = ("queued", "starting", "sending", "running")
 MODELS = ("auto", "hydrogen", "neon", "carbon")
-VERSION = "2.8.0"
+VERSION = "2.8.1"
 BLOCKING_HINTS = {
     "paused": "Worker 已暂停派单，请在菜单栏点击「继续派单」。",
     "draft_present": "Gemini 输入框有未发送草稿。请清空草稿，或在用户明确确认后调用 clear_blocker(confirm_clear=true) 远程清空。",
