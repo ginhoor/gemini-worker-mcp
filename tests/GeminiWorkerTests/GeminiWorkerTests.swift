@@ -605,4 +605,43 @@ final class GeminiWorkerTests: XCTestCase {
     XCTAssertNotNil(report["checks"] as? [[String: Any]])
     XCTAssertNotNil(report["gemini_app"] as? [String: Any])
   }
+
+  // MARK: - Composer Resolution with Top Notice/Permission Banners
+
+  func testComposerResolutionHandlesNormalAndBannerLayouts() {
+    let textArea = ComposerTreeNode(role: "AXTextArea", children: [])
+    let textAreaScroll = ComposerTreeNode(role: "AXScrollArea", children: [textArea])
+    let rowsScroll = ComposerTreeNode(
+      role: "AXScrollArea",
+      children: [ComposerTreeNode(role: "AXGroup", children: [])])
+    let staticText = ComposerTreeNode(role: "AXStaticText", children: [])
+    let button = ComposerTreeNode(role: "AXButton", children: [])
+
+    // 1. Standard conversation page: direct child AXScrollArea -> AXTextArea.
+    let convLayout = [rowsScroll, textAreaScroll, button]
+    XCTAssertEqual(findComposerLocation(inRightPaneChildren: convLayout), .direct(textAreaScrollIndex: 1))
+
+    // 2. Conversation page with top banner.
+    let convWithBanner = [staticText, button, staticText, button, rowsScroll, textAreaScroll, button]
+    XCTAssertEqual(findComposerLocation(inRightPaneChildren: convWithBanner), .direct(textAreaScrollIndex: 5))
+
+    // 3. Standard start page (single AXScrollArea wrapping composer controls).
+    let startPanel = ComposerTreeNode(
+      role: "AXScrollArea",
+      children: [staticText, ComposerTreeNode(role: "AXGroup", children: []), textAreaScroll, button])
+    XCTAssertEqual(
+      findComposerLocation(inRightPaneChildren: [startPanel]),
+      .nested(panelIndex: 0, textAreaScrollIndex: 2))
+
+    // 4. Start page with top notice/permission banner (exact real-world Gemini.app banner layout).
+    let startWithBanner = [staticText, button, staticText, button, startPanel]
+    XCTAssertEqual(
+      findComposerLocation(inRightPaneChildren: startWithBanner),
+      .nested(panelIndex: 4, textAreaScrollIndex: 2))
+
+    // 5. Missing or ambiguous (two text areas) layouts must safely return nil.
+    XCTAssertNil(findComposerLocation(inRightPaneChildren: [staticText, button, rowsScroll]))
+    XCTAssertNil(findComposerLocation(inRightPaneChildren: [textAreaScroll, textAreaScroll]))
+    XCTAssertNil(findComposerLocation(inRightPaneChildren: [startPanel, startPanel]))
+  }
 }

@@ -7,7 +7,7 @@ enum WorkerDoctor {
     guard FileManager.default.fileExists(atPath: bundlePath) else { return "not_installed" }
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
-    proc.arguments = ["-dv", bundlePath]
+    proc.arguments = ["-dvv", bundlePath]
     let pipe = Pipe()
     proc.standardOutput = pipe
     proc.standardError = pipe

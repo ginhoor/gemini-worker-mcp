@@ -2,6 +2,12 @@
 
 All notable changes to **Gemini Worker MCP** are documented in this file.
 
+## [3.1.1] - 2026-12-14
+
+### Fixed
+- **Tolerate Gemini.app top notice/permission banners**: `Screen` composer resolution now locates the unique composer `AXScrollArea` / `AXGroup` container even when Gemini.app renders a top banner (such as "Enable in System Settings") above the start page, eliminating false `composer_not_ready` blocks.
+- **Accurate `doctor` local-cert detection**: `WorkerDoctor.detectCodesignMode` now uses `codesign -dvv` so locally self-signed apps report `"local-cert"` instead of generic `"signed"`.
+
 ## [3.1.0] - 2026-12-14
 
 ### Security & Reliability
