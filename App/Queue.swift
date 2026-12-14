@@ -81,6 +81,7 @@ struct WorkerPaths {
       "chat": ["model": "carbon", "thinking": "high"],
       "task": ["model": "carbon", "fixed_home": true, "folder": NSNull()],
       "max_running": Preferences.defaultMaxRunning,
+      "auto_restart_gemini_mb": Preferences.defaultAutoRestartGeminiMB,
       "folders": [String: String](),
     ]
     guard let raw = try? JSONSerialization.data(
@@ -213,6 +214,15 @@ struct WorkerStatus {
   }
 }
 
+func pollIntervalSeconds(activeCount: Int) -> Double {
+  switch activeCount {
+  case ...1: return 4.0
+  case 2...3: return 6.0
+  case 4...6: return 9.0
+  default: return 12.0
+  }
+}
+
 func overlap(_ a: String?, _ b: String?) -> Bool {
   guard let a, let b else { return false }
   let left = a.lowercased() + "/"
@@ -260,6 +270,7 @@ final class DesktopQueue {
   private var lastProbe = -100.0
   private var lastUsageRefresh = -1e9
   private var lastUsageAttempt = -1e9
+  private var lastGeminiAutoRestart = -1e9
   private var latestUsage: UsageSnapshot?
   private var snapshot = WorkerStatus()
   private var lastStatus = [String: Any]()
@@ -268,6 +279,7 @@ final class DesktopQueue {
 
   static let activeUsageInterval: Double = 60
   static let idleUsageInterval: Double = 1800
+  static let geminiAutoRestartCooldown: Double = 1800
 
   func start() {
     if let data = try? Data(contentsOf: WorkerPaths.usage),
@@ -312,7 +324,9 @@ final class DesktopQueue {
       ).first
       snap.running = active.count
       snap.waiting = waiting.count
-      let limit = (try? Preferences.load().maxRunning)
+      let loadedPrefs = try? Preferences.load()
+      let limit = loadedPrefs?.maxRunning
+      let restartThresholdMB = loadedPrefs?.autoRestartGeminiMB ?? Preferences.defaultAutoRestartGeminiMB
       snap.limit = limit ?? 1
       let isBusyForUsage = !active.isEmpty || !waiting.isEmpty
       let usageInterval = isBusyForUsage ? Self.activeUsageInterval : Self.idleUsageInterval
@@ -345,13 +359,33 @@ final class DesktopQueue {
           if active.isEmpty { try screen.idle() }
           if limit == nil { snap.state = "config_error" }
           if !probe && maint == nil {
-            try schedule(jobs, app, screen, active, waiting, paused ? 0 : (limit ?? 0))
-            if usageDue {
-              attemptAutoUsageRefresh(
-                app,
-                mode: isBusyForUsage ? "active" : "idle",
-                intervalSeconds: Int(usageInterval)
+            if active.isEmpty && waiting.isEmpty && !paused,
+              let rssMB = geminiResidentMemoryMB(),
+              shouldAutoRestartGemini(
+                rssMB: rssMB,
+                thresholdMB: restartThresholdMB,
+                activeCount: active.count,
+                queuedCount: waiting.count,
+                hasPendingRecoveryOrMaintenance: false,
+                isFrontmost: (ax(app, "AXFrontmost") as? Bool) == true,
+                hasDraft: false,
+                cooldownElapsed: now - lastGeminiAutoRestart >= Self.geminiAutoRestartCooldown
               )
+            {
+              lastGeminiAutoRestart = now
+              log("Gemini.app 内存已达 \(rssMB) MB（阈值 \(restartThresholdMB) MB），队列空闲且在后台，正在温和重启释放内存…")
+              if restartGeminiAppGracefully() {
+                snap.state = "starting"
+              }
+            } else {
+              try schedule(jobs, app, screen, active, waiting, paused ? 0 : (limit ?? 0))
+              if usageDue {
+                attemptAutoUsageRefresh(
+                  app,
+                  mode: isBusyForUsage ? "active" : "idle",
+                  intervalSeconds: Int(usageInterval)
+                )
+              }
             }
           }
         } catch let e as Problem
@@ -409,6 +443,9 @@ final class DesktopQueue {
     }
     if !activeTelemetry.isEmpty {
       info["active_jobs"] = activeTelemetry
+    }
+    if let rssMB = geminiResidentMemoryMB() {
+      info["gemini_rss_mb"] = rssMB
     }
     if let usage = latestUsage {
       info["usage_summary"] = usage.summary
@@ -481,7 +518,7 @@ final class DesktopQueue {
     }
     guard let job = due, let id = job["id"], let cid = job["conversation"] else { return }
     let r = try request(job)
-    nextPoll[id] = now + 4
+    nextPoll[id] = now + pollIntervalSeconds(activeCount: active.count)
     let stallTimeout = Double(r.timeout ?? 600)
     let activityStart = lastActivity[id] ?? now
     if lastActivity[id] == nil {
@@ -916,6 +953,40 @@ func checkQueue() throws {
     findMatchingWorkerDraftPrompt(
       composerText: "manual user draft", recentWorkerPrompts: ["worker prompt A", "worker prompt B"])
       == nil)
+  precondition(pollIntervalSeconds(activeCount: 1) == 4.0)
+  precondition(pollIntervalSeconds(activeCount: 3) == 6.0)
+  precondition(pollIntervalSeconds(activeCount: 5) == 9.0)
+  precondition(pollIntervalSeconds(activeCount: 8) == 12.0)
+  precondition(
+    shouldAutoRestartGemini(
+      rssMB: 3500, thresholdMB: 3072, activeCount: 0, queuedCount: 0,
+      hasPendingRecoveryOrMaintenance: false, isFrontmost: false, hasDraft: false,
+      cooldownElapsed: true))
+  precondition(
+    !shouldAutoRestartGemini(
+      rssMB: 3500, thresholdMB: 0, activeCount: 0, queuedCount: 0,
+      hasPendingRecoveryOrMaintenance: false, isFrontmost: false, hasDraft: false,
+      cooldownElapsed: true))
+  precondition(
+    !shouldAutoRestartGemini(
+      rssMB: 3500, thresholdMB: 3072, activeCount: 1, queuedCount: 0,
+      hasPendingRecoveryOrMaintenance: false, isFrontmost: false, hasDraft: false,
+      cooldownElapsed: true))
+  precondition(
+    !shouldAutoRestartGemini(
+      rssMB: 3500, thresholdMB: 3072, activeCount: 0, queuedCount: 0,
+      hasPendingRecoveryOrMaintenance: false, isFrontmost: true, hasDraft: false,
+      cooldownElapsed: true))
+  precondition(
+    !shouldAutoRestartGemini(
+      rssMB: 3500, thresholdMB: 3072, activeCount: 0, queuedCount: 0,
+      hasPendingRecoveryOrMaintenance: false, isFrontmost: false, hasDraft: true,
+      cooldownElapsed: true))
+  precondition(
+    !shouldAutoRestartGemini(
+      rssMB: 3500, thresholdMB: 3072, activeCount: 0, queuedCount: 0,
+      hasPendingRecoveryOrMaintenance: false, isFrontmost: false, hasDraft: false,
+      cooldownElapsed: false))
   do {
     try validateTaskPaths(Request(op: "submit", folder: first.path, project: second.path))
     fatalError("project escaped folder")

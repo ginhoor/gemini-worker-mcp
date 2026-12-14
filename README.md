@@ -41,6 +41,7 @@
   - 草稿残留、最小化或菜单遮挡时快速短路回报 `blocked_reason`，绝不死循环；
   - `clear_blocker(confirm_clear=True)` 仅在用户明确确认后清理未发送草稿/附件/还原最小化，绝不自动按发送或批准系统弹窗；
   - 自动识别「`出了点问题。请稍后重试。`」等通用服务端报错，避免假 `done`；
+  - 支持**空闲自动重启高内存 Gemini 客户端**（默认 3 GB 阈值，可在设置窗调整或关闭；仅在队列空闲、无草稿且不在最前台时触发，重启后自动重连且不丢云端对话），配合 AX 防抖与渐进扫描大幅降低长跑卡顿；
   - 内置可选审批规则引擎与原生 SwiftUI 设置窗口（部分 macOS Accessibility 自动化与审批规则代码直接借鉴/改编并致敬 MIT 开源项目 [`vorojar/gemini-ax`](https://github.com/vorojar/gemini-ax)）。
 
 ---

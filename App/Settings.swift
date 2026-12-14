@@ -5,7 +5,11 @@ import SwiftUI
 struct Preferences: Equatable {
   static let defaultMaxRunning = 5
   static let maxRunningRange = 1...50
+  static let defaultAutoRestartGeminiMB = 3072
+  static let autoRestartGeminiRange = 1024...16384
+  static let autoRestartPresetsMB = [2048, 3072, 4096, 6144]
   var chat = "carbon", level = "low", task = "carbon", folder = "", maxRunning = Preferences.defaultMaxRunning
+  var autoRestartGeminiMB = Preferences.defaultAutoRestartGeminiMB
   var fixedHome = false
   var folders = [String: String]()
   static var homePath: String { FileManager.default.homeDirectoryForCurrentUser.path }
@@ -30,10 +34,14 @@ struct Preferences: Equatable {
     else { throw Problem("config_error") }
     let level = c["thinking"] as? String ?? ""
     let limit = json["max_running"] as? Int ?? Self.defaultMaxRunning
+    let restartMB = json["auto_restart_gemini_mb"] as? Int ?? Self.defaultAutoRestartGeminiMB
     try require(
-      Self.maxRunningRange.contains(limit) && ["", "low", "medium", "high"].contains(level), "config_error")
+      Self.maxRunningRange.contains(limit)
+        && (restartMB == 0 || Self.autoRestartGeminiRange.contains(restartMB))
+        && ["", "low", "medium", "high"].contains(level), "config_error")
     return Self(
       chat: chat, level: level, task: task, folder: t["folder"] as? String ?? "", maxRunning: limit,
+      autoRestartGeminiMB: restartMB,
       fixedHome: t["fixed_home"] as? Bool ?? false, folders: json["folders"] as? [String: String] ?? [:])
   }
   func save(_ original: Self, file: URL = WorkerPaths.config) throws {
@@ -54,6 +62,7 @@ struct Preferences: Equatable {
     json["task"] = t
     json["folders"] = folders
     json["max_running"] = maxRunning
+    json["auto_restart_gemini_mb"] = autoRestartGeminiMB
     let data = try JSONSerialization.data(
       withJSONObject: json, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
     guard try Data(contentsOf: file) == old else { throw Problem("配置有更新，请重新打开设置。") }
@@ -501,7 +510,26 @@ struct SettingsView: View {
           }
         }
         LabeledContent("额度自动采样", value: "运行中每 1 分钟 · 空闲每 30 分钟")
-        Text("默认 5，可手动输入或上下步进调节（1–50）。独立项目可并行，同项目或父子项目排队。官方 Gemini Tasks 并发硬上限为 15，实际还受服务端限流与 5 小时 / 每周算力额度制约。")
+        Toggle(
+          "空闲时自动重启高内存 Gemini",
+          isOn: Binding(
+            get: { config.autoRestartGeminiMB > 0 },
+            set: { enabled in
+              config.autoRestartGeminiMB = enabled ? Preferences.defaultAutoRestartGeminiMB : 0
+            }
+          )
+        )
+        if config.autoRestartGeminiMB > 0 {
+          Picker("内存阈值", selection: $config.autoRestartGeminiMB) {
+            ForEach(
+              Array(Set(Preferences.autoRestartPresetsMB + [config.autoRestartGeminiMB])).sorted(),
+              id: \.self
+            ) { mb in
+              Text(mb % 1024 == 0 ? "\(mb / 1024) GB" : "\(mb) MB").tag(mb)
+            }
+          }
+        }
+        Text("默认并发 5（可调 1–50）；独立项目并行，同项目或父子项目排队。空闲自动重启仅在队列为空、无草稿且 Gemini 不在最前台时触发（冷却 30 分钟），重启后自动重连且不影响云端对话。")
           .foregroundStyle(.secondary)
       }
       Section("配置文件") {
