@@ -10,8 +10,8 @@ universal=0
 dist_dir="${GEMINI_WORKER_DIST_DIR:-$HOME/.local/share/gemini-worker-mcp/dist}"
 sign_identity="${GEMINI_WORKER_SIGN_IDENTITY:-}"
 bundle_id="${GEMINI_WORKER_BUNDLE_ID:-io.github.ginhoor.gemini-worker}"
-app_version="2.8.1"
-app_build="41"
+app_version="3.0.0"
+app_build="42"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -66,6 +66,13 @@ for n in 16 32 128 256 512; do
 done
 iconutil -c icns "$stage/Worker.iconset" -o "$app/Contents/Resources/Worker.icns"
 cp App/LICENSE "$app/Contents/Resources/GeminiAX-LICENSE"
+if [[ -f "skills/gemini-worker/SKILL.md" ]]; then
+    cp "skills/gemini-worker/SKILL.md" "$app/Contents/Resources/SKILL.md"
+fi
+if [[ -d "adapters/dsh" ]]; then
+    mkdir -p "$app/Contents/Resources/adapters/dsh"
+    cp adapters/dsh/dsh-project.mjs adapters/dsh/dsh-project-context.mjs "$app/Contents/Resources/adapters/dsh/"
+fi
 
 if [[ "$universal" -eq 1 ]]; then
     xcrun swiftc -warnings-as-errors -O -target arm64-apple-macos14.0 Desktop.swift App/*.swift -o "$stage/GeminiWorker-arm64"

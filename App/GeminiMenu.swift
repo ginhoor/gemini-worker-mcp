@@ -307,7 +307,7 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         do {
             let prefs=try Preferences.load()
             reloadRules()
-            let window=NSWindow(contentRect:NSRect(x:0,y:0,width:600,height:560),styleMask:[.titled,.closable,.miniaturizable],backing:.buffered,defer:false)
+            let window=NSWindow(contentRect:NSRect(x:0,y:0,width:640,height:580),styleMask:[.titled,.closable,.miniaturizable],backing:.buffered,defer:false)
             window.title="Gemini Worker 设置"
             window.isReleasedWhenClosed=false
             window.contentView=NSHostingView(rootView:SettingsView(

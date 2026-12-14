@@ -13,17 +13,86 @@ struct WorkerPaths {
     return FileManager.default.homeDirectoryForCurrentUser
       .appendingPathComponent("Library/Application Support/Gemini Worker", isDirectory: true)
   }()
+  /// Data directory resolved for CLI/MCP clients (falls back to legacy directory if migration has not occurred yet).
+  static func resolvedClientData() -> URL {
+    if let custom = ProcessInfo.processInfo.environment["GEMINI_WORKER_DATA_DIR"], !custom.isEmpty {
+      return URL(fileURLWithPath: (custom as NSString).expandingTildeInPath, isDirectory: true)
+    }
+    let fm = FileManager.default
+    if !fm.fileExists(atPath: data.path), fm.fileExists(atPath: legacyData.path) {
+      return legacyData
+    }
+    return data
+  }
   static let config: URL = {
     if let custom = ProcessInfo.processInfo.environment["GEMINI_WORKER_CONFIG"], !custom.isEmpty {
       return URL(fileURLWithPath: (custom as NSString).expandingTildeInPath)
     }
     return data.appendingPathComponent("settings.json")
   }()
+  static func resolvedClientConfig() -> URL {
+    if let custom = ProcessInfo.processInfo.environment["GEMINI_WORKER_CONFIG"], !custom.isEmpty {
+      return URL(fileURLWithPath: (custom as NSString).expandingTildeInPath)
+    }
+    return resolvedClientData().appendingPathComponent("settings.json")
+  }
   static var paused: URL { data.appendingPathComponent("paused") }
   static var probe: URL { data.appendingPathComponent("probe") }
   static var ready: URL { data.appendingPathComponent("ready.json") }
   static var usage: URL { data.appendingPathComponent("usage.json") }
   static func cancel(_ id: String) -> URL { data.appendingPathComponent(id + ".cancel") }
+
+  static let defaultInstalledAppPath = "/Applications/Gemini Worker.app"
+  static let defaultInstalledExecutablePath = "/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker"
+
+  static var currentAppBundleURL: URL {
+    if Bundle.main.bundleURL.pathExtension == "app" {
+      return Bundle.main.bundleURL
+    }
+    return URL(fileURLWithPath: defaultInstalledAppPath, isDirectory: true)
+  }
+
+  static var bundledSkillURL: URL? {
+    let fm = FileManager.default
+    if let res = Bundle.main.resourceURL {
+      let bundled = res.appendingPathComponent("SKILL.md")
+      if fm.fileExists(atPath: bundled.path) { return bundled }
+    }
+    let cwdSkill = URL(fileURLWithPath: fm.currentDirectoryPath)
+      .appendingPathComponent("skills/gemini-worker/SKILL.md")
+    if fm.fileExists(atPath: cwdSkill.path) { return cwdSkill }
+    return nil
+  }
+
+  static var bundledDSHAdapterPath: String {
+    if let res = Bundle.main.resourceURL {
+      let bundled = res.appendingPathComponent("adapters/dsh/dsh-project.mjs")
+      if FileManager.default.fileExists(atPath: bundled.path) { return bundled.path }
+    }
+    return "/Applications/Gemini Worker.app/Contents/Resources/adapters/dsh/dsh-project.mjs"
+  }
+
+  /// Ensure a default settings.json exists so first-run launch works out of the box with zero external setup.
+  static func ensureDefaultSettingsIfNeeded(at file: URL = config) {
+    let fm = FileManager.default
+    if fm.fileExists(atPath: file.path) { return }
+    let dir = file.deletingLastPathComponent()
+    try? fm.createDirectory(
+      at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    let payload: [String: Any] = [
+      "chat": ["model": "carbon", "thinking": "high"],
+      "task": ["model": "carbon", "fixed_home": true, "folder": NSNull()],
+      "max_running": Preferences.defaultMaxRunning,
+      "folders": [String: String](),
+    ]
+    guard let raw = try? JSONSerialization.data(
+      withJSONObject: payload, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+    else { return }
+    var bytes = raw
+    bytes.append(0x0A)
+    try? bytes.write(to: file, options: .atomic)
+    try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+  }
 
   /// One-time migration from legacy `Gemini Desktop Worker` / `Gemini AX` directories into `Gemini Worker`.
   static func migrateLegacyStorageIfNeeded() {

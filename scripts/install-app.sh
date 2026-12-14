@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Verify and install the signed Gemini Worker.app into /Applications.
 # Refuses to replace the running app while any job is starting/sending/running, and backs up the previous bundle.
-# Usage: bash scripts/install-app.sh [--bundle PATH] [--backup-dir DIR] [--data-dir DIR] [--ad-hoc]
+# Usage: bash scripts/install-app.sh [--bundle PATH] [--backup-dir DIR] [--data-dir DIR] [--ad-hoc] [--no-sync-skills] [--no-install-cli]
 
 bundle="${GEMINI_WORKER_DIST_DIR:-$HOME/.local/share/gemini-worker-mcp/dist}/Gemini Worker.app"
 backup_dir="$HOME/.local/share/gemini-worker-mcp/backups"
@@ -17,6 +17,8 @@ if [[ -n "${GEMINI_WORKER_DATA_DIR:-}" ]]; then
 fi
 target="/Applications/Gemini Worker.app"
 ad_hoc=0
+sync_skills=1
+install_cli=1
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -37,8 +39,16 @@ while [[ $# -gt 0 ]]; do
             ad_hoc=1
             shift
             ;;
+        --no-sync-skills)
+            sync_skills=0
+            shift
+            ;;
+        --no-install-cli)
+            install_cli=0
+            shift
+            ;;
         *)
-            echo "Usage: $0 [--bundle PATH] [--backup-dir DIR] [--data-dir DIR] [--ad-hoc]" >&2
+            echo "Usage: $0 [--bundle PATH] [--backup-dir DIR] [--data-dir DIR] [--ad-hoc] [--no-sync-skills] [--no-install-cli]" >&2
             exit 2
             ;;
     esac
@@ -146,5 +156,12 @@ cp -R "$bundle" "$target"
 xattr -dr com.apple.quarantine "$target" 2>/dev/null || true
 codesign --verify --strict "$target"
 /usr/bin/open -g "$target"
+
+if [[ "$sync_skills" -eq 1 ]]; then
+    "$target/Contents/MacOS/GeminiWorker" sync-skills >/dev/null || true
+fi
+if [[ "$install_cli" -eq 1 ]]; then
+    "$target/Contents/MacOS/GeminiWorker" install-cli >/dev/null || true
+fi
 
 echo "Installed and launched: $target"

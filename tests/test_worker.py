@@ -1,206 +1,417 @@
-"""Queue and MCP regressions. No model calls, no real task DB or UI."""
+"""End-to-end CLI and stdio MCP regressions against the native Swift GeminiWorker binary.
+
+No real Gemini UI calls, no live queue DB, and no third-party Python dependencies required.
+"""
+
+from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
 import os
-import sys
+import select
+import sqlite3
+import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
+ROOT = Path(__file__).resolve().parents[1]
+EXPECTED_TOOLS = {
+    "health_check",
+    "submit",
+    "followup",
+    "status",
+    "result_by_id",
+    "recover_answer",
+    "cancel_job",
+    "clear_blocker",
+    "usage_limits",
+}
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import worker as w
 
+class NativeWorkerIntegrationTest(unittest.TestCase):
+    _build_dir: tempfile.TemporaryDirectory | None = None
+    _bin_path: Path | None = None
 
-class QueueTest(unittest.TestCase):
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        for obj in (patch.object(w, "DATA", Path(tmp.name)), patch.object(w, "launch")):
-            obj.start()
-            self.addCleanup(obj.stop)
-        config = json.loads((w.ROOT / "settings.example.json").read_text())
-        # Queue regressions below also exercise legacy per-folder configuration.
-        config["task"]["fixed_home"] = False
-        self.settings_patch = patch.object(w, "settings", return_value=config)
-        self.settings_patch.start()
-        self.addCleanup(self.settings_patch.stop)
-        self.conn = w.db()
-        self.addCleanup(self.conn.close)
+    @classmethod
+    def setUpClass(cls) -> None:
+        env_bin = os.environ.get("GEMINI_WORKER_TEST_BIN")
+        if env_bin:
+            cls._bin_path = Path(env_bin)
+            return
+        cls._build_dir = tempfile.TemporaryDirectory(prefix="gemini-worker-test-app-")
+        subprocess.run(
+            [
+                "bash",
+                str(ROOT / "scripts/build.sh"),
+                "--ad-hoc",
+                "--out",
+                cls._build_dir.name,
+            ],
+            cwd=str(ROOT),
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        cls._bin_path = Path(cls._build_dir.name) / "Gemini Worker.app/Contents/MacOS/GeminiWorker"
+        assert cls._bin_path.is_file(), f"Missing built binary: {cls._bin_path}"
 
-    def test_example_defaults_to_fixed_home(self):
-        config = json.loads((w.ROOT / "settings.example.json").read_text())
-        self.assertIs(config["task"]["fixed_home"], True)
-        with patch.object(w, "settings", return_value=config):
-            self.assertEqual(w.plan("read", "task")["folder"], str(Path.home().resolve()))
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls._build_dir is not None:
+            cls._build_dir.cleanup()
 
-    def test_multiple_clients(self):
-        job = w.enqueue(w.plan("job"), request_id="retry")
-        another = w.enqueue(w.plan("job"), request_id="retry")
-        self.assertEqual(job["job_id"], another["job_id"])
-        with self.assertRaises(ValueError):
-            w.enqueue(w.plan("different"), request_id="retry")
-        key = job["job_id"]
-        self.conn.execute("UPDATE jobs SET state='unconfirmed' WHERE id=?", (key,))
-        self.assertEqual(
-            w.enqueue(w.plan("job"), request_id="retry")["state"], "unconfirmed"
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="gemini-worker-case-")
+        self.addCleanup(self.tmp.cleanup)
+        self.data_dir = Path(self.tmp.name) / "data"
+        self.data_dir.mkdir(mode=0o700)
+        self.config_file = self.data_dir / "settings.json"
+        self.config_file.write_text(
+            (ROOT / "settings.example.json").read_text(encoding="utf-8"),
+            encoding="utf-8",
         )
 
-    def test_followup(self):
-        parent = w.enqueue(w.plan("first", "task", "neon", folder=str(w.DATA)))[
-            "job_id"
-        ]
-        self.conn.execute(
-            "UPDATE jobs SET state='done',conversation='example',answer='1' WHERE id=?",
-            (parent,),
+    def _env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        env = dict(os.environ)
+        env["GEMINI_WORKER_DATA_DIR"] = str(self.data_dir)
+        env["GEMINI_WORKER_CONFIG"] = str(self.config_file)
+        env["GEMINI_WORKER_NO_LAUNCH"] = "1"
+        if extra:
+            env.update(extra)
+        return env
+
+    def _run_cli(
+        self,
+        *args: str,
+        stdin_text: str | None = None,
+        expect_ok: bool = True,
+        extra_env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        assert self._bin_path is not None
+        proc = subprocess.run(
+            [str(self._bin_path), *args],
+            input=stdin_text,
+            env=self._env(extra_env),
+            capture_output=True,
+            text=True,
+            timeout=20,
         )
-        child = w.enqueue(w.validate_prompt("next", 120), parent=parent)
-        self.assertEqual(child["model"], "neon")
-        self.assertEqual(child["folder"], str(w.DATA.resolve()))
-        with self.assertRaises(ValueError):
-            w.enqueue(w.validate_prompt("conflict", 120), parent=parent)
-        self.assertEqual(w.cancel(child["job_id"])["state"], "canceled")
-        self.assertEqual(
-            w.enqueue(w.validate_prompt("again", 120), parent=parent)["state"], "queued"
-        )
-
-    def test_home_is_an_explicit_task_folder(self):
-        home = str(Path.home().resolve())
-        config = {"task": {"model": "carbon"}, "folders": {"example": "~"}}
-        with patch.object(w, "settings", return_value=config):
-            for value in ("~", "~/", home, "example"):
-                self.assertEqual(w.plan("task", "task", folder=value)["folder"], home)
-            self.assertIsNone(w.plan("task", "task")["folder"])
-            config["task"]["folder"] = "example"
-            self.assertEqual(w.plan("task", "task")["folder"], home)
-            self.assertIsNone(w.plan("task", "task", folder="")["folder"])
-            with self.assertRaises(ValueError):
-                w.plan("task", "task", folder="/Users/..")
-
-    def test_invalid_args(self):
-        for params in [
-            {"folder": "sample"},
-            {"mode": "task", "thinking": "high"},
-            {"mode": "task", "model": "auto"},
-            {"mode": "task", "folder": "/"},
-        ]:
-            with self.assertRaises(ValueError):
-                w.plan("job", **params)
-
-    def test_fixed_home_and_project(self):
-        config = {"chat": {"model": "carbon"}, "task": {"model": "carbon", "fixed_home": True},
-                  "folders": {"legacy": "~"}}
-        home = str(Path.home().resolve())
-        with patch.object(w, "settings", return_value=config):
-            request = w.plan("read", "task", project=str(w.ROOT))
-            self.assertEqual(request["folder"], home)
-            self.assertEqual(request["project"], str(w.ROOT))
-            self.assertTrue(request["prompt"].endswith("\n\nread"))
-            self.assertIn(str(w.ROOT), request["prompt"])
-            self.assertEqual(w.plan("read", "task", folder=str(w.ROOT)), request)
-            self.assertEqual(w.plan("read", "task", folder="legacy", project=str(w.ROOT)), request)
-            self.assertEqual(w.plan("read", "task")["folder"], home)
-            self.assertIsNone(w.plan("read", "task", folder="")["folder"])
-            for params in ({"project": "/Users"}, {"project": "/"},
-                           {"project": str(w.ROOT), "folder": ""}, {"project": ""}):
-                with self.assertRaises(ValueError):
-                    w.plan("read", "task", **params)
-            with self.assertRaises(ValueError):
-                w.plan("read", "chat", project=str(w.ROOT))
-            with self.assertRaises(ValueError):
-                w.plan("x" * 24000, "task", project=str(w.ROOT))
-
-    def test_project_symlink_cannot_escape_folder(self):
-        first = w.DATA / "first"
-        second = w.DATA / "second"
-        first.mkdir()
-        second.mkdir()
-        (first / "link").symlink_to(second, target_is_directory=True)
-        with self.assertRaises(ValueError):
-            w.plan("read", "task", folder=str(first), project=str(first / "link"))
-        with self.assertRaises(ValueError):
-            w.plan("read", "task", folder=str(first), project=str(second))
-
-    def test_followup_retains_project_after_settings_change(self):
-        config = {"task": {"model": "carbon", "fixed_home": True}, "folders": {}}
-        with patch.object(w, "settings", return_value=config):
-            parent = w.enqueue(w.plan("first", "task", project=str(w.ROOT)))["job_id"]
-            self.conn.execute(
-                "UPDATE jobs SET state='done',conversation='project-example' WHERE id=?", (parent,)
+        if expect_ok and proc.returncode != 0:
+            self.fail(
+                f"CLI {args} failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
             )
-            config["task"]["fixed_home"] = False
-            child = w.enqueue(w.validate_prompt("next", 120), parent=parent)
-            self.assertEqual(child["folder"], str(Path.home().resolve()))
-            self.assertEqual(child["project"], str(w.ROOT))
-            request = json.loads(w.get_job(self.conn, child["job_id"])["request"])
-            self.assertTrue(request["prompt"].endswith("\n\nnext"))
-            self.assertIn(str(w.ROOT), request["prompt"])
+        return proc
 
-    def test_config_path_defaults_and_override(self):
-        self.settings_patch.stop()
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("GEMINI_WORKER_CONFIG", None)
-            self.assertEqual(w.config_path(), w.DATA / "settings.json")
-        custom = w.DATA / "custom-settings.json"
-        with patch.dict(os.environ, {"GEMINI_WORKER_CONFIG": str(custom)}, clear=False):
-            self.assertEqual(w.config_path(), custom)
-            custom.write_text(json.dumps({"chat": {"model": "neon"}, "task": {"model": "carbon"}}))
-            self.assertEqual(w.settings()["chat"]["model"], "neon")
+    def _hold_runner_lock(self):
+        lock_file = (self.data_dir / "runner.lock").open("a")
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.addCleanup(lock_file.close)
+        return lock_file
 
-    def test_default_data_dir_prefers_gemini_worker_with_legacy_fallback(self):
-        with tempfile.TemporaryDirectory() as fake_home:
-            home = Path(fake_home)
-            preferred = home / "Library/Application Support/Gemini Worker"
-            legacy = home / "Library/Application Support/Gemini Desktop Worker"
-            with patch.dict(os.environ, {}, clear=False), patch.object(Path, "home", return_value=home):
-                os.environ.pop("GEMINI_WORKER_DATA_DIR", None)
-                self.assertEqual(w._default_data_dir(), preferred)
-                legacy.mkdir(parents=True)
-                self.assertEqual(w._default_data_dir(), legacy)
-                preferred.mkdir(parents=True)
-                self.assertEqual(w._default_data_dir(), preferred)
+    def _db(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.data_dir / "queue.sqlite")
+        conn.row_factory = sqlite3.Row
+        self.addCleanup(conn.close)
+        return conn
 
-    def test_mcp(self):
-        async def verify():
-            env = dict(os.environ)
-            env["GEMINI_WORKER_PYTHON"] = sys.executable
-            env["GEMINI_WORKER_DATA_DIR"] = str(w.DATA)
-            cfg = w.DATA / "settings.json"
-            cfg.write_text((w.ROOT / "settings.example.json").read_text())
-            env["GEMINI_WORKER_CONFIG"] = str(cfg)
+    def test_version_and_bundled_resources(self) -> None:
+        proc = self._run_cli("--version")
+        self.assertEqual(proc.stdout.strip(), "3.0.0")
+        assert self._bin_path is not None
+        resources = self._bin_path.parent.parent / "Resources"
+        self.assertTrue((resources / "SKILL.md").is_file())
+        self.assertTrue((resources / "adapters/dsh/dsh-project.mjs").is_file())
+        self.assertTrue((resources / "adapters/dsh/dsh-project-context.mjs").is_file())
+
+    def test_submit_dedup_followup_and_cancel(self) -> None:
+        first = json.loads(
+            self._run_cli(
+                "submit", "--mode", "chat", "--prompt", "hello", "--request-id", "req-1"
+            ).stdout
+        )
+        second = json.loads(
+            self._run_cli(
+                "submit", "--mode", "chat", "--prompt", "hello", "--request-id", "req-1"
+            ).stdout
+        )
+        self.assertEqual(first["job_id"], second["job_id"])
+        self.assertEqual(first["state"], "queued")
+
+        conflict = self._run_cli(
+            "submit",
+            "--mode",
+            "chat",
+            "--prompt",
+            "different",
+            "--request-id",
+            "req-1",
+            expect_ok=False,
+        )
+        self.assertNotEqual(conflict.returncode, 0)
+
+        # Complete job in SQLite and verify followup inherits conversation + model.
+        conn = self._db()
+        conn.execute(
+            "UPDATE jobs SET state='done', conversation='conv-1', answer='ok', restored=1 WHERE id=?",
+            (first["job_id"],),
+        )
+        conn.commit()
+
+        done = json.loads(self._run_cli("result", first["job_id"]).stdout)
+        self.assertEqual(done["state"], "done")
+        self.assertEqual(done["answer"], "ok")
+        self.assertTrue(done["restored"])
+
+        child = json.loads(
+            self._run_cli("followup", first["job_id"], "--prompt", "next question").stdout
+        )
+        self.assertEqual(child["parent"], first["job_id"])
+        self.assertEqual(child["state"], "queued")
+
+        canceled = json.loads(self._run_cli("cancel", child["job_id"]).stdout)
+        self.assertEqual(canceled["state"], "canceled")
+
+    def test_task_fixed_home_and_project_overlap_wait_reason(self) -> None:
+        home_tmp = Path(tempfile.mkdtemp(prefix="gw-proj-", dir=str(Path.home())))
+        self.addCleanup(lambda: (sub_a.rmdir() if sub_a.exists() else None, sub_b.rmdir() if sub_b.exists() else None, home_tmp.rmdir() if home_tmp.exists() else None))
+        sub_a = home_tmp / "a"
+        sub_b = home_tmp / "b"
+        sub_a.mkdir()
+        sub_b.mkdir()
+
+        j1 = json.loads(
+            self._run_cli("submit", "--mode", "task", "--project", str(sub_a), "--prompt", "work a").stdout
+        )
+        j2 = json.loads(
+            self._run_cli("submit", "--mode", "task", "--project", str(sub_a), "--prompt", "work a2").stdout
+        )
+        j3 = json.loads(
+            self._run_cli("submit", "--mode", "task", "--project", str(sub_b), "--prompt", "work b").stdout
+        )
+
+        self.assertEqual(j1["folder"], str(Path.home().resolve()))
+        self.assertEqual(j1["project"], str(sub_a.resolve()))
+        self.assertEqual(j2["wait_reason"], "project_overlap")
+        self.assertEqual(j2["blocked_by_job_id"], j1["job_id"])
+        self.assertEqual(j3["wait_reason"], "dispatch_pending")
+
+    def test_project_symlink_cannot_escape_folder(self) -> None:
+        base = Path(self.tmp.name) / "base"
+        outside = Path(self.tmp.name) / "outside"
+        base.mkdir()
+        outside.mkdir()
+        escape_link = base / "escape"
+        escape_link.symlink_to(outside)
+        self.config_file.write_text(
+            json.dumps(
+                {
+                    "chat": {"model": "carbon", "thinking": "high"},
+                    "task": {"fixed_home": False, "model": "carbon", "folder": str(base)},
+                    "folders": {},
+                    "max_running": 5,
+                }
+            ),
+            encoding="utf-8",
+        )
+        bad = self._run_cli(
+            "submit",
+            "--mode",
+            "task",
+            "--project",
+            str(escape_link),
+            "--prompt",
+            "escape",
+            expect_ok=False,
+        )
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("outside", bad.stderr.lower())
+
+    def test_watch_events_and_usage_cache(self) -> None:
+        self._hold_runner_lock()
+        job = json.loads(self._run_cli("submit", "--mode", "chat", "--prompt", "watch me").stdout)
+        conn = self._db()
+        conn.execute("UPDATE jobs SET state='running' WHERE id=?", (job["job_id"],))
+        conn.commit()
+        (self.data_dir / "ready.json").write_text(
+            json.dumps(
+                {
+                    "state": "busy",
+                    "running": 1,
+                    "queued": 0,
+                    "max_running": 5,
+                    "usage_summary": "当前(5h) 10% · 每周 15%",
+                    "active_jobs": {
+                        job["job_id"]: {"idle_s": 120, "last_activity_at": time.time() - 120}
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.data_dir / "usage.json").write_text(
+            json.dumps({"fetched_at": time.time() - 10, "summary": "当前(5h) 10% · 每周 15%"}),
+            encoding="utf-8",
+        )
+
+        usage = json.loads(self._run_cli("usage").stdout)
+        self.assertEqual(usage["source"], "cache")
+        self.assertEqual(usage["summary"], "当前(5h) 10% · 每周 15%")
+
+        idle_evt = json.loads(
+            self._run_cli(
+                "watch", job["job_id"], "--poll", "0.1", "--idle-alert", "60", "--max-wait", "2"
+            ).stdout
+        )
+        self.assertEqual(idle_evt["event"], "job_idle")
+        self.assertEqual(idle_evt["triggered_ids"], [job["job_id"]])
+
+        conn.execute(
+            "UPDATE jobs SET state='done', answer='finished!' WHERE id=?", (job["job_id"],)
+        )
+        conn.commit()
+        done_evt = json.loads(
+            self._run_cli("watch", job["job_id"], "--poll", "0.1", "--max-wait", "2").stdout
+        )
+        self.assertEqual(done_evt["event"], "job_finished")
+        self.assertEqual(done_evt["triggered_ids"], [job["job_id"]])
+        self.assertEqual(done_evt["jobs"][0]["answer_len"], len("finished!"))
+
+    def test_stdio_mcp_jsonrpc_protocol(self) -> None:
+        assert self._bin_path is not None
+        proc = subprocess.Popen(
+            [str(self._bin_path), "mcp"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=self._env(),
+            text=True,
+        )
+        def cleanup_proc() -> None:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream and not stream.closed:
+                    stream.close()
+
+        self.addCleanup(cleanup_proc)
+        assert proc.stdin and proc.stdout
+
+        def rpc(obj: dict) -> dict:
+            proc.stdin.write(json.dumps(obj) + "\n")
+            proc.stdin.flush()
+            ready, _, _ = select.select([proc.stdout], [], [], 5.0)
+            if not ready:
+                proc.kill()
+                proc.wait(timeout=5)
+                self.fail(f"Timed out waiting for RPC response to {obj.get('method')}; stderr={proc.stderr.read()}")
+            line = proc.stdout.readline()
+            if not line:
+                proc.kill()
+                proc.wait(timeout=5)
+                self.fail(f"EOF waiting for RPC response to {obj.get('method')}; stderr={proc.stderr.read()}")
+            return json.loads(line)
+
+        init = rpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "test-client", "version": "1.0"},
+                },
+            }
+        )
+        self.assertEqual(init["result"]["serverInfo"]["name"], "gemini_worker")
+        self.assertEqual(init["result"]["serverInfo"]["version"], "3.0.0")
+
+        # Notification must not elicit a response.
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+        proc.stdin.flush()
+
+        ping = rpc({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}})
+        self.assertEqual(ping["id"], 2)
+        self.assertIn("result", ping)
+
+        listed = rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}})
+        tool_names = {t["name"] for t in listed["result"]["tools"]}
+        self.assertEqual(tool_names, EXPECTED_TOOLS)
+
+        bad_submit = rpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "submit", "arguments": {"prompt": "", "mode": "task"}},
+            }
+        )
+        self.assertTrue(bad_submit["result"]["isError"])
+
+        bad_clear = rpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "clear_blocker", "arguments": {"confirm_clear": False}},
+            }
+        )
+        self.assertTrue(bad_clear["result"]["isError"])
+
+        good_submit = rpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {"name": "submit", "arguments": {"prompt": "mcp hello", "mode": "chat"}},
+            }
+        )
+        self.assertFalse(good_submit["result"]["isError"])
+        submitted = json.loads(good_submit["result"]["content"][0]["text"])
+        self.assertEqual(submitted["state"], "queued")
+
+        status = rpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {"name": "status", "arguments": {"job_id": submitted["job_id"]}},
+            }
+        )
+        self.assertFalse(status["result"]["isError"])
+        self.assertEqual(json.loads(status["result"]["content"][0]["text"])["job_id"], submitted["job_id"])
+
+        proc.stdin.close()
+        proc.wait(timeout=5)
+        self.assertEqual(proc.returncode, 0)
+
+    def test_stdio_mcp_with_official_python_sdk_if_available(self) -> None:
+        try:
+            from mcp import ClientSession, StdioServerParameters
+            from mcp.client.stdio import stdio_client
+        except ImportError:
+            self.skipTest("Optional mcp Python SDK not installed")
+            return
+
+        assert self._bin_path is not None
+
+        async def verify() -> None:
             params = StdioServerParameters(
-                command=str(w.ROOT / "gemini-worker"), args=["mcp"], env=env
+                command=str(self._bin_path), args=["mcp"], env=self._env()
             )
             async with stdio_client(params) as streams, ClientSession(*streams) as client:
                 init = await client.initialize()
                 self.assertEqual(init.serverInfo.name, "gemini_worker")
                 names = {t.name for t in (await client.list_tools()).tools}
-                self.assertEqual(
-                    names,
-                    {
-                        "health_check",
-                        "submit",
-                        "result_by_id",
-                        "cancel_job",
-                        "followup",
-                        "status",
-                        "recover_answer",
-                        "clear_blocker",
-                        "usage_limits",
-                    },
-                )
-                bad = await client.call_tool(
-                    "submit", {"prompt": "", "mode": "task"}
-                )
+                self.assertEqual(names, EXPECTED_TOOLS)
+                bad = await client.call_tool("submit", {"prompt": "", "mode": "task"})
                 self.assertTrue(bad.isError)
-                unconfirmed_clear = await client.call_tool(
-                    "clear_blocker", {"confirm_clear": False}
-                )
-                self.assertTrue(unconfirmed_clear.isError)
+                bad_clear = await client.call_tool("clear_blocker", {"confirm_clear": False})
+                self.assertTrue(bad_clear.isError)
 
         asyncio.run(verify())
 

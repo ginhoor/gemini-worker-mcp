@@ -5,6 +5,7 @@ let arguments = Array(CommandLine.arguments.dropFirst())
 if (arguments.isEmpty || arguments == ["--settings"]) && Bundle.main.bundleIdentifier != nil {
     umask(0o077)
     WorkerPaths.migrateLegacyStorageIfNeeded()
+    WorkerPaths.ensureDefaultSettingsIfNeeded()
     guard DesktopQueue.takeOwnership() else { exit(73) }
     let app = NSApplication.shared
     let menu = GeminiMenu()
@@ -15,11 +16,37 @@ if (arguments.isEmpty || arguments == ["--settings"]) && Bundle.main.bundleIdent
 }
 
 switch arguments {
-case ["--help"]:
-    log("Gemini Worker: --settings, --check")
+case ["--help"], ["-h"]:
+    log(
+        """
+        Gemini Worker \(workerAppVersion) — macOS Menu-Bar Scheduler, CLI & stdio MCP Server
+        Usage:
+          GeminiWorker [--settings]                  Run menu-bar app (inside Gemini Worker.app)
+          GeminiWorker mcp                           Start stdio MCP server (gemini_worker)
+          GeminiWorker health                        Check worker health, queue and usage
+          GeminiWorker submit [--mode chat|task] [--model ...] [--project DIR] [--prompt TEXT]
+          GeminiWorker followup <job_id> [--prompt TEXT]
+          GeminiWorker status <job_id>
+          GeminiWorker result <job_id> [--wait N]
+          GeminiWorker watch [job_ids...] [--all-active] [--poll SEC] [--max-wait SEC] [--idle-alert SEC]
+          GeminiWorker recover <job_id> [--current-only]
+          GeminiWorker cancel <job_id>
+          GeminiWorker clear-blocker --confirm [--keep-draft] [--cancel-queued]
+          GeminiWorker usage [--refresh]
+          GeminiWorker sync-skills                   Copy bundled SKILL.md to local agent skill dirs
+          GeminiWorker install-cli                   Symlink ~/.local/bin/gemini-worker
+          GeminiWorker serve                         Ensure menu-bar app is running
+          GeminiWorker --check | --version | --help
+        """)
+    exit(0)
+case ["--version"], ["-v"]:
+    let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? workerAppVersion
+    print(version)
     exit(0)
 case ["--check"]:
     try checkQueue()
+    try checkWorkerClient()
+    try checkMCPServer()
     precondition(SidebarQueue.needsAttention("“后台测试”，需要注意"))
     precondition(SidebarQueue.needsAttention("“Test”, Needs attention"))
     precondition(!SidebarQueue.needsAttention("“标题，需要注意”"))
@@ -212,5 +239,15 @@ case ["--check"]:
     log("命令匹配测试通过。")
     exit(0)
 default:
-    exit(64)
+    umask(0o077)
+    do {
+        let code = try runWorkerCLI(arguments)
+        exit(code)
+    } catch let e as Problem {
+        fputs("Error: \(e.message)\n", stderr)
+        exit(1)
+    } catch {
+        fputs("Error: \(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
 }

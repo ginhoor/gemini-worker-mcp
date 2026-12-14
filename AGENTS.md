@@ -1,6 +1,6 @@
 # AGENTS
 
-本仓是独立的开源项目 `gemini-worker-mcp`（**macOS 专用**），提供官方 Gemini macOS 桌面客户端的本地菜单栏队列调度器、辅助功能（Accessibility）执行器与 `gemini_worker` stdio MCP 服务。
+本仓是独立的开源项目 `gemini-worker-mcp`（**macOS 专用 · 纯原生单 App，零 Python 依赖**），提供官方 Gemini macOS 桌面客户端的本地菜单栏队列调度器、辅助功能（Accessibility）执行器、CLI 与内置 `gemini_worker` stdio MCP 服务。
 
 ## 1. Git 与交付约定
 
@@ -12,21 +12,15 @@
 
 1. 仓外运行与配置隔离：
    - 运行态配置、队列与审批规则统一保存在 `~/Library/Application Support/Gemini Worker/`（`settings.json`、`queue.sqlite`、`ready.json`、`usage.json`、`rules.json`、`last-run.log`；旧版 `Gemini Desktop Worker` / `Gemini AX` 升级时自动迁移）。
-   - 部署运行副本默认放在 `~/.local/share/gemini-worker-mcp/current`（可通过 `GEMINI_WORKER_DEPLOY_ROOT` 覆盖）。
+   - 应用本体安装于 `/Applications/Gemini Worker.app`，内置菜单栏 App、CLI、`mcp` 子命令、共享 `SKILL.md` 与 DSH 适配器。
 2. 安装 `/Applications/Gemini Worker.app` 前必须核对签名并确认队列无 `starting`/`sending`/`running` 在途任务（由 `scripts/install-app.sh` 强制校验）；停止旧进程仅按精确可执行路径匹配，禁止 `killall` 或模糊匹配。
 3. 未经用户明确确认禁止自动触发 `clear_blocker` 清空用户草稿；`unconfirmed` 任务禁止自动重发，仅允许只读 `recover_answer`。
 
 ## 3. 本地验证
 
 ```sh
-sh -n scripts/build.sh scripts/deploy.sh scripts/install-app.sh scripts/install-release.sh scripts/package-release.sh
-bash scripts/build.sh --check-only
+sh -n scripts/build.sh scripts/install-app.sh scripts/package-release.sh
+bash scripts/build.sh --check-only --universal
 node --test adapters/dsh/test_dsh_project.mjs
-uv run --with pytest pytest -q tests/test_queue_offline.py
-```
-
-使用部署好的独立 venv 运行完整 Python + stdio MCP 回归：
-
-```sh
-"$HOME/.local/share/gemini-worker-mcp/venv/bin/python" -B -m unittest discover -s tests -p 'test_worker.py' -v
+python3 -B -m unittest discover -s tests -p 'test_worker.py' -v
 ```
