@@ -128,6 +128,8 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
         self.assertTrue((resources / "SKILL.md").is_file())
         self.assertTrue((resources / "adapters/dsh/dsh-project.mjs").is_file())
         self.assertTrue((resources / "adapters/dsh/dsh-project-context.mjs").is_file())
+        self.assertTrue((resources / "extensions/antigravity/plugin.json").is_file())
+        self.assertTrue((resources / "extensions/antigravity/scripts/relay-hook.sh").is_file())
 
     def test_doctor_custom_models_bilingual_prompt_and_sync_skills(self) -> None:
         doc = json.loads(self._run_cli("doctor").stdout)
@@ -573,6 +575,24 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
         self.assertFalse(listed_jobs["result"]["isError"])
         lj_payload = json.loads(listed_jobs["result"]["content"][0]["text"])
         self.assertEqual(lj_payload["total_jobs"], 1)
+        self.assertEqual(listed_jobs["result"]["structuredContent"]["total_jobs"], 1)
+
+        # SEP-1865 MCP App live panel resource is listed and readable.
+        res_list = rpc({"jsonrpc": "2.0", "id": 81, "method": "resources/list", "params": {}})
+        uris = [r["uri"] for r in res_list["result"]["resources"]]
+        self.assertIn("ui://gemini-worker/panel.html", uris)
+
+        res_read = rpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 82,
+                "method": "resources/read",
+                "params": {"uri": "ui://gemini-worker/panel.html"},
+            }
+        )
+        html_text = res_read["result"]["contents"][0]["text"]
+        self.assertIn("ui/initialize", html_text)
+        self.assertEqual(res_read["result"]["contents"][0]["mimeType"], "text/html;profile=mcp-app")
 
         # Cancel an in-flight long wait via notifications/cancelled so shutdown doesn't block 15s.
         proc.stdin.write(
@@ -633,6 +653,72 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
                 self.assertTrue(bad_clear.isError)
 
         asyncio.run(verify())
+
+    def test_relay_cli_hook_and_mcp_http_cli(self) -> None:
+        # 1. relay-state set / get / off + native relay-hook
+        st = json.loads(
+            self._run_cli(
+                "relay-state",
+                "set",
+                "--session",
+                "e2e-conv",
+                "--enabled",
+                "true",
+                "--mode",
+                "task",
+                "--model",
+                "carbon",
+                "--subagent-id",
+                "sub-e2e",
+                "--last-job-id",
+                "job-e2e",
+            ).stdout
+        )
+        self.assertTrue(st["relay_enabled"])
+        self.assertEqual(st["subagent_id"], "sub-e2e")
+
+        hook_out = json.loads(
+            self._run_cli(
+                "relay-hook",
+                stdin_text=json.dumps(
+                    {"conversationId": "e2e-conv", "invocationNum": 0, "lastUserInput": "review code"}
+                ),
+            ).stdout
+        )
+        sys_msg = hook_out["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("sub-e2e", sys_msg)
+        self.assertIn("job-e2e", sys_msg)
+
+        off = json.loads(self._run_cli("relay-state", "off", "--session", "e2e-conv").stdout)
+        self.assertFalse(off["relay_enabled"])
+        idle_hook = json.loads(
+            self._run_cli(
+                "relay-hook",
+                stdin_text=json.dumps(
+                    {"conversationId": "e2e-conv", "invocationNum": 0, "lastUserInput": "hello"}
+                ),
+            ).stdout
+        )
+        self.assertEqual(idle_hook, {})
+
+        # 2. mcp-http init / token / revoke CLI roundtrip
+        init_res = json.loads(self._run_cli("mcp-http", "init").stdout)
+        self.assertTrue(init_res["created"])
+        self.assertTrue(init_res["endpoint_path"].endswith("/mcp"))
+
+        tok_res = json.loads(
+            self._run_cli("mcp-http", "token", "--ttl", "10m", "--scope", "readonly").stdout
+        )
+        self.assertTrue(tok_res["token"].startswith("gwt1."))
+        self.assertEqual(tok_res["scope"], "readonly")
+
+        rev_res = json.loads(self._run_cli("mcp-http", "revoke", tok_res["jti"]).stdout)
+        self.assertEqual(rev_res["revoked"], tok_res["jti"])
+        self.assertEqual(rev_res["revoked_count"], 1)
+
+        # 3. client_action is emitted on submit/status responses
+        job = json.loads(self._run_cli("submit", "--mode", "chat", "--prompt", "check contract").stdout)
+        self.assertIn("client_action", job)
 
 
 if __name__ == "__main__":

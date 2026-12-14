@@ -9,6 +9,17 @@
 
 ![Gemini Worker MCP 架构与核心流程总览](docs/images/architecture.png)
 
+> [!TIP]
+> **AI 一键全自动配置** — 已安装 `/Applications/Gemini Worker.app`（或克隆本仓库）后，直接把下方提示词发给 **Antigravity、Claude Code、Codex 或 Cursor**，一次确认即可完成健康检查、客户端接入、共享 Skill 同步与可选的极省配额 Subagent 插件安装：
+>
+> ```text
+> 请帮我在本机配置 Gemini Worker MCP（默认纯本地 stdio、零端口监听）：
+> 1. 检查 `/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker` 是否已安装并执行 `doctor` 与 `health`；如尚未安装且当前在本仓库目录，则按 README 运行 `bash scripts/build.sh --ad-hoc && bash scripts/install-app.sh --ad-hoc`。
+> 2. 运行 `"/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker" install-cli` 与 `sync-skills`，并用 `connect <当前客户端> --write` 安全写入 MCP 配置（自动 0600 备份，可用 `--remove` 回滚）。
+> 3. 如果当前是 Antigravity 或 Claude Code，帮我安装极省主会话配额的轻量转发插件：`"/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker" install-plugin --target all`。
+> 4. 若 `health` 提示缺少辅助功能权限或 Gemini 窗口未就绪，明确列出需要我手动操作的步骤。
+> ```
+
 ---
 
 ## 为什么做这个项目？
@@ -22,7 +33,7 @@
 
 1. **原生打通本地文件系统**：官方 **Gemini macOS 桌面客户端** 的 Task 模式本身就拥有受控的本地文件夹授权与文件读写/命令执行能力，直接连接你的本地代码仓库，无需手动复制粘贴文件或搭建脆弱的网页同步桥。
 2. **模拟真人桌面操作，贴近正常人工使用**：通过 macOS 原生 **辅助功能（Accessibility API）** 驱动官方客户端界面，**不逆向私有协议、不抓取 Cookie/Token、不修改/注入客户端二进制**，从根本上避开非官方协议抓取常见的风控与封号问题。
-3. **单机零网络暴露**：纯本地 SQLite 队列 + stdio MCP，不监听任何网络端口，所有配置与历史仅留在本机用户目录。
+3. **默认单机零网络暴露（支持可选加固远程模式）**：默认纯本地 SQLite 队列 + stdio MCP，不监听任何网络端口；仅当用户显式启动 `gemini-worker mcp-http serve` 时才按需启用 8 层加固的 Tailscale 远程 HTTP MCP（方便从 Linux/Windows 开发机连接家里的 Mac）。
 
 ---
 
@@ -46,7 +57,11 @@
   - 支持**空闲自动重启高内存 Gemini 客户端**（默认 3 GB 阈值，可在设置窗调整或关闭；仅在队列空闲、无草稿且不在最前台时触发，重启后自动重连且不丢云端对话），配合 AX 防抖与渐进扫描大幅降低长跑卡顿；
   - **SQLite WAL 持久化队列 + 自动保留清理**：启用 `WAL` 并发模式避免多 MCP 进程写锁冲突；默认保留 **30 天内且最多 1000 条**已结束任务（`done` / `error` / `canceled`），每 6 小时队列空闲时自动清理（进行中与 `unconfirmed` 记录永不自动删除），支持在「设置 → 后台运行」图形界面自定义保留天数/条数或一键立即清理，也支持 `history` / `prune` 命令行审计与压缩；
   - **安全默认项与审批引擎**：高风险的 `# gemini-worker:run` 本机脚本执行**默认关闭**（需在设置中显式开启，且与「全部自动允许」独立解耦；运行时使用独立进程组并在超时时清理整个子进程树）；内置可选审批规则引擎与原生 SwiftUI 设置窗口（部分 macOS Accessibility 自动化与审批规则代码直接借鉴/改编并致敬 MIT 开源项目 [`vorojar/gemini-ax`](https://github.com/vorojar/gemini-ax)）。
-  - **一键诊断与统一日志**：新增 `gemini-worker doctor [--ax]` 输出脱敏环境与 AX 结构诊断报告（方便自助排障与提 Issue），运行日志统一输出至 `os.Logger` 与轮转文件 `~/Library/Logs/Gemini Worker/worker.log`。
+  - **SEP-1865 MCP App 实时侧栏面板（`ui://gemini-worker/panel.html`）**：内置零依赖交互式 HTML 面板（适配深浅色主题与中英双语），在 Antigravity 侧边栏直接打开即可查看实时并发队列、5 小时/每周额度进度条、近期任务历史，并支持带二次人工确认的「取消任务」与「解除 UI 阻塞」。
+- **极省主会话配额的 `flash_lite` / `haiku` 转发插件 + Hook 自动复用**：内置标准 Antigravity 插件（[extensions/antigravity/](extensions/antigravity/README.md)，通过 `agy plugin validate --strict`）及 Claude Code 一键安装器（`gemini-worker install-plugin`），通过编译态零依赖 `GeminiWorker relay-hook` 将所有 MCP 派单与等待隔离在 ~2K 上下文的轻量 `flash_lite` / `haiku` Subagent 中并跨轮自动唤醒复用，大幅降低主会话大上下文配额消耗；配合 `/gemini-worker-relay` 与 `/gemini-worker-off` 一键开关。
+- **可选 Tailscale 加固远程 HTTP MCP（默认关闭）**：通过 `gemini-worker mcp-http` 提供纯 Swift 零依赖 Streamable HTTP MCP，内置 192-bit 隐藏路径、无状态 HMAC-SHA256 短命子令牌（支持 CIDR 绑定、`readonly` 只读沙盒与 JTI 秒级吊销）、滑动窗口 Fail2Ban、Origin 防 CSRF/DNS Rebinding、会话令牌指纹绑定与空闲自动关停，配合 `tailscale serve`（推荐私有 Tailnet）或 `funnel` 实现 Linux/Windows 远程调用家里 Mac 上的官方 Gemini 客户端。
+- **完备的状态契约与锁边界**：所有任务结果附带结构化 `client_action` 字段（明确区分 `recover_or_inspect_do_not_resend`、`ask_user_before_clear_blocker`、`inspect_workspace_before_retry` 等下一步动作），完整状态机、锁与上限规范见 [docs/CONTRACTS_AND_LIMITS.md](docs/CONTRACTS_AND_LIMITS.md)。
+- **一键诊断与统一日志**：新增 `gemini-worker doctor [--ax]` 输出脱敏环境与 AX 结构诊断报告（方便自助排障与提 Issue），运行日志统一输出至 `os.Logger` 与轮转文件 `~/Library/Logs/Gemini Worker/worker.log`。
 
 ---
 
@@ -186,6 +201,34 @@ claude mcp add --transport stdio gemini_worker -- "/Applications/Gemini Worker.a
 }
 ```
 
+- **Antigravity 完整插件（推荐：含 MCP App 实时面板 + `flash_lite` 省配额转发 Subagent + `PreInvocation` Hook）**：
+  ```sh
+  agy plugin install https://github.com/ginhoor/gemini-worker-mcp/tree/main/extensions/antigravity
+  # 或由已安装 App 一键同时部署 Antigravity 与 Claude Code 轻量转发插件：
+  "/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker" install-plugin --target all
+  ```
+- **一键安全写入 / 回滚各客户端 MCP 配置（自动 `0600` 备份）**：
+  ```sh
+  "/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker" connect agy --write      # 支持 agy / codex / claude / cursor / opencode / dsh
+  "/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker" connect agy --remove     # 无损回滚
+  ```
+- **极简纯 CLI + Skill 路线（零常驻 MCP 进程、零空闲 Tool Schema Token）**：如果宿主 Agent 已有终端执行能力，仅运行 `install-cli` + `sync-skills` 即可直接通过 `gemini-worker submit` / `watch` / `result` 协作，无需挂载 MCP Server。
+
+#### 可选：从 Linux / Windows 远程连回本机 Mac（Tailscale 加固 HTTP MCP，默认关闭）
+
+> 默认情况下 `Gemini Worker.app` **完全不监听任何网络端口**。仅当你需要在外面或 Linux/Windows 开发机上远程调用家里 Mac 的官方 Gemini 客户端时，再手动按需启动：
+
+```sh
+WORKER="/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker"
+"$WORKER" mcp-http init                                              # 生成 0600 192-bit 隐藏路径与 256-bit 主密钥
+"$WORKER" mcp-http serve --port 18488 --idle-timeout 60              # 仅绑定 127.0.0.1，60 分钟无请求自动关停
+"$WORKER" mcp-http serve-ts on --port 18488                          # 推荐：仅在私有 Tailnet 内暴露（公网用 funnel on）
+"$WORKER" mcp-http token --ttl 30m --scope full                      # 签发 30 分钟短期 HMAC 令牌（只读用 --scope readonly，可加 --cidr）
+# 联调完毕随时关闭与吊销：
+"$WORKER" mcp-http serve-ts off --port 18488
+"$WORKER" mcp-http revoke <JTI>
+```
+
 #### DSH（可选：附带 Session 项目目录自动注入适配器）
 
 `Gemini Worker.app` 内部已打包 DSH Cordis 适配器（`dsh-project.mjs`），在省略 `project` 时自动注入当前 DSH Session 的工作目录，同时允许显式传入互不相交的子目录实现单仓多轨并行。在 `~/.dsh/cordis.patch.yml` 中配置：
@@ -283,6 +326,10 @@ WORKER="/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker"
 "$WORKER" prune [--days 30] [--keep 1000] [--dry-run] [--vacuum]  # 手动清理过期历史记录并可选压缩数据库
 "$WORKER" sync-skills [--target DIR]            # 将内置 SKILL.md 同步到本机已存在的 Agent 客户端或自定义目录
 "$WORKER" install-cli                           # 创建 ~/.local/bin/gemini-worker 快捷软链
+"$WORKER" connect <agy|codex|claude|cursor|opencode|dsh> [--write|--remove]  # 打印或安全写入/回滚 MCP 配置
+"$WORKER" install-plugin [--target antigravity|claude|all] [--uninstall]     # 安装/卸载极省配额轻量 Subagent 转发插件
+"$WORKER" relay-state <get|set|off|list> [--session KEY]                     # 查看或调整会话级 Subagent 转发状态
+"$WORKER" mcp-http <init|token|revoke|serve|serve-ts|funnel>                 # 可选加固远程 HTTP MCP（默认关闭）
 ```
 
 ---
@@ -302,7 +349,7 @@ WORKER="/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker"
 
 ## 本地自检与开发测试
 
-仓库提供标准 SwiftPM [`Package.swift`](Package.swift)（可直接用 Xcode 或 VS Code SourceKit-LSP 打开开发），以及完整单测与端到端回归测试（详见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [SECURITY.md](SECURITY.md)）：
+仓库提供标准 SwiftPM [`Package.swift`](Package.swift)（可直接用 Xcode 或 VS Code SourceKit-LSP 打开开发），以及完整单测、端到端回归测试与契约文档（详见 [docs/CONTRACTS_AND_LIMITS.md](docs/CONTRACTS_AND_LIMITS.md)、[CONTRIBUTING.md](CONTRIBUTING.md) 与 [SECURITY.md](SECURITY.md)）：
 
 ```sh
 sh -n scripts/build.sh scripts/install-app.sh scripts/package-release.sh
@@ -310,6 +357,7 @@ swift test -Xswiftc -warnings-as-errors
 bash scripts/build.sh --check-only --universal
 node --test adapters/dsh/test_dsh_project.mjs
 python3 -B -m unittest discover -s tests -p 'test_worker.py' -v
+agy plugin validate --strict extensions/antigravity
 ```
 
 ---

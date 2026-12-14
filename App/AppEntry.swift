@@ -23,7 +23,9 @@ public func runGeminiWorkerMain() -> Never {
       Gemini Worker \(workerAppVersion) — macOS Menu-Bar Scheduler, CLI & stdio MCP Server
       Usage:
         GeminiWorker [--settings]                  Run menu-bar app (inside Gemini Worker.app)
-        GeminiWorker mcp                           Start stdio MCP server (gemini_worker)
+        GeminiWorker mcp                           Start stdio MCP server (gemini_worker + SEP-1865 panel)
+        GeminiWorker mcp-http <init|token|revoke|serve|serve-ts|funnel>
+                                                   Optional opt-in hardened remote HTTP MCP (off by default)
         GeminiWorker health                        Check worker health, queue and usage
         GeminiWorker doctor [--ax]                 Run diagnostics (optional redacted AX tree)
         GeminiWorker submit [--mode chat|task] [--model ...] [--project DIR] [--prompt TEXT]
@@ -37,6 +39,12 @@ public func runGeminiWorkerMain() -> Never {
         GeminiWorker usage [--refresh]
         GeminiWorker history [--limit N] [--state STATE] [--stats]
         GeminiWorker prune [--days N] [--keep N] [--dry-run] [--vacuum]
+        GeminiWorker connect <agy|codex|claude|cursor|opencode|dsh> [--write|--remove]
+                                                   Print or safely write/remove client MCP config
+        GeminiWorker install-plugin [--target antigravity|claude|all] [--uninstall]
+                                                   Install quota-saving flash_lite/haiku relay plugin
+        GeminiWorker relay-state <get|set|off|list> [--session KEY] [...]
+        GeminiWorker relay-hook                    Native PreInvocation / UserPromptSubmit hook
         GeminiWorker sync-skills [--target DIR]    Copy bundled SKILL.md to local agent skill dirs
         GeminiWorker install-cli                   Symlink ~/.local/bin/gemini-worker
         GeminiWorker serve                         Ensure menu-bar app is running
@@ -92,4 +100,9 @@ private func runLightweightSelfCheck() throws {
   let listResp = server.handleRequest(id: 1, method: "tools/list", params: [:])
   let tools = (listResp["result"] as? [String: Any])?["tools"] as? [[String: Any]] ?? []
   try require(tools.count == 10, "expected_10_mcp_tools")
+  let resResp = server.handleRequest(id: 2, method: "resources/list", params: [:])
+  let resources = (resResp["result"] as? [String: Any])?["resources"] as? [[String: Any]] ?? []
+  try require(
+    resources.contains { ($0["uri"] as? String) == MCPAppUI.panelURI },
+    "expected_mcp_app_panel_resource")
 }

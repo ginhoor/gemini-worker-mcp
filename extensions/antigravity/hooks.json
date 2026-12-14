@@ -1,0 +1,12 @@
+{
+  "gemini-worker-relay": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "./scripts/relay-hook.sh",
+        "timeout": 5
+      }
+    ]
+  }
+}

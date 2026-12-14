@@ -644,4 +644,332 @@ final class GeminiWorkerTests: XCTestCase {
     XCTAssertNil(findComposerLocation(inRightPaneChildren: [textAreaScroll, textAreaScroll]))
     XCTAssertNil(findComposerLocation(inRightPaneChildren: [startPanel, startPanel]))
   }
+
+  // MARK: - SEP-1865 MCP App Panel & Client Action Contract
+
+  func testMCPAppPanelResourcesStructuredContentAndReadOnlyScope() throws {
+    let dir = try makeTempDir("mcp-app")
+    let cfg = dir.appendingPathComponent("settings.json")
+    WorkerPaths.ensureDefaultSettingsIfNeeded(at: cfg)
+    let client = WorkerClient(dataDir: dir, configURL: cfg, allowLaunch: false)
+    let server = MCPServer(client: client)
+
+    let initResp = server.handleRequest(
+      id: 1, method: "initialize", params: ["protocolVersion": "2025-11-25"])
+    let caps = (initResp["result"] as? [String: Any])?["capabilities"] as? [String: Any]
+    XCTAssertNotNil(caps?["resources"] as? [String: Any])
+
+    let resList = server.handleRequest(id: 2, method: "resources/list", params: [:])
+    let resources = (resList["result"] as? [String: Any])?["resources"] as? [[String: Any]] ?? []
+    XCTAssertEqual(resources.count, 1)
+    XCTAssertEqual(resources.first?["uri"] as? String, MCPAppUI.panelURI)
+    XCTAssertEqual(resources.first?["mimeType"] as? String, MCPAppUI.mimeType)
+
+    let resRead = server.handleRequest(
+      id: 3, method: "resources/read", params: ["uri": MCPAppUI.panelURI])
+    let contents = (resRead["result"] as? [String: Any])?["contents"] as? [[String: Any]] ?? []
+    let html = contents.first?["text"] as? String ?? ""
+    XCTAssertTrue(html.contains("ui/initialize"))
+    XCTAssertTrue(html.contains("2026-01-26"))
+    XCTAssertTrue(html.contains("ui/notifications/size-changed"))
+    XCTAssertTrue(html.contains("clear_blocker"))
+
+    let missingRead = server.handleRequest(
+      id: 4, method: "resources/read", params: ["uri": "ui://unknown/panel.html"])
+    XCTAssertEqual((missingRead["error"] as? [String: Any])?["code"] as? Int, -32002)
+
+    let toolsResp = server.handleRequest(id: 5, method: "tools/list", params: [:])
+    let tools = (toolsResp["result"] as? [String: Any])?["tools"] as? [[String: Any]] ?? []
+    let healthTool = tools.first { ($0["name"] as? String) == "health_check" }
+    let healthMeta = healthTool?["_meta"] as? [String: Any]
+    XCTAssertEqual((healthMeta?["ui"] as? [String: Any])?["resourceUri"] as? String, MCPAppUI.panelURI)
+    XCTAssertNotNil(healthMeta?["com.google.antigravity/ui"] as? [String: Any])
+
+    // Read-only scope filters tools/list and blocks mutating calls with -32003.
+    let roList = server.handleRequest(id: 6, method: "tools/list", params: [:], readOnlyOnly: true)
+    let roTools = (roList["result"] as? [String: Any])?["tools"] as? [[String: Any]] ?? []
+    let roNames = Set(roTools.compactMap { $0["name"] as? String })
+    XCTAssertEqual(roNames, MCPServer.readOnlyToolNames)
+    XCTAssertFalse(roNames.contains("submit"))
+
+    let blockedSubmit = server.handleRequest(
+      id: 7,
+      method: "tools/call",
+      params: ["name": "submit", "arguments": ["prompt": "blocked"]],
+      readOnlyOnly: true
+    )
+    XCTAssertEqual((blockedSubmit["error"] as? [String: Any])?["code"] as? Int, -32003)
+
+    // StructuredContent returned alongside text content for list_jobs.
+    let lj = server.handleRequest(
+      id: 8, method: "tools/call", params: ["name": "list_jobs", "arguments": ["limit": 5]])
+    let ljRes = lj["result"] as? [String: Any]
+    XCTAssertEqual((ljRes?["structuredContent"] as? [String: Any])?["total_jobs"] as? Int, 0)
+
+    // Client action contract mapping.
+    XCTAssertEqual(
+      WorkerClient.recommendedClientAction(
+        state: "unconfirmed", error: "runner_interrupted_check_gemini", waitReason: nil,
+        hasBlocker: false),
+      "recover_or_inspect_do_not_resend")
+    XCTAssertEqual(
+      WorkerClient.recommendedClientAction(
+        state: "error", error: "stalled_timeout", waitReason: nil, hasBlocker: false),
+      "inspect_workspace_before_retry")
+    XCTAssertEqual(
+      WorkerClient.recommendedClientAction(
+        state: "queued", error: nil, waitReason: "project_overlap", hasBlocker: false),
+      "wait_or_use_disjoint_subdirectories")
+    XCTAssertEqual(
+      WorkerClient.recommendedClientAction(
+        state: "queued", error: nil, waitReason: "worker_blocked", hasBlocker: true),
+      "ask_user_before_clear_blocker")
+  }
+
+  // MARK: - Quota-Saving Relay Store, Hook, Connect & Plugin Installer
+
+  func testRelayStoreHookConnectAndPluginInstall() throws {
+    let dir = try makeTempDir("relay")
+    let dataDir = dir.appendingPathComponent("data", isDirectory: true)
+    let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+    try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+
+    // Session key normalization & persistence.
+    XCTAssertEqual(RelayStore.normalizeSessionKey("Conv_123-ABC"), "conv_123-abc")
+    let hashed = RelayStore.normalizeSessionKey("weird/path/with spaces")
+    XCTAssertTrue(hashed.hasPrefix("s_"))
+    XCTAssertEqual(hashed.count, 34)
+
+    // Inactive session -> O(1) empty {} output.
+    let inactiveIn = Data(
+      #"{"conversationId":"conv-1","invocationNum":0,"lastUserInput":"hello world"}"#.utf8)
+    XCTAssertTrue(RelayHook.process(stdinData: inactiveIn, dataDir: dataDir).isEmpty)
+
+    // Slash command injects context even before relay is enabled.
+    let slashIn = Data(
+      #"{"conversationId":"conv-1","invocationNum":0,"lastUserInput":"/gemini-worker-relay"}"#.utf8)
+    let slashOut = RelayHook.process(stdinData: slashIn, dataDir: dataDir)
+    let slashSteps = slashOut["injectSteps"] as? [[String: Any]]
+    let slashText = (slashSteps?.first?["systemMessage"] as? [String: Any])?["systemMessage"] as? String ?? ""
+    XCTAssertTrue(slashText.contains("host_session_key='conv-1'"))
+
+    // Enable relay & bind subagent_id + last_job_id.
+    let saved = try RelayStore.update(
+      sessionKey: "conv-1",
+      in: dataDir,
+      relayEnabled: true,
+      mode: "task",
+      model: "carbon",
+      subagentID: "sub-999",
+      lastJobID: "job-abc"
+    )
+    XCTAssertTrue(saved.relay_enabled)
+    XCTAssertEqual(saved.subagent_id, "sub-999")
+    XCTAssertEqual(saved.last_job_id, "job-abc")
+
+    // Active relay on invocationNum=0 injects reuse hint for subagent_id.
+    let activeOut = RelayHook.process(stdinData: inactiveIn, dataDir: dataDir)
+    let activeSteps = activeOut["injectSteps"] as? [[String: Any]]
+    let activeText = (activeSteps?.first?["systemMessage"] as? [String: Any])?["systemMessage"] as? String ?? ""
+    XCTAssertTrue(activeText.contains("send_message(Recipient='sub-999'"))
+    XCTAssertTrue(activeText.contains("last_job_id=job-abc"))
+
+    // invocationNum > 0 MUST return {} to avoid re-injecting on tool rounds.
+    let midTurnIn = Data(
+      #"{"conversationId":"conv-1","invocationNum":2,"lastUserInput":"hello world"}"#.utf8)
+    XCTAssertTrue(RelayHook.process(stdinData: midTurnIn, dataDir: dataDir).isEmpty)
+
+    // Subagents (parentConversationId set) MUST return {} to avoid recursion.
+    let subIn = Data(
+      #"{"conversationId":"sub-999","parentConversationId":"conv-1","invocationNum":0,"lastUserInput":"hello"}"#.utf8
+    )
+    XCTAssertTrue(RelayHook.process(stdinData: subIn, dataDir: dataDir).isEmpty)
+
+    // Claude Code UserPromptSubmit hook output format.
+    let claudeIn = Data(
+      #"{"hook_event_name":"UserPromptSubmit","session_id":"conv-1","prompt":"audit src/"}"#.utf8)
+    let claudeOut = RelayHook.process(stdinData: claudeIn, dataDir: dataDir)
+    let hookSpec = claudeOut["hookSpecificOutput"] as? [String: Any]
+    XCTAssertEqual(hookSpec?["hookEventName"] as? String, "UserPromptSubmit")
+    XCTAssertTrue((hookSpec?["additionalContext"] as? String ?? "").contains("Haiku"))
+
+    // Connect --write and --remove across agy, codex, claude, cursor, opencode.
+    for clientName in ["agy", "codex", "claude", "cursor", "opencode"] {
+      let wrote = try ClientIntegration.connect(
+        client: clientName, write: true, remove: false, executablePath: "/tmp/GeminiWorker",
+        homeDir: fakeHome)
+      XCTAssertEqual(wrote["written"] as? Bool, true, "write failed for \(clientName)")
+      let removed = try ClientIntegration.connect(
+        client: clientName, write: false, remove: true, executablePath: "/tmp/GeminiWorker",
+        homeDir: fakeHome)
+      XCTAssertEqual(removed["removed"] as? Bool, true, "remove failed for \(clientName)")
+    }
+
+    // Claude relay plugin install & clean uninstall.
+    let installed = try ClientIntegration.installPlugin(
+      target: "claude", uninstall: false, homeDir: fakeHome, executablePath: "/tmp/GeminiWorker")
+    XCTAssertEqual((installed["claude"] as? [String: Any])?["installed"] as? Bool, true)
+    XCTAssertTrue(
+      FileManager.default.fileExists(
+        atPath: fakeHome.appendingPathComponent(".claude/agents/gemini-worker-relay.md").path))
+    let uninstalled = try ClientIntegration.installPlugin(
+      target: "claude", uninstall: true, homeDir: fakeHome, executablePath: "/tmp/GeminiWorker")
+    XCTAssertEqual((uninstalled["claude"] as? [String: Any])?["uninstalled"] as? Bool, true)
+    XCTAssertFalse(
+      FileManager.default.fileExists(
+        atPath: fakeHome.appendingPathComponent(".claude/agents/gemini-worker-relay.md").path))
+  }
+
+  // MARK: - Opt-In Hardened Remote HTTP MCP Server
+
+  private func sendRawHTTP(port: UInt16, request: String) throws -> (status: Int, headers: [String: String], body: String) {
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    XCTAssertGreaterThanOrEqual(fd, 0)
+    defer { close(fd) }
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = port.bigEndian
+    _ = inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
+    let rc = withUnsafePointer(to: &addr) { ptr in
+      ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+      }
+    }
+    XCTAssertEqual(rc, 0)
+
+    let data = Data(request.utf8)
+    data.withUnsafeBytes { ptr in
+      if let base = ptr.baseAddress {
+        _ = Darwin.write(fd, base, data.count)
+      }
+    }
+    var resp = Data()
+    var buf = [UInt8](repeating: 0, count: 4096)
+    while true {
+      let n = Darwin.read(fd, &buf, buf.count)
+      if n <= 0 { break }
+      resp.append(contentsOf: buf[0..<n])
+    }
+    let text = String(decoding: resp, as: UTF8.self)
+    let parts = text.components(separatedBy: "\r\n\r\n")
+    let headerLines = (parts.first ?? "").components(separatedBy: "\r\n")
+    let statusCode = Int(headerLines.first?.split(separator: " ").dropFirst().first ?? "0") ?? 0
+    var headers: [String: String] = [:]
+    for line in headerLines.dropFirst() {
+      if let c = line.firstIndex(of: ":") {
+        headers[line[..<c].trimmingCharacters(in: .whitespaces).lowercased()] =
+          line[line.index(after: c)...].trimmingCharacters(in: .whitespaces)
+      }
+    }
+    let body = parts.dropFirst().joined(separator: "\r\n\r\n")
+    return (statusCode, headers, body)
+  }
+
+  func testRemoteMCPAuthCIDRFail2BanAndLiveServerSecurity() throws {
+    let dir = try makeTempDir("remote-mcp")
+    let cfgURL = dir.appendingPathComponent("settings.json")
+    WorkerPaths.ensureDefaultSettingsIfNeeded(at: cfgURL)
+
+    // Refuses non-loopback bind without explicit allowRemoteBind.
+    let client = WorkerClient(dataDir: dir, configURL: cfgURL, allowLaunch: false)
+    var badOpts = RemoteMCPServerOptions()
+    badOpts.host = "0.0.0.0"
+    XCTAssertThrowsError(try RemoteMCPHTTPServer(client: client, options: badOpts))
+
+    // Config init, token minting, CIDR matching, master-key query rejection & revocation.
+    let (cfg, created) = try RemoteMCPConfigStore.loadOrInit(in: dir)
+    XCTAssertTrue(created)
+    XCTAssertEqual(cfg.path_secret.count, 32)
+    XCTAssertTrue(cfg.master_key.hasPrefix("gwk_"))
+
+    let fullTok = try RemoteMCPAuth.mintToken(
+      config: cfg, ttlSeconds: 600, scope: .full, cidr: "100.64.0.0/10")
+    XCTAssertNotNil(
+      RemoteMCPAuth.verify(token: fullTok.token, config: cfg, clientIP: "100.100.1.5", viaQuery: false))
+    XCTAssertNil(
+      RemoteMCPAuth.verify(token: fullTok.token, config: cfg, clientIP: "203.0.113.5", viaQuery: false))
+    // Master key allowed on header, NEVER on query string.
+    XCTAssertNotNil(
+      RemoteMCPAuth.verify(token: cfg.master_key, config: cfg, clientIP: "127.0.0.1", viaQuery: false))
+    XCTAssertNil(
+      RemoteMCPAuth.verify(token: cfg.master_key, config: cfg, clientIP: "127.0.0.1", viaQuery: true))
+
+    // Revocation immediately invalidates JTI.
+    let updatedCfg = try RemoteMCPConfigStore.revoke(jti: fullTok.jti, in: dir)
+    XCTAssertNil(
+      RemoteMCPAuth.verify(
+        token: fullTok.token, config: updatedCfg, clientIP: "100.100.1.5", viaQuery: false))
+
+    // Fail2Ban window & ban enforcement.
+    let f2b = IPFail2Ban(windowSeconds: 300, maxFailures: 5, banSeconds: 900)
+    for i in 1...4 {
+      XCTAssertFalse(f2b.recordFailure("198.51.100.4", now: Double(100 + i)))
+    }
+    XCTAssertTrue(f2b.recordFailure("198.51.100.4", now: 105))
+    XCTAssertTrue(f2b.isBanned("198.51.100.4", now: 200))
+    XCTAssertFalse(f2b.isBanned("198.51.100.4", now: 1006))
+
+    // Live ephemeral-port HTTP server tests.
+    var opts = RemoteMCPServerOptions()
+    opts.port = 0
+    opts.idleTimeoutSeconds = 0
+    let server = try RemoteMCPHTTPServer(client: client, options: opts)
+    try server.start()
+    let bg = DispatchQueue(label: "test.remote-mcp.loop")
+    bg.async { server.serveLoop() }
+    defer { server.stop() }
+    let port = server.boundPort
+    XCTAssertGreaterThan(port, 0)
+
+    let tokFull = try RemoteMCPAuth.mintToken(config: updatedCfg, ttlSeconds: 600, scope: .full)
+    let tokRO = try RemoteMCPAuth.mintToken(config: updatedCfg, ttlSeconds: 600, scope: .readonly)
+    let path = "/\(updatedCfg.path_secret)/mcp"
+
+    // 1. Wrong path -> silent empty 404 without Server header.
+    let r404 = try sendRawHTTP(port: port, request: "GET /wrong HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    XCTAssertEqual(r404.status, 404)
+    XCTAssertEqual(r404.body, "")
+    XCTAssertNil(r404.headers["server"])
+
+    // 2. Cross-origin Origin header -> 403 Forbidden.
+    let rOrigin = try sendRawHTTP(
+      port: port,
+      request: "POST \(path) HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\n{}")
+    XCTAssertEqual(rOrigin.status, 403)
+
+    // 3. Valid initialize with full token -> 200 + Mcp-Session-Id.
+    let initBody = #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#
+    let rInit = try sendRawHTTP(
+      port: port,
+      request: "POST \(path) HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer \(tokFull.token)\r\nContent-Type: application/json\r\nContent-Length: \(initBody.utf8.count)\r\n\r\n\(initBody)")
+    XCTAssertEqual(rInit.status, 200)
+    let sid = try XCTUnwrap(rInit.headers["mcp-session-id"])
+
+    // 4. Cross-token session hijack blocked with 403.
+    let pingBody = #"{"jsonrpc":"2.0","id":2,"method":"ping","params":{}}"#
+    let rHijack = try sendRawHTTP(
+      port: port,
+      request: "POST \(path) HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer \(tokRO.token)\r\nMcp-Session-Id: \(sid)\r\nContent-Type: application/json\r\nContent-Length: \(pingBody.utf8.count)\r\n\r\n\(pingBody)")
+    XCTAssertEqual(rHijack.status, 403)
+
+    // 5. Readonly token blocks submit (-32003) and allows resources/list.
+    let submitBody = #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"submit","arguments":{"prompt":"hi"}}}"#
+    let rROSubmit = try sendRawHTTP(
+      port: port,
+      request: "POST \(path) HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer \(tokRO.token)\r\nContent-Type: application/json\r\nContent-Length: \(submitBody.utf8.count)\r\n\r\n\(submitBody)")
+    XCTAssertEqual(rROSubmit.status, 200)
+    let roErr = try JSONSerialization.jsonObject(with: Data(rROSubmit.body.utf8)) as? [String: Any]
+    XCTAssertEqual((roErr?["error"] as? [String: Any])?["code"] as? Int, -32003)
+
+    // 6. DELETE closes session cleanly; reusing it returns 404.
+    let rDel = try sendRawHTTP(
+      port: port,
+      request: "DELETE \(path) HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer \(tokFull.token)\r\nMcp-Session-Id: \(sid)\r\n\r\n")
+    XCTAssertEqual(rDel.status, 204)
+    let rAfterDel = try sendRawHTTP(
+      port: port,
+      request: "POST \(path) HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer \(tokFull.token)\r\nMcp-Session-Id: \(sid)\r\nContent-Type: application/json\r\nContent-Length: \(pingBody.utf8.count)\r\n\r\n\(pingBody)")
+    XCTAssertEqual(rAfterDel.status, 404)
+  }
 }

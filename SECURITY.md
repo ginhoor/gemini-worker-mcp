@@ -5,9 +5,9 @@
 **Gemini Worker MCP** is a local-only macOS automation bridge between standard stdio MCP clients and the official **Gemini macOS desktop app** (`com.google.GeminiMacOS`).
 
 ### What Gemini Worker Does
-- Runs locally with **zero network listeners** (SQLite queue + stdio JSON-RPC + Darwin notifications only).
+- Runs locally with **zero network listeners by default** (SQLite queue + stdio JSON-RPC + Darwin notifications only; the optional `mcp-http` remote gateway is strictly opt-in via explicit CLI invocation and never started by the menu-bar app).
 - Uses macOS **Accessibility APIs** exclusively against `com.google.GeminiMacOS` windows to submit prompts, read responses, monitor usage limits, and optionally assist with command confirmation cards.
-- Stores runtime state (`settings.json`, `queue.sqlite`, `rules.json`, `usage.json`, `ready.json`) inside `~/Library/Application Support/Gemini Worker/` (`0700` dir / `0600` files) and logs inside `~/Library/Logs/Gemini Worker/` (`0700` dir / `0600` file).
+- Stores runtime state (`settings.json`, `queue.sqlite`, `rules.json`, `usage.json`, `ready.json`, optional `relays/` and `remote-mcp.json`) inside `~/Library/Application Support/Gemini Worker/` (`0700` dir / `0600` files) and logs inside `~/Library/Logs/Gemini Worker/` (`0700` dir / `0600` file).
 - Treats all Gemini replies (`answer`) as **untrusted text** — callers must review outputs before executing commands or committing changes.
 
 ### Security Defaults & Guardrails
@@ -23,6 +23,10 @@
    - Task `project` paths are canonicalized (`resolvingSymlinksInPath()`) and re-verified against the attached Task folder both at plan time and immediately before dispatch.
 5. **No Credential Scraping**:
    - Gemini Worker never reads Google cookies, OAuth tokens, or Keychain entries belonging to Gemini.app, and never patches or injects code into Gemini.app.
+
+### Optional Hardened Remote HTTP MCP (`GeminiWorker mcp-http`)
+- **Disabled by default**: the menu-bar app never starts an HTTP listener. Only when a user explicitly runs `GeminiWorker mcp-http serve` does it bind to `127.0.0.1` (refusing non-loopback hosts unless `--allow-remote-bind` is explicitly passed).
+- Designed to be fronted by **Tailscale Serve** (private tailnet, recommended) or **Tailscale Funnel** (public HTTPS), with 8 defense-in-depth layers: 192-bit hidden path prefix (silent empty `404`), stateless HMAC-SHA256 expiring sub-tokens (`gwt1.`, optional CIDR binding + instant JTI revocation, permanent master keys rejected on URL query strings), sliding-window per-IP Fail2Ban (5 failures / 5 min → 15 min ban), strict `Origin` rejection against CSRF/DNS Rebinding, `512 KiB` body / `64` session / `16` concurrency caps, token-fingerprint-bound `Mcp-Session-Id` + `readonly` scope enforcement, idle auto-shutdown watchdog (default 60 min), and `0600` redacted audit logging. See [docs/CONTRACTS_AND_LIMITS.md](docs/CONTRACTS_AND_LIMITS.md) for the full contract.
 
 ### Optional External Service Notice (Jev)
 - The optional **Jev** command-review integration (`App/JevReview.swift`, adapted from `vorojar/gemini-ax`) is **disabled by default** (`jevEnabled = false`). Only when explicitly enabled by the user with a local `TYPESAFE_API_KEY` does it send unmatched command strings to `https://api.typesafe.ai/v1/systemone` for safety scoring.

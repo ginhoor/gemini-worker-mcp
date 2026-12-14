@@ -1,0 +1,29 @@
+{
+  "name": "gemini-worker",
+  "displayName": "Gemini Worker",
+  "version": "1.0.0",
+  "description": "Connect Antigravity to the official Gemini macOS desktop app via native Accessibility MCP, an interactive SEP-1865 live queue & quota side panel, and a quota-saving flash_lite relay subagent with PreInvocation hook reuse.",
+  "author": {
+    "name": "ginhoor",
+    "url": "https://github.com/ginhoor/gemini-worker-mcp"
+  },
+  "homepage": "https://github.com/ginhoor/gemini-worker-mcp",
+  "repository": "https://github.com/ginhoor/gemini-worker-mcp",
+  "license": "MIT",
+  "keywords": [
+    "gemini",
+    "gemini-worker",
+    "mcp",
+    "mcp-app",
+    "macos",
+    "subagent",
+    "relay",
+    "quota"
+  ],
+  "logo": "assets/logo.png",
+  "suggestedPrompts": [
+    "Open the Gemini Worker live panel to inspect queue status and usage limits",
+    "/gemini-worker-relay",
+    "Delegate a read-only architecture review of this repo to Gemini Worker"
+  ]
+}

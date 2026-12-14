@@ -127,10 +127,28 @@ final class MCPServer {
     group.wait()
   }
 
+  static let readOnlyToolNames: Set<String> = [
+    "health_check",
+    "status",
+    "result_by_id",
+    "recover_answer",
+    "usage_limits",
+    "list_jobs",
+  ]
+
+  static let structuredResultTools: Set<String> = [
+    "health_check",
+    "usage_limits",
+    "list_jobs",
+    "clear_blocker",
+    "cancel_job",
+  ]
+
   func handleRequest(
     id: Any,
     method: String,
     params: [String: Any],
+    readOnlyOnly: Bool = false,
     isCancelled: () -> Bool = { false }
   ) -> [String: Any] {
     switch method {
@@ -146,7 +164,8 @@ final class MCPServer {
         "result": [
           "protocolVersion": chosen,
           "capabilities": [
-            "tools": ["listChanged": false]
+            "tools": ["listChanged": false],
+            "resources": ["listChanged": false],
           ],
           "serverInfo": [
             "name": "gemini_worker",
@@ -159,14 +178,46 @@ final class MCPServer {
       return ["jsonrpc": "2.0", "id": id, "result": [String: Any]()]
 
     case "tools/list":
+      let tools =
+        readOnlyOnly
+        ? Self.toolDefinitions.filter {
+          guard let name = $0["name"] as? String else { return false }
+          return Self.readOnlyToolNames.contains(name)
+        }
+        : Self.toolDefinitions
       return [
         "jsonrpc": "2.0",
         "id": id,
-        "result": ["tools": Self.toolDefinitions],
+        "result": ["tools": tools],
       ]
 
     case "resources/list":
-      return ["jsonrpc": "2.0", "id": id, "result": ["resources": [Any]()]]
+      return [
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": ["resources": [MCPAppUI.resourceDefinition]],
+      ]
+
+    case "resources/read":
+      guard let uri = params["uri"] as? String, !uri.isEmpty else {
+        return [
+          "jsonrpc": "2.0",
+          "id": id,
+          "error": ["code": -32602, "message": "Missing resource uri"],
+        ]
+      }
+      guard let payload = MCPAppUI.readResource(uri: uri, version: client.clientVersion) else {
+        return [
+          "jsonrpc": "2.0",
+          "id": id,
+          "error": ["code": -32002, "message": "Resource not found: \(uri)"],
+        ]
+      }
+      return [
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": payload,
+      ]
 
     case "prompts/list":
       return ["jsonrpc": "2.0", "id": id, "result": ["prompts": [Any]()]]
@@ -179,17 +230,31 @@ final class MCPServer {
           "error": ["code": -32602, "message": "Missing tool name"],
         ]
       }
+      if readOnlyOnly && !Self.readOnlyToolNames.contains(name) {
+        return [
+          "jsonrpc": "2.0",
+          "id": id,
+          "error": [
+            "code": -32003,
+            "message": "Tool '\(name)' is forbidden by readonly token scope",
+          ],
+        ]
+      }
       let args = (params["arguments"] as? [String: Any]) ?? [:]
       do {
         let payload = try dispatchTool(name: name, args: args, isCancelled: isCancelled)
         let text = try formatWorkerJSON(payload, pretty: false)
+        var result: [String: Any] = [
+          "content": [["type": "text", "text": text]],
+          "isError": false,
+        ]
+        if Self.structuredResultTools.contains(name) {
+          result["structuredContent"] = payload
+        }
         return [
           "jsonrpc": "2.0",
           "id": id,
-          "result": [
-            "content": [["type": "text", "text": text]],
-            "isError": false,
-          ],
+          "result": result,
         ]
       } catch let e as Problem {
         return [
@@ -379,6 +444,7 @@ final class MCPServer {
       "annotations": annotations(
         title: "Health Check", readOnly: true, destructive: false, idempotent: true,
         openWorld: false),
+      "_meta": MCPAppUI.entrypointMeta,
       "inputSchema": [
         "type": "object",
         "properties": [String: Any](),
@@ -528,6 +594,7 @@ final class MCPServer {
       "annotations": annotations(
         title: "Usage Limits", readOnly: true, destructive: false, idempotent: true,
         openWorld: false),
+      "_meta": MCPAppUI.panelMeta,
       "inputSchema": [
         "type": "object",
         "properties": [
@@ -543,6 +610,7 @@ final class MCPServer {
       "annotations": annotations(
         title: "List Recent Jobs", readOnly: true, destructive: false, idempotent: true,
         openWorld: false),
+      "_meta": MCPAppUI.panelMeta,
       "inputSchema": [
         "type": "object",
         "properties": [

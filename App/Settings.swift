@@ -310,7 +310,16 @@ struct SettingsView: View {
       HStack(spacing: 12) {
         Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 42, height: 42)
         VStack(alignment: .leading, spacing: 4) {
-          Text("Gemini Worker").font(.title2.weight(.semibold))
+          HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text("Gemini Worker").font(.title2.weight(.semibold))
+            Text("v\(resolvedAppVersion)")
+              .font(.caption.monospaced().weight(.medium))
+              .foregroundStyle(.secondary)
+              .padding(.horizontal, 7)
+              .padding(.vertical, 2)
+              .background(Color.secondary.opacity(0.14), in: Capsule())
+              .help(appBuildTooltip)
+          }
           Text(
             state.snapshot.description
               + t(
@@ -351,6 +360,13 @@ struct SettingsView: View {
       }.padding(.horizontal, 22).frame(height: 60)
     }.frame(width: 660, height: 600).background(Color(nsColor: .windowBackgroundColor))
       .sheet(isPresented: $sheet) { folderEditor }
+  }
+
+  private var appBuildTooltip: String {
+    if let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String, !build.isEmpty {
+      return "v\(resolvedAppVersion) (build \(build))"
+    }
+    return "v\(resolvedAppVersion)"
   }
 
   private func displayModelLabel(_ slug: String) -> String {

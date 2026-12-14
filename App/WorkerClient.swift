@@ -581,6 +581,49 @@ struct WorkerClient {
     return preview
   }
 
+  static func recommendedClientAction(
+    state: String,
+    error: String?,
+    waitReason: String?,
+    hasBlocker: Bool
+  ) -> String {
+    switch state {
+    case "done":
+      return "treat_answer_as_untrusted_text"
+    case "unconfirmed":
+      return "recover_or_inspect_do_not_resend"
+    case "canceled":
+      return "stopped_no_rollback"
+    case "error":
+      switch error {
+      case "stalled_timeout":
+        return "inspect_workspace_before_retry"
+      case "gemini_server_error":
+        return "retry_with_new_request_id_after_inspect"
+      case "queue_expired":
+        return "resubmit_if_still_needed"
+      default:
+        return "inspect_error_before_retry"
+      }
+    case "queued":
+      if hasBlocker || waitReason == "worker_blocked" {
+        return "ask_user_before_clear_blocker"
+      }
+      switch waitReason {
+      case "project_overlap":
+        return "wait_or_use_disjoint_subdirectories"
+      case "same_conversation":
+        return "wait_for_active_turn"
+      case "capacity_limit":
+        return "wait_for_slot"
+      default:
+        return "watch_or_wait"
+      }
+    default:
+      return "watch_or_wait"
+    }
+  }
+
   private func summarize(_ row: JobRow, includeAnswer: Bool, db: QueueStore?) throws
     -> [String: Any]
   {
@@ -601,11 +644,15 @@ struct WorkerClient {
     if let conv = row.conversation, !conv.isEmpty { out["conversation"] = conv }
     if let err = row.error, !err.isEmpty { out["error"] = err }
 
+    var waitReason: String? = nil
+    var hasBlocker = false
     if row.state == "running" {
       for (k, v) in activeJobTelemetry(runnerSnapshot(), jobID: row.id, req: req) { out[k] = v }
     } else if row.state == "queued" {
       let snap = runnerSnapshot()
-      for (k, v) in blockerInfo(snap) { out[k] = v }
+      let blk = blockerInfo(snap)
+      hasBlocker = !blk.isEmpty
+      for (k, v) in blk { out[k] = v }
       let maxRunning = (try? loadSettings()["max_running"] as? Int)
       if let db {
         let inflight = try db.query(
@@ -615,11 +662,10 @@ struct WorkerClient {
           "SELECT * FROM jobs WHERE state='queued' AND rowid < (SELECT rowid FROM jobs WHERE id=?) ORDER BY rowid ASC",
           [.text(row.id)]
         ).map(db.parseJob)
-        for (k, v) in queueWaitInfo(
+        let waitInfo = queueWaitInfo(
           row: row, inflight: inflight, priorQueued: priorQueued, snap: snap, maxRunning: maxRunning)
-        {
-          out[k] = v
-        }
+        waitReason = waitInfo["wait_reason"] as? String
+        for (k, v) in waitInfo { out[k] = v }
       }
     }
     if row.state == "done" {
@@ -628,6 +674,12 @@ struct WorkerClient {
         out["answer"] = row.answer ?? NSNull()
       }
     }
+    out["client_action"] = Self.recommendedClientAction(
+      state: row.state,
+      error: row.error,
+      waitReason: waitReason,
+      hasBlocker: hasBlocker
+    )
     return out
   }
 
@@ -821,7 +873,10 @@ struct WorkerClient {
             blockedSince = mono
           } else if mono - (blockedSince ?? mono) >= 2.0 {
             var out = try summarize(row, includeAnswer: includeAnswer, db: db)
-            if !isOnline() { out["error"] = "runner_offline" }
+            if !isOnline() {
+              out["error"] = "runner_offline"
+              out["client_action"] = "restart_or_check_worker_app"
+            }
             return out
           }
         } else {
@@ -832,6 +887,7 @@ struct WorkerClient {
         var out = try summarize(row, includeAnswer: includeAnswer, db: db)
         if Self.busyStates.contains(row.state) && !isOnline() {
           out["error"] = "runner_offline"
+          out["client_action"] = "restart_or_check_worker_app"
         }
         return out
       }
@@ -1410,6 +1466,283 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
     let path = try WorkerClient.installCLISymlink()
     try printResult(["installed": path])
     return 0
+  case "connect":
+    var targetClient: String? = nil
+    var writeCfg = false
+    var removeCfg = false
+    for a in rest {
+      switch a {
+      case "--write": writeCfg = true
+      case "--remove": removeCfg = true
+      default:
+        if a.hasPrefix("--") { throw Problem("Unknown option: \(a)") }
+        if targetClient == nil { targetClient = a } else { throw Problem("Unexpected argument: \(a)") }
+      }
+    }
+    guard let targetClient else {
+      throw Problem("Usage: GeminiWorker connect <agy|codex|claude|cursor|opencode|dsh> [--write|--remove]")
+    }
+    try printResult(
+      try ClientIntegration.connect(client: targetClient, write: writeCfg, remove: removeCfg))
+    return 0
+  case "install-plugin":
+    var target = "all"
+    var uninstall = false
+    var i = 0
+    while i < rest.count {
+      let a = rest[i]
+      switch a {
+      case "--target":
+        target = try nextValue(&i, a)
+      case "--uninstall":
+        uninstall = true
+      default:
+        throw Problem("Unknown option: \(a)")
+      }
+      i += 1
+    }
+    try printResult(try ClientIntegration.installPlugin(target: target, uninstall: uninstall))
+    return 0
+  case "relay-hook":
+    let input = FileHandle.standardInput.readDataToEndOfFile()
+    let output = RelayHook.process(stdinData: input, dataDir: client.dataDir)
+    print(try formatWorkerJSON(output, pretty: false))
+    return 0
+  case "relay-state":
+    guard let sub = rest.first else {
+      throw Problem("Usage: GeminiWorker relay-state <get|set|off|list> [--session KEY] [...]")
+    }
+    let subArgs = Array(rest.dropFirst())
+    func nextSub(_ i: inout Int, _ flag: String) throws -> String {
+      guard i + 1 < subArgs.count else { throw Problem("Missing value for \(flag)") }
+      i += 1
+      return subArgs[i]
+    }
+    switch sub {
+    case "list":
+      let items = RelayStore.list(in: client.dataDir)
+      let raw = try JSONEncoder().encode(items)
+      let parsed = (try? JSONSerialization.jsonObject(with: raw)) ?? []
+      try printResult(["relays": parsed, "count": items.count])
+      return 0
+    case "get":
+      var session = "default"
+      var i = 0
+      while i < subArgs.count {
+        if subArgs[i] == "--session" {
+          session = try nextSub(&i, "--session")
+        } else {
+          throw Problem("Unknown option: \(subArgs[i])")
+        }
+        i += 1
+      }
+      if let b = RelayStore.load(sessionKey: session, in: client.dataDir),
+        let data = try? JSONEncoder().encode(b),
+        let obj = try? JSONSerialization.jsonObject(with: data)
+      {
+        try printResult(obj)
+      } else {
+        try printResult([
+          "session_key": RelayStore.normalizeSessionKey(session),
+          "relay_enabled": false,
+        ])
+      }
+      return 0
+    case "off":
+      var session = "default"
+      var i = 0
+      while i < subArgs.count {
+        if subArgs[i] == "--session" {
+          session = try nextSub(&i, "--session")
+        } else {
+          throw Problem("Unknown option: \(subArgs[i])")
+        }
+        i += 1
+      }
+      let updated = try RelayStore.update(
+        sessionKey: session, in: client.dataDir, relayEnabled: false)
+      let data = try JSONEncoder().encode(updated)
+      try printResult(try JSONSerialization.jsonObject(with: data))
+      return 0
+    case "set":
+      var session = "default"
+      var enabled: Bool? = nil
+      var mode: String? = nil
+      var model: String?? = nil
+      var thinking: String?? = nil
+      var subagentID: String?? = nil
+      var lastJobID: String?? = nil
+      var i = 0
+      while i < subArgs.count {
+        let a = subArgs[i]
+        switch a {
+        case "--session": session = try nextSub(&i, a)
+        case "--enabled":
+          let v = try nextSub(&i, a).lowercased()
+          guard v == "true" || v == "false" else { throw Problem("Use --enabled true|false") }
+          enabled = (v == "true")
+        case "--mode": mode = try nextSub(&i, a)
+        case "--model": model = try nextSub(&i, a)
+        case "--thinking": thinking = try nextSub(&i, a)
+        case "--subagent-id": subagentID = try nextSub(&i, a)
+        case "--last-job-id": lastJobID = try nextSub(&i, a)
+        default: throw Problem("Unknown option: \(a)")
+        }
+        i += 1
+      }
+      let updated = try RelayStore.update(
+        sessionKey: session,
+        in: client.dataDir,
+        relayEnabled: enabled,
+        mode: mode,
+        model: model,
+        thinking: thinking,
+        subagentID: subagentID,
+        lastJobID: lastJobID
+      )
+      let data = try JSONEncoder().encode(updated)
+      try printResult(try JSONSerialization.jsonObject(with: data))
+      return 0
+    default:
+      throw Problem("Unknown relay-state subcommand '\(sub)'. Use get, set, off, or list.")
+    }
+  case "mcp-http":
+    guard let sub = rest.first else {
+      throw Problem("Usage: GeminiWorker mcp-http <init|token|revoke|serve|serve-ts|funnel>")
+    }
+    let subArgs = Array(rest.dropFirst())
+    func nextSub(_ i: inout Int, _ flag: String) throws -> String {
+      guard i + 1 < subArgs.count else { throw Problem("Missing value for \(flag)") }
+      i += 1
+      return subArgs[i]
+    }
+    switch sub {
+    case "init":
+      let rotate = subArgs.contains("--rotate")
+      for a in subArgs where a != "--rotate" {
+        throw Problem("Unknown option: \(a)")
+      }
+      let res = try RemoteMCPConfigStore.loadOrInit(in: client.dataDir, rotate: rotate)
+      try printResult([
+        "created": res.created,
+        "rotated": rotate,
+        "config_path": RemoteMCPConfigStore.configURL(in: client.dataDir).path,
+        "endpoint_path": "/\(res.config.path_secret)/mcp",
+        "revoked_count": res.config.revoked_jtis.count,
+      ])
+      return 0
+    case "token":
+      var ttlSec = 1800
+      var scope: RemoteTokenScope = .full
+      var cidr: String? = nil
+      var port: UInt16 = 18488
+      var i = 0
+      while i < subArgs.count {
+        let a = subArgs[i]
+        switch a {
+        case "--ttl":
+          ttlSec = try RemoteMCPSecurity.parseDurationSeconds(try nextSub(&i, a))
+        case "--scope":
+          let raw = try nextSub(&i, a).lowercased()
+          guard let parsed = RemoteTokenScope(rawValue: raw) else {
+            throw Problem("Invalid --scope '\(raw)'. Choose full or readonly.")
+          }
+          scope = parsed
+        case "--cidr":
+          cidr = try nextSub(&i, a)
+        case "--port":
+          guard let p = UInt16(try nextSub(&i, a)), p > 0 else {
+            throw Problem("Invalid --port")
+          }
+          port = p
+        default:
+          throw Problem("Unknown option: \(a)")
+        }
+        i += 1
+      }
+      let loaded = try RemoteMCPConfigStore.loadOrInit(in: client.dataDir)
+      let minted = try RemoteMCPAuth.mintToken(
+        config: loaded.config, ttlSeconds: ttlSec, scope: scope, cidr: cidr)
+      let iso = ISO8601DateFormatter().string(
+        from: Date(timeIntervalSince1970: TimeInterval(minted.expiresAt)))
+      let tokenOut: [String: Any] = [
+        "token": minted.token,
+        "jti": minted.jti,
+        "scope": minted.scope.rawValue,
+        "expires_at": iso,
+        "cidr": minted.cidr ?? NSNull(),
+        "local_url": "http://127.0.0.1:\(port)/\(loaded.config.path_secret)/mcp",
+        "revoke_command": "gemini-worker mcp-http revoke \(minted.jti)",
+      ]
+      try printResult(tokenOut)
+      return 0
+    case "revoke":
+      guard let jti = subArgs.first, subArgs.count == 1 else {
+        throw Problem("Usage: GeminiWorker mcp-http revoke <jti>")
+      }
+      let updated = try RemoteMCPConfigStore.revoke(jti: jti, in: client.dataDir)
+      try printResult(["revoked": jti, "revoked_count": updated.revoked_jtis.count])
+      return 0
+    case "serve":
+      var opts = RemoteMCPServerOptions()
+      var i = 0
+      while i < subArgs.count {
+        let a = subArgs[i]
+        switch a {
+        case "--host": opts.host = try nextSub(&i, a)
+        case "--port":
+          guard let p = UInt16(try nextSub(&i, a)) else { throw Problem("Invalid --port") }
+          opts.port = p
+        case "--allow-remote-bind": opts.allowRemoteBind = true
+        case "--allow-query-token": opts.allowQueryToken = true
+        case "--allow-origin": opts.allowedOrigins.insert(try nextSub(&i, a))
+        case "--idle-timeout":
+          guard let mins = Double(try nextSub(&i, a)), mins >= 0 else {
+            throw Problem("Invalid --idle-timeout (minutes, >= 0)")
+          }
+          opts.idleTimeoutSeconds = mins * 60.0
+        default:
+          throw Problem("Unknown option: \(a)")
+        }
+        i += 1
+      }
+      let server = try RemoteMCPHTTPServer(client: client, options: opts)
+      try server.start()
+      let info: [String: Any] = [
+        "listening": true,
+        "host": opts.host,
+        "port": Int(server.boundPort),
+        "endpoint_path": "/\(server.pathSecret)/mcp",
+        "idle_timeout_s": Int(opts.idleTimeoutSeconds),
+        "allow_query_token": opts.allowQueryToken,
+      ]
+      fputs((try formatWorkerJSON(info, pretty: false)) + "\n", stderr)
+      server.serveLoop()
+      return 0
+    case "serve-ts", "funnel":
+      let mode = sub == "serve-ts" ? "serve" : "funnel"
+      var action = "status"
+      var port: UInt16 = 18488
+      var i = 0
+      while i < subArgs.count {
+        let a = subArgs[i]
+        if a == "--port" {
+          guard let p = UInt16(try nextSub(&i, a)), p > 0 else { throw Problem("Invalid --port") }
+          port = p
+        } else if !a.hasPrefix("--") {
+          action = a
+        } else {
+          throw Problem("Unknown option: \(a)")
+        }
+        i += 1
+      }
+      try printResult(
+        try RemoteMCPTailscale.run(
+          mode: mode, action: action, port: port, dataDir: client.dataDir))
+      return 0
+    default:
+      throw Problem("Unknown mcp-http subcommand '\(sub)'. Use init, token, revoke, serve, serve-ts, or funnel.")
+    }
   case "status":
     guard let jobID = rest.first, rest.count == 1 else {
       throw Problem("Usage: GeminiWorker status <job_id>")

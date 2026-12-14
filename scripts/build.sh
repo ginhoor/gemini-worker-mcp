@@ -19,7 +19,7 @@ if [[ ! -f "$repo_root/VERSION" ]]; then
     exit 1
 fi
 app_version=$(tr -d ' \t\r\n' < "$repo_root/VERSION")
-app_build="48"
+app_build="49"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -83,6 +83,11 @@ fi
 if [[ -d "adapters/dsh" ]]; then
     mkdir -p "$app/Contents/Resources/adapters/dsh"
     cp adapters/dsh/dsh-project.mjs adapters/dsh/dsh-project-context.mjs "$app/Contents/Resources/adapters/dsh/"
+fi
+if [[ -d "extensions/antigravity" ]]; then
+    mkdir -p "$app/Contents/Resources/extensions"
+    cp -R "extensions/antigravity" "$app/Contents/Resources/extensions/antigravity"
+    chmod 0755 "$app/Contents/Resources/extensions/antigravity/scripts/relay-hook.sh"
 fi
 
 if [[ "$universal" -eq 1 ]]; then
