@@ -32,9 +32,10 @@ description: >-
 - **通用 MCP 客户端（Codex / Antigravity / Claude Code / Cursor 等）**：
   - 调 `submit(mode="task")` 时，**显式将当前工作目录（绝对路径）传给 `project`**，无需手动传 `folder`。
   - 仅在明确不需要任何目录关联时，传 `folder=""` 且不传 `project`。
-- **同仓库多轨并行（最高并发由本机 `max_running` 决定）**：
+- **同仓库多轨并行（本机 `max_running` 默认 5，可调 1–50）**：
   - Worker 按 `project` 路径前缀对**相同目录或父子目录**互斥防写冲突；如果多个任务都传同一个项目根目录只会串行排队。
   - 需要真并行时，先 `mkdir -p` 确保各轨目录真实存在且互不重叠（例如 `src/vm`、`src/gfx`、`src/platform` 或独立 git worktree），再为每条 `submit(mode="task")` 显式传入对应子目录作为 `project`，且不要同时在途跑仓根目录任务。
+  - 注意 Google 官方文档写明 Gemini Tasks 同时运行硬上限为 **15**，且高并发会成倍加速消耗 5 小时算力额度，派单时按实际需要控制并行轨数。
 - **DSH（使用配套适配器时）**：
   - 省略 `project` 会自动注入当前 Session 的 `workingDirectory`；传入相对子路径（如 `"src/vm"`）按 Session 目录解析，传入绝对路径直接透传。
 

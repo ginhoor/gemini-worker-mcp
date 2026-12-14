@@ -41,15 +41,21 @@ def worker_env(tmp_path: Path):
 
 def test_config_path_uses_data_dir_and_env_override(worker_env):
     w, data_dir, example = worker_env
+    assert example["max_running"] == 5
     assert w.config_path() == data_dir / "settings.json"
     (data_dir / "settings.json").write_text(json.dumps(example), encoding="utf-8")
     assert w.settings()["task"]["fixed_home"] is True
+    assert w.settings()["max_running"] == 5
 
     custom = data_dir / "override.json"
-    custom.write_text(json.dumps({"chat": {"model": "neon"}, "task": {"model": "carbon"}}), encoding="utf-8")
+    custom.write_text(
+        json.dumps({"chat": {"model": "neon"}, "task": {"model": "carbon"}, "max_running": 50}),
+        encoding="utf-8",
+    )
     with patch.dict(os.environ, {"GEMINI_WORKER_CONFIG": str(custom)}, clear=False):
         assert w.config_path() == custom
         assert w.settings()["chat"]["model"] == "neon"
+        assert w.settings()["max_running"] == 50
 
 
 def test_fixed_home_plan_and_project_containment(worker_env):

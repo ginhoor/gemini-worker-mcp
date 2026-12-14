@@ -22,7 +22,7 @@ DATA = Path(
 APP = Path("/Applications/Gemini Worker.app")
 BUSY = ("queued", "starting", "sending", "running")
 MODELS = ("auto", "hydrogen", "neon", "carbon")
-VERSION = "2.7.0"
+VERSION = "2.7.1"
 BLOCKING_HINTS = {
     "paused": "Worker 已暂停派单，请在菜单栏点击「继续派单」。",
     "draft_present": "Gemini 输入框有未发送草稿。请清空草稿，或在用户明确确认后调用 clear_blocker(confirm_clear=true) 远程清空。",
@@ -428,7 +428,7 @@ def health():
             "SELECT state FROM jobs WHERE state IN ('starting','running','sending') LIMIT 1"
         ).fetchone()
         active_rows = conn.execute(
-            "SELECT id, state, created, conversation, request FROM jobs WHERE state IN ('queued','starting','sending','running') ORDER BY rowid ASC LIMIT 20"
+            "SELECT id, state, created, conversation, request FROM jobs WHERE state IN ('queued','starting','sending','running') ORDER BY rowid ASC LIMIT 100"
         ).fetchall()
     now_ts = time.time()
 

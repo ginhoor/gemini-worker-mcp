@@ -11,5 +11,5 @@
   "folders": {
     "sample": "~/.local/share/gemini-worker-mcp/current/sample-workspace"
   },
-  "max_running": 3
+  "max_running": 5
 }
