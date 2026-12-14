@@ -1,33 +1,90 @@
 import Foundation
-import SQLite3
-
-let workerAppVersion = "3.0.4"
 
 struct WorkerClient {
   static let busyStates: Set<String> = ["queued", "starting", "sending", "running"]
   static let knownStates: Set<String> = [
     "queued", "starting", "sending", "running", "done", "error", "canceled", "unconfirmed",
   ]
-  static let validModels: Set<String> = ["auto", "hydrogen", "neon", "carbon"]
+  static let builtInModels: Set<String> = ["auto", "hydrogen", "neon", "carbon"]
   static let validThinking: Set<String> = ["low", "medium", "high"]
   static let normalStates: Set<String> = ["ready", "busy", "starting", "user_interacting"]
 
-  static let blockingHints: [String: String] = [
-    "paused": "Worker 已暂停派单，请在菜单栏点击「继续派单」。",
-    "draft_present": "Gemini 输入框有未发送草稿。请清空草稿，或在用户明确确认后调用 clear_blocker(confirm_clear=true) 远程清空。",
-    "existing_attachment": "Gemini 新对话输入框残留附件或文件夹选择。请先移除，或在用户明确确认后调用 clear_blocker(confirm_clear=true) 远程清理。",
-    "busy_or_draft": "Gemini 输入框忙或存在未发送草稿。请检查窗口，或在用户明确确认后调用 clear_blocker(confirm_clear=true) 远程清理。",
-    "dialog_or_minimized": "Gemini 窗口已最小化、隐藏或打开了弹窗/表单（最小化后无法使用）。请还原并保持完整窗口展开在桌面（可放在其他应用后面），或在用户确认后调用 clear_blocker(confirm_clear=true) 尝试还原。",
-    "menu_or_dialog_open": "Gemini 窗口有未关闭的菜单或弹窗。请关闭，或在用户明确确认后调用 clear_blocker(confirm_clear=true) 远程关闭菜单。",
-    "open_sidebar": "Gemini 左侧边栏已收起，请保持完整主窗口与左侧边栏展开，确保所有元素可读可点。",
-    "open_full_window": "检测到非完整主窗口（如迷你悬浮框）。请切换回 Gemini 完整展开主窗口（可置于后台非焦点状态，但不可使用迷你框）。",
-    "need_one_gemini_window": "请保持恰好一个 Gemini 完整主窗口展开在桌面（可置于其他窗口后面，不可最小化或隐藏）。",
-    "open_gemini": "Gemini 客户端未运行，请先打开 Gemini.app。",
-    "accessibility_required": "请在系统设置 → 隐私与安全性 → 辅助功能 中授权 Gemini Worker。",
-    "config_error": "Worker 配置文件异常，请检查设置。",
-    "composer_not_ready": "Gemini 输入框尚未就绪，请检查窗口是否完整展开、元素可见可点。",
-    "ambiguous_selection": "Gemini 侧边栏会话选中状态异常，请点击单个会话或新对话。",
-  ]
+  static func blockingHint(for state: String, lang: AppLanguage? = nil) -> String? {
+    switch state {
+    case "paused":
+      return L(
+        "Worker 已暂停派单，请在菜单栏点击「继续派单」。",
+        "Worker dispatch is paused. Click 'Resume Dispatch' in the menu bar.",
+        lang: lang)
+    case "draft_present":
+      return L(
+        "Gemini 输入框有未发送草稿。请清空草稿，或在用户明确确认后调用 clear_blocker(confirm_clear=true) 远程清空。",
+        "Gemini composer has an unsent draft. Clear it manually, or call clear_blocker(confirm_clear=true) after explicit user confirmation.",
+        lang: lang)
+    case "existing_attachment":
+      return L(
+        "Gemini 新对话输入框残留附件或文件夹选择。请先移除，或在用户明确确认后调用 clear_blocker(confirm_clear=true) 远程清理。",
+        "Gemini new-chat composer has a residual attachment or folder chip. Remove it, or call clear_blocker(confirm_clear=true) after explicit user confirmation.",
+        lang: lang)
+    case "busy_or_draft":
+      return L(
+        "Gemini 输入框忙或存在未发送草稿。请检查窗口，或在用户明确确认后调用 clear_blocker(confirm_clear=true) 远程清理。",
+        "Gemini composer is busy or has an unsent draft. Inspect the window, or call clear_blocker(confirm_clear=true) after explicit user confirmation.",
+        lang: lang)
+    case "dialog_or_minimized":
+      return L(
+        "Gemini 窗口已最小化、隐藏或打开了弹窗/表单（最小化后无法使用）。请还原并保持完整窗口展开在桌面（可放在其他应用后面），或在用户确认后调用 clear_blocker(confirm_clear=true) 尝试还原。",
+        "Gemini window is minimized, hidden, or showing a sheet/dialog. Keep the full main window unfolded on your desktop (background is fine), or call clear_blocker(confirm_clear=true) after confirmation.",
+        lang: lang)
+    case "menu_or_dialog_open":
+      return L(
+        "Gemini 窗口有未关闭的菜单或弹窗。请关闭，或在用户明确确认后调用 clear_blocker(confirm_clear=true) 远程关闭菜单。",
+        "Gemini window has an open menu or popover. Close it, or call clear_blocker(confirm_clear=true) after explicit user confirmation.",
+        lang: lang)
+    case "open_sidebar":
+      return L(
+        "Gemini 左侧边栏已收起，请保持完整主窗口与左侧边栏展开，确保所有元素可读可点。",
+        "Gemini left sidebar is collapsed. Keep the full main window and conversation sidebar expanded.",
+        lang: lang)
+    case "open_full_window":
+      return L(
+        "检测到非完整主窗口（如迷你悬浮框）。请切换回 Gemini 完整展开主窗口（可置于后台非焦点状态，但不可使用迷你框）。",
+        "Detected a non-full window (e.g. mini floating window). Switch back to the full unfolded Gemini main window.",
+        lang: lang)
+    case "need_one_gemini_window":
+      return L(
+        "请保持恰好一个 Gemini 完整主窗口展开在桌面（可置于其他窗口后面，不可最小化或隐藏）。",
+        "Keep exactly one full unfolded Gemini main window open on your desktop (background is fine; do not minimize or hide).",
+        lang: lang)
+    case "open_gemini":
+      return L(
+        "Gemini 客户端未运行，请先打开 Gemini.app。",
+        "Gemini.app is not running. Launch the official Gemini desktop app first.",
+        lang: lang)
+    case "accessibility_required":
+      return L(
+        "请在系统设置 → 隐私与安全性 → 辅助功能 中授权 Gemini Worker。",
+        "Grant Accessibility permission to Gemini Worker in System Settings → Privacy & Security → Accessibility.",
+        lang: lang)
+    case "config_error":
+      return L(
+        "Worker 配置文件异常，请检查设置。",
+        "Worker configuration is invalid. Please review settings.json or Settings.",
+        lang: lang)
+    case "composer_not_ready":
+      return L(
+        "Gemini 输入框尚未就绪，请检查窗口是否完整展开、元素可见可点。",
+        "Gemini composer is not ready. Ensure the main window is fully unfolded and visible.",
+        lang: lang)
+    case "ambiguous_selection":
+      return L(
+        "Gemini 侧边栏会话选中状态异常，请点击单个会话或新对话。",
+        "Gemini sidebar selection is ambiguous. Click a single conversation or New Chat.",
+        lang: lang)
+    default:
+      return nil
+    }
+  }
 
   let dataDir: URL
   let configURL: URL
@@ -48,145 +105,11 @@ struct WorkerClient {
   }
 
   var clientVersion: String {
-    (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? workerAppVersion
+    resolvedAppVersion
   }
 
-  // MARK: - SQLite Helper
-
-  private struct JobRow {
-    let id: String
-    let created: Double
-    let changed: Double
-    let state: String
-    let request: String
-    let conversation: String?
-    let answer: String?
-    let error: String?
-    let parent: String?
-    let restored: Bool
-    let dedup: String?
-  }
-
-  private final class ClientDB {
-    private var db: OpaquePointer?
-    private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-
-    init(at dataDir: URL) throws {
-      try FileManager.default.createDirectory(
-        at: dataDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-      let url = dataDir.appendingPathComponent("queue.sqlite")
-      guard
-        sqlite3_open_v2(
-          url.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil)
-          == SQLITE_OK
-      else {
-        throw Problem("Failed to open queue.sqlite")
-      }
-      sqlite3_busy_timeout(db, 8000)
-      _ = try? exec("PRAGMA journal_mode=WAL")
-      _ = try? exec("PRAGMA synchronous=NORMAL")
-      try exec(
-        """
-        CREATE TABLE IF NOT EXISTS jobs (
-          id TEXT PRIMARY KEY, created REAL, changed REAL, state TEXT, request TEXT,
-          conversation TEXT, answer TEXT, error TEXT, parent TEXT UNIQUE, restored INTEGER,
-          dedup TEXT UNIQUE)
-        """)
-      try exec("CREATE INDEX IF NOT EXISTS worker_state ON jobs(state)")
-      try exec("CREATE INDEX IF NOT EXISTS worker_state_changed ON jobs(state, changed)")
-    }
-
-    deinit {
-      sqlite3_close(db)
-    }
-
-    func exec(_ sql: String, _ params: [Any?] = []) throws {
-      _ = try query(sql, params)
-    }
-
-    func query(_ sql: String, _ params: [Any?] = []) throws -> [[String: Any]] {
-      var stmt: OpaquePointer?
-      guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-        let msg = db.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "sqlite_prepare"
-        throw Problem(msg)
-      }
-      defer { sqlite3_finalize(stmt) }
-      for (idx, value) in params.enumerated() {
-        let i = Int32(idx + 1)
-        switch value {
-        case nil:
-          sqlite3_bind_null(stmt, i)
-        case let s as String:
-          sqlite3_bind_text(stmt, i, s, -1, Self.transient)
-        case let d as Double:
-          sqlite3_bind_double(stmt, i, d)
-        case let n as Int:
-          sqlite3_bind_int64(stmt, i, Int64(n))
-        case let n as Int64:
-          sqlite3_bind_int64(stmt, i, n)
-        case let b as Bool:
-          sqlite3_bind_int64(stmt, i, b ? 1 : 0)
-        default:
-          sqlite3_bind_text(stmt, i, String(describing: value!), -1, Self.transient)
-        }
-      }
-      var rows: [[String: Any]] = []
-      while true {
-        let rc = sqlite3_step(stmt)
-        if rc == SQLITE_ROW {
-          var row: [String: Any] = [:]
-          let count = sqlite3_column_count(stmt)
-          for c in 0..<count {
-            let name = String(cString: sqlite3_column_name(stmt, c))
-            switch sqlite3_column_type(stmt, c) {
-            case SQLITE_NULL:
-              break
-            case SQLITE_INTEGER:
-              row[name] = Int64(sqlite3_column_int64(stmt, c))
-            case SQLITE_FLOAT:
-              row[name] = sqlite3_column_double(stmt, c)
-            case SQLITE_TEXT:
-              if let ptr = sqlite3_column_text(stmt, c) {
-                row[name] = String(cString: ptr)
-              }
-            default:
-              if let ptr = sqlite3_column_text(stmt, c) {
-                row[name] = String(cString: ptr)
-              }
-            }
-          }
-          rows.append(row)
-        } else if rc == SQLITE_DONE {
-          return rows
-        } else {
-          let msg = db.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "sqlite_step"
-          throw Problem(msg)
-        }
-      }
-    }
-
-    func getJob(_ id: String) throws -> JobRow {
-      guard let raw = try query("SELECT * FROM jobs WHERE id=?", [id]).first else {
-        throw Problem("Unknown job_id")
-      }
-      return parseJob(raw)
-    }
-
-    func parseJob(_ raw: [String: Any]) -> JobRow {
-      JobRow(
-        id: raw["id"] as? String ?? "",
-        created: (raw["created"] as? Double) ?? Double(raw["created"] as? Int64 ?? 0),
-        changed: (raw["changed"] as? Double) ?? Double(raw["changed"] as? Int64 ?? 0),
-        state: raw["state"] as? String ?? "",
-        request: raw["request"] as? String ?? "{}",
-        conversation: raw["conversation"] as? String,
-        answer: raw["answer"] as? String,
-        error: raw["error"] as? String,
-        parent: raw["parent"] as? String,
-        restored: (raw["restored"] as? Int64 ?? 0) != 0,
-        dedup: raw["dedup"] as? String
-      )
-    }
+  private func openStore() throws -> QueueStore {
+    try QueueStore(inDataDir: dataDir)
   }
 
   // MARK: - Settings & Snapshots
@@ -202,6 +125,16 @@ struct WorkerClient {
       throw Problem("Invalid settings.json")
     }
     return dict
+  }
+
+  private func configuredLanguage(from config: [String: Any]? = nil) -> AppLanguage {
+    if let env = ProcessInfo.processInfo.environment["GEMINI_WORKER_LANG"], !env.isEmpty {
+      return AppLanguage.parse(env)
+    }
+    if let raw = config?["language"] as? String {
+      return AppLanguage.parse(raw)
+    }
+    return AppLanguage.current
   }
 
   private func runnerSnapshot() -> [String: Any]? {
@@ -227,14 +160,18 @@ struct WorkerClient {
 
   private func blockerInfo(_ snap: [String: Any]?) -> [String: Any] {
     guard let snap, let state = snap["state"] as? String, !state.isEmpty else { return [:] }
-    if let hint = Self.blockingHints[state] {
+    let lang = configuredLanguage(from: try? loadSettings())
+    if let hint = Self.blockingHint(for: state, lang: lang) {
       return ["worker_state": state, "blocked_reason": hint]
     }
     let running = (snap["running"] as? Int) ?? 0
     if !Self.normalStates.contains(state) && running == 0 {
       return [
         "worker_state": state,
-        "blocked_reason": "Worker 当前阻塞（\(state)），请检查 Gemini 窗口状态。",
+        "blocked_reason": L(
+          "Worker 当前阻塞（\(state)），请检查 Gemini 窗口状态。",
+          "Worker is blocked (\(state)). Check the Gemini desktop window.",
+          lang: lang),
       ]
     }
     return [:]
@@ -376,23 +313,58 @@ struct WorkerClient {
     return (root, start)
   }
 
-  func projectPrompt(_ prompt: String, project: String?) throws -> String {
+  func projectPrompt(_ prompt: String, project: String?, language: AppLanguage? = nil) throws
+    -> String
+  {
     guard let project, !project.isEmpty else { return prompt }
     let encodedProjectData = try JSONSerialization.data(
       withJSONObject: [project], options: [.withoutEscapingSlashes])
     let encodedArray = String(decoding: encodedProjectData, as: UTF8.self)
     // Strip surrounding "[" and "]" to obtain the JSON-quoted string literal.
     let quotedProject = String(encodedArray.dropFirst().dropLast())
-    let context =
-      "当前项目目录：\(quotedProject)。"
-      + "以此为工作起点，按项目目录解析相对路径，先遵循适用的 AGENTS.md。"
-      + "关联目录是服务用户主目录或指定父目录，项目目录不缩小关联范围。"
-      + "按本次派单范围访问相关项目，访问其他项目时遵循其适用规则。"
-      + "如需额外系统权限，请说明待办并交回派单方。\n\n"
+    let resolvedLang = detectPromptLanguage(
+      prompt, configured: language ?? configuredLanguage(from: try? loadSettings()))
+    let context: String
+    if resolvedLang == .zh {
+      context =
+        "当前项目目录：\(quotedProject)。"
+        + "以此为工作起点，按项目目录解析相对路径，先遵循适用的 AGENTS.md。"
+        + "关联目录是服务用户主目录或指定父目录，项目目录不缩小关联范围。"
+        + "按本次派单范围访问相关项目，访问其他项目时遵循其适用规则。"
+        + "如需额外系统权限，请说明待办并交回派单方。\n\n"
+    } else {
+      context =
+        "Current project directory: \(quotedProject). "
+        + "Use this as your working starting point, resolve relative paths from it, and follow any applicable AGENTS.md first. "
+        + "The attached folder is the user's home or specified parent directory and is not narrowed by the project directory. "
+        + "Access related projects as needed for this task while following their rules. "
+        + "If additional macOS permissions are required, report them back to the caller.\n\n"
+    }
     guard context.count + prompt.count <= 24000 else {
       throw Problem("Shorten the prompt to fit the 24000 character limit with project context.")
     }
     return context + prompt
+  }
+
+  private func allowedModels(config: [String: Any]) -> Set<String> {
+    var models = Self.builtInModels
+    if let custom = config["custom_models"] as? [String] {
+      for item in custom {
+        let slug = normalizeModelSlug(item)
+        if !slug.isEmpty && slug.count <= 64 {
+          models.insert(slug)
+        }
+      }
+    }
+    if let snap = runnerSnapshot(), let discovered = snap["available_models"] as? [String] {
+      for item in discovered {
+        let slug = normalizeModelSlug(item)
+        if !slug.isEmpty && slug.count <= 64 {
+          models.insert(slug)
+        }
+      }
+    }
+    return models
   }
 
   func plan(
@@ -414,13 +386,11 @@ struct WorkerClient {
     else {
       throw Problem("Invalid settings.json")
     }
-    var resolvedModel = (model ?? defaultModel).lowercased()
-    if resolvedModel.hasPrefix("4 ") {
-      resolvedModel = String(resolvedModel.dropFirst(2))
-    }
-    guard Self.validModels.contains(resolvedModel), !(mode == "task" && resolvedModel == "auto")
-    else {
-      throw Problem("Choose hydrogen/neon/carbon. Auto is chat-only.")
+    let resolvedModel = normalizeModelSlug(model ?? defaultModel)
+    let validSet = allowedModels(config: config)
+    guard validSet.contains(resolvedModel), !(mode == "task" && resolvedModel == "auto") else {
+      throw Problem(
+        "Choose hydrogen/neon/carbon (or a model configured in custom_models). Auto is chat-only.")
     }
 
     var finalPrompt = message.prompt
@@ -433,7 +403,8 @@ struct WorkerClient {
         throw Problem("Use mode=task to attach a local folder.")
       }
       let defaultThinking = defaults["thinking"] as? String
-      resolvedThinking = thinking ?? (resolvedModel == defaultModel ? defaultThinking : nil)
+      resolvedThinking =
+        thinking ?? (resolvedModel == normalizeModelSlug(defaultModel) ? defaultThinking : nil)
       if let t = resolvedThinking, !t.isEmpty {
         guard resolvedModel != "auto" && Self.validThinking.contains(t) else {
           throw Problem("Choose low/medium/high with a supported non-auto Chat model.")
@@ -449,7 +420,8 @@ struct WorkerClient {
       resolvedFolder = paths.folder
       resolvedProject = paths.project
       if let proj = resolvedProject {
-        finalPrompt = try projectPrompt(finalPrompt, project: proj)
+        finalPrompt = try projectPrompt(
+          finalPrompt, project: proj, language: configuredLanguage(from: config))
       }
     }
 
@@ -518,6 +490,7 @@ struct WorkerClient {
     snap: [String: Any]?,
     maxRunning: Int?
   ) -> [String: Any] {
+    let lang = configuredLanguage(from: try? loadSettings())
     let blocker = blockerInfo(snap)
     if let reason = blocker["blocked_reason"] as? String {
       return ["wait_reason": "worker_blocked", "wait_hint": reason]
@@ -534,7 +507,10 @@ struct WorkerClient {
           return [
             "wait_reason": "same_conversation",
             "blocked_by_job_id": other.id,
-            "wait_hint": "同一 Gemini 对话尚有在途或更早排队任务，待其完成后自动接续。",
+            "wait_hint": L(
+              "同一 Gemini 对话尚有在途或更早排队任务，待其完成后自动接续。",
+              "Another active or earlier queued job targets the same Gemini conversation.",
+              lang: lang),
           ]
         }
       }
@@ -547,10 +523,10 @@ struct WorkerClient {
           var out: [String: Any] = [
             "wait_reason": "project_overlap",
             "blocked_by_job_id": other.id,
-            "wait_hint":
-              "与在途或更早排队任务目录相同或存在父子重叠，触发防写冲突串行排队；"
-              + "Gemini Worker 支持多对话并发（上限 max_running），"
-              + "并行任务需在 project 中传入互不相交的已存在子目录且不同时跑根目录任务。",
+            "wait_hint": L(
+              "与在途或更早排队任务目录相同或存在父子重叠，触发防写冲突串行排队；Gemini Worker 支持多对话并发（上限 max_running），并行任务需在 project 中传入互不相交的已存在子目录且不同时跑根目录任务。",
+              "Serialized to prevent write conflicts with an active or earlier queued job on the same or overlapping directory. Pass disjoint existing subdirectories in project to run in parallel.",
+              lang: lang),
           ]
           if let otherScope { out["blocked_by_project"] = otherScope }
           return out
@@ -564,7 +540,10 @@ struct WorkerClient {
     if let limit, limit > 0, inflight.count >= limit {
       return [
         "wait_reason": "capacity_limit",
-        "wait_hint": "当前并发数已达上限（max_running=\(limit)），等待空闲槽位。",
+        "wait_hint": L(
+          "当前并发数已达上限（max_running=\(limit)），等待空闲槽位。",
+          "Concurrency limit reached (max_running=\(limit)); waiting for an open slot.",
+          lang: lang),
       ]
     }
     return ["wait_reason": "dispatch_pending"]
@@ -602,7 +581,9 @@ struct WorkerClient {
     return preview
   }
 
-  private func summarize(_ row: JobRow, includeAnswer: Bool, db: ClientDB?) throws -> [String: Any] {
+  private func summarize(_ row: JobRow, includeAnswer: Bool, db: QueueStore?) throws
+    -> [String: Any]
+  {
     let req = decodeJSONDict(row.request)
     let nowTS = Date().timeIntervalSince1970
     let endTS = Self.busyStates.contains(row.state) ? nowTS : row.changed
@@ -632,7 +613,7 @@ struct WorkerClient {
         ).map(db.parseJob)
         let priorQueued = try db.query(
           "SELECT * FROM jobs WHERE state='queued' AND rowid < (SELECT rowid FROM jobs WHERE id=?) ORDER BY rowid ASC",
-          [row.id]
+          [.text(row.id)]
         ).map(db.parseJob)
         for (k, v) in queueWaitInfo(
           row: row, inflight: inflight, priorQueued: priorQueued, snap: snap, maxRunning: maxRunning)
@@ -652,12 +633,14 @@ struct WorkerClient {
 
   // MARK: - Core Operations
 
-  func health() throws -> [String: Any] {
+  func health(isCancelled: () -> Bool = { false }) throws -> [String: Any] {
     try ensureLaunched()
     let config = try loadSettings()
+    let lang = configuredLanguage(from: config)
     let taskCfg = (config["task"] as? [String: Any]) ?? [:]
     let chatCfg = (config["chat"] as? [String: Any]) ?? [:]
     let aliases = Array(((config["folders"] as? [String: String]) ?? [:]).keys).sorted()
+    let customModels = (config["custom_models"] as? [String]) ?? []
     let fixedRoot: Any =
       (taskCfg["fixed_home"] as? Bool) == true
       ? FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath().path
@@ -666,12 +649,13 @@ struct WorkerClient {
       "client_version": clientVersion,
       "config_path": configURL.path,
       "defaults": ["chat": chatCfg, "task": taskCfg],
+      "custom_models": customModels,
       "fixed_root": fixedRoot,
       "aliases": aliases,
       "usage": usageSnapshot() ?? NSNull(),
     ]
 
-    let db = try ClientDB(at: dataDir)
+    let db = try openStore()
     let pending = try db.query(
       "SELECT state FROM jobs WHERE state IN ('starting','running','sending') LIMIT 1"
     ).first?["state"] as? String
@@ -687,9 +671,10 @@ struct WorkerClient {
         rows: activeRows, snap: out, maxRunning: maxRunning, nowTS: nowTS)
       out["queue_preview"] = Array(preview.prefix(10))
       if preview.contains(where: { ($0["wait_reason"] as? String) == "project_overlap" }) {
-        out["concurrency_hint"] =
-          "存在因 project 目录相同或父子重叠而串行排队的任务；"
-          + "Gemini Worker 支持多对话并发（上限 max_running），互不相交的已存在子目录可并行执行。"
+        out["concurrency_hint"] = L(
+          "存在因 project 目录相同或父子重叠而串行排队的任务；Gemini Worker 支持多对话并发（上限 max_running），互不相交的已存在子目录可并行执行。",
+          "Some queued jobs are serialized due to identical or overlapping project directories. Pass disjoint existing subdirectories to run in parallel.",
+          lang: lang)
       }
       return out
     }
@@ -703,9 +688,12 @@ struct WorkerClient {
     }
 
     let start = Date().timeIntervalSince1970
+    let waiter = QueueWakeupWaiter()
     touchFile(dataDir.appendingPathComponent("probe"))
+    QueueNotify.postQueueChanged()
     let readyURL = dataDir.appendingPathComponent("ready.json")
     for _ in 0..<45 {
+      if isCancelled() { throw Problem("request_cancelled") }
       if let attrs = try? FileManager.default.attributesOfItem(atPath: readyURL.path),
         let mtime = attrs[.modificationDate] as? Date,
         mtime.timeIntervalSince1970 >= start - 0.05,
@@ -716,7 +704,7 @@ struct WorkerClient {
         for (k, v) in blockerInfo(ready) { out[k] = v }
         return attachPreview(out)
       }
-      Thread.sleep(forTimeInterval: 0.12)
+      waiter.wait(seconds: 0.12)
     }
     var fallback: [String: Any] = ["state": "busy_or_unresponsive"]
     for (k, v) in extra { fallback[k] = v }
@@ -733,7 +721,7 @@ struct WorkerClient {
       }
     }
     try ensureLaunched()
-    let db = try ClientDB(at: dataDir)
+    let db = try openStore()
     try db.exec("BEGIN IMMEDIATE")
     var committed = false
     defer {
@@ -769,7 +757,7 @@ struct WorkerClient {
     let dataStr = String(decoding: encoded, as: UTF8.self)
 
     if let requestID,
-      let dupRaw = try db.query("SELECT * FROM jobs WHERE dedup=?", [requestID]).first
+      let dupRaw = try db.query("SELECT * FROM jobs WHERE dedup=?", [.text(requestID)]).first
     {
       let dup = db.parseJob(dupRaw)
       if dup.request != dataStr || dup.parent != parent {
@@ -781,7 +769,8 @@ struct WorkerClient {
     }
 
     if let parent,
-      let childRaw = try db.query("SELECT id, state FROM jobs WHERE parent=?", [parent]).first,
+      let childRaw = try db.query("SELECT id, state FROM jobs WHERE parent=?", [.text(parent)])
+        .first,
       let childID = childRaw["id"] as? String
     {
       throw Problem("Continue from the latest job: \(childID)")
@@ -791,10 +780,15 @@ struct WorkerClient {
     let ts = Date().timeIntervalSince1970
     try db.exec(
       "INSERT INTO jobs(id,created,changed,state,request,parent,dedup) VALUES(?,?,?,'queued',?,?,?)",
-      [key, ts, ts, dataStr, parent, requestID]
+      [
+        .text(key), .double(ts), .double(ts), .text(dataStr),
+        parent.map(SQLValue.text) ?? .null,
+        requestID.map(SQLValue.text) ?? .null,
+      ]
     )
     try db.exec("COMMIT")
     committed = true
+    QueueNotify.postQueueChanged()
     return try summarize(try db.getJob(key), includeAnswer: false, db: db)
   }
 
@@ -806,14 +800,19 @@ struct WorkerClient {
       request: ["prompt": msg.prompt, "timeout": msg.timeout], parent: jobID, requestID: requestID)
   }
 
-  func result(jobID: String, waitSeconds: Int = 0, includeAnswer: Bool = true) throws
-    -> [String: Any]
-  {
-    let db = try ClientDB(at: dataDir)
+  func result(
+    jobID: String,
+    waitSeconds: Int = 0,
+    includeAnswer: Bool = true,
+    isCancelled: () -> Bool = { false }
+  ) throws -> [String: Any] {
+    let db = try openStore()
     let clampedWait = Double(max(0, min(waitSeconds, 45)))
     let end = ProcessInfo.processInfo.systemUptime + clampedWait
+    let waiter = clampedWait > 0 ? QueueWakeupWaiter() : nil
     var blockedSince: Double? = nil
     while true {
+      if isCancelled() { throw Problem("request_cancelled") }
       let row = try db.getJob(jobID)
       let mono = ProcessInfo.processInfo.systemUptime
       if row.state == "queued" {
@@ -836,12 +835,17 @@ struct WorkerClient {
         }
         return out
       }
-      Thread.sleep(forTimeInterval: 0.35)
+      let remaining = max(0.05, min(0.35, end - mono))
+      waiter?.wait(seconds: remaining)
     }
   }
 
-  func recover(jobID: String, allowSwitch: Bool = true) throws -> [String: Any] {
-    let db = try ClientDB(at: dataDir)
+  func recover(
+    jobID: String,
+    allowSwitch: Bool = true,
+    isCancelled: () -> Bool = { false }
+  ) throws -> [String: Any] {
+    let db = try openStore()
     let job = try db.getJob(jobID)
     guard (job.state == "unconfirmed" || job.state == "done"),
       let conv = job.conversation, !conv.isEmpty
@@ -849,23 +853,22 @@ struct WorkerClient {
       throw Problem("Only a known unconfirmed or completed conversation can be read again.")
     }
     try ensureLaunched()
-    try db.exec(
-      "CREATE TABLE IF NOT EXISTS recovery (id TEXT PRIMARY KEY, requested REAL, error TEXT, allow_switch INTEGER)"
-    )
-    try? db.exec("ALTER TABLE recovery ADD COLUMN allow_switch INTEGER")
+    let waiter = QueueWakeupWaiter()
     try db.exec(
       "INSERT OR REPLACE INTO recovery(id,requested,error,allow_switch) VALUES(?,?,NULL,?)",
-      [jobID, Date().timeIntervalSince1970, allowSwitch ? 1 : 0]
+      [.text(jobID), .double(Date().timeIntervalSince1970), .bool(allowSwitch)]
     )
+    QueueNotify.postQueueChanged()
     for _ in 0..<60 {
-      let row = try db.query("SELECT error FROM recovery WHERE id=?", [jobID]).first
+      if isCancelled() { throw Problem("request_cancelled") }
+      let row = try db.query("SELECT error FROM recovery WHERE id=?", [.text(jobID)]).first
       if row == nil {
         return try result(jobID: jobID, waitSeconds: 0, includeAnswer: true)
       }
       if let err = row?["error"] as? String, !err.isEmpty {
         throw Problem(err)
       }
-      Thread.sleep(forTimeInterval: 0.2)
+      waiter.wait(seconds: 0.2)
     }
     throw Problem("recovery_pending_check_status")
   }
@@ -878,7 +881,7 @@ struct WorkerClient {
     idleAlert: Int = 0,
     blockerGrace: Double = 5.0
   ) throws -> [String: Any] {
-    let db = try ClientDB(at: dataDir)
+    let db = try openStore()
     var ordered: [String] = []
     var seen: Set<String> = []
     for raw in jobIDs {
@@ -899,6 +902,7 @@ struct WorkerClient {
 
     let interval = max(0.1, min(pollSeconds, 30.0))
     let started = ProcessInfo.processInfo.systemUptime
+    let waiter = QueueWakeupWaiter()
     var blockedSince: Double? = nil
     var offlineSince: Double? = nil
 
@@ -998,12 +1002,12 @@ struct WorkerClient {
           "usage_summary": usageSummary,
         ]
       }
-      Thread.sleep(forTimeInterval: interval)
+      waiter.wait(seconds: interval)
     }
   }
 
   func cancel(jobID: String) throws -> [String: Any] {
-    let db = try ClientDB(at: dataDir)
+    let db = try openStore()
     try db.exec("BEGIN IMMEDIATE")
     var committed = false
     defer {
@@ -1013,13 +1017,14 @@ struct WorkerClient {
     if row.state == "queued" {
       try db.exec(
         "UPDATE jobs SET state='canceled',changed=?,parent=NULL WHERE id=?",
-        [Date().timeIntervalSince1970, jobID]
+        [.double(Date().timeIntervalSince1970), .text(jobID)]
       )
     } else if Self.busyStates.contains(row.state) {
       touchFile(dataDir.appendingPathComponent(jobID + ".cancel"))
     }
     try db.exec("COMMIT")
     committed = true
+    QueueNotify.postQueueChanged()
     var job = try result(jobID: jobID, waitSeconds: 1, includeAnswer: true)
     if let state = job["state"] as? String, Self.busyStates.contains(state) {
       job["cancel_requested"] = true
@@ -1027,21 +1032,25 @@ struct WorkerClient {
     return job
   }
 
-  private func runMaintenance(_ op: String, timeoutSteps: Int = 75) throws -> [String: Any] {
+  private func runMaintenance(
+    _ op: String,
+    timeoutSteps: Int = 75,
+    isCancelled: () -> Bool = { false }
+  ) throws -> [String: Any] {
     try ensureLaunched()
     let reqID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-    let db = try ClientDB(at: dataDir)
-    try db.exec(
-      "CREATE TABLE IF NOT EXISTS maintenance (id TEXT PRIMARY KEY, op TEXT, requested REAL, done REAL, result TEXT, error TEXT)"
-    )
+    let db = try openStore()
+    let waiter = QueueWakeupWaiter()
     try db.exec(
       "INSERT INTO maintenance(id,op,requested) VALUES(?,?,?)",
-      [reqID, op, Date().timeIntervalSince1970]
+      [.text(reqID), .text(op), .double(Date().timeIntervalSince1970)]
     )
     touchFile(dataDir.appendingPathComponent("probe"))
+    QueueNotify.postQueueChanged()
     for _ in 0..<timeoutSteps {
+      if isCancelled() { throw Problem("request_cancelled") }
       if let row = try db.query(
-        "SELECT done, result, error FROM maintenance WHERE id=?", [reqID]
+        "SELECT done, result, error FROM maintenance WHERE id=?", [.text(reqID)]
       ).first,
         row["done"] != nil
       {
@@ -1053,17 +1062,19 @@ struct WorkerClient {
         }
         return [:]
       }
-      Thread.sleep(forTimeInterval: 0.2)
+      waiter.wait(seconds: 0.2)
     }
     throw Problem("\(op)_timeout")
   }
 
-  func usageLimits(refresh: Bool = false) throws -> [String: Any] {
+  func usageLimits(refresh: Bool = false, isCancelled: () -> Bool = { false }) throws
+    -> [String: Any]
+  {
     if !refresh, var cached = usageSnapshot(), cached["fetched_at"] != nil {
       cached["source"] = "cache"
       return cached
     }
-    var fresh = try runMaintenance("refresh_usage", timeoutSteps: 90)
+    var fresh = try runMaintenance("refresh_usage", timeoutSteps: 90, isCancelled: isCancelled)
     if var latest = usageSnapshot() {
       latest["source"] = "live"
       return latest
@@ -1072,9 +1083,12 @@ struct WorkerClient {
     return fresh
   }
 
-  func clearBlocker(confirmClear: Bool, clearDraft: Bool = true, cancelQueued: Bool = false) throws
-    -> [String: Any]
-  {
+  func clearBlocker(
+    confirmClear: Bool,
+    clearDraft: Bool = true,
+    cancelQueued: Bool = false,
+    isCancelled: () -> Bool = { false }
+  ) throws -> [String: Any] {
     guard confirmClear else {
       throw Problem(
         "Explicit user confirmation required: ask the user first, then pass confirm_clear=True.")
@@ -1084,7 +1098,7 @@ struct WorkerClient {
     }
     var canceledIDs: [String] = []
     if cancelQueued {
-      let db = try ClientDB(at: dataDir)
+      let db = try openStore()
       try db.exec("BEGIN IMMEDIATE")
       var committed = false
       defer {
@@ -1095,15 +1109,17 @@ struct WorkerClient {
       if !canceledIDs.isEmpty {
         try db.exec(
           "UPDATE jobs SET state='canceled',changed=?,parent=NULL WHERE state='queued'",
-          [Date().timeIntervalSince1970]
+          [.double(Date().timeIntervalSince1970)]
         )
       }
       try db.exec("COMMIT")
       committed = true
+      if !canceledIDs.isEmpty { QueueNotify.postQueueChanged() }
     }
     var composerReport: Any = NSNull()
     if clearDraft {
-      composerReport = try runMaintenance("clear_composer", timeoutSteps: 75)
+      composerReport = try runMaintenance(
+        "clear_composer", timeoutSteps: 75, isCancelled: isCancelled)
     }
     let snap = runnerSnapshot() ?? [:]
     var out: [String: Any] = [
@@ -1135,24 +1151,15 @@ struct WorkerClient {
       normalizedState = nil
     }
     let clampedLimit = max(1, min(limit, 500))
-    let db = try ClientDB(at: dataDir)
+    let db = try openStore()
     let dbURL = dataDir.appendingPathComponent("queue.sqlite")
-    let journalMode =
-      (try? db.query("PRAGMA journal_mode").first?["journal_mode"] as? String)?.lowercased()
-      ?? "unknown"
-
-    func intVal(_ raw: Any?) -> Int {
-      if let n = raw as? Int64 { return Int(n) }
-      if let n = raw as? Int { return n }
-      if let s = raw as? String, let n = Int(s) { return n }
-      return 0
-    }
+    let journalMode = db.currentJournalMode()
 
     var byState: [String: Int] = [:]
     var totalJobs = 0
     for row in try db.query("SELECT state, COUNT(*) AS c FROM jobs GROUP BY state") {
       let st = (row["state"] as? String) ?? "unknown"
-      let count = intVal(row["c"])
+      let count = QueueStore.intValue(row["c"])
       byState[st] = count
       totalJobs += count
     }
@@ -1162,22 +1169,27 @@ struct WorkerClient {
       "SELECT error, COUNT(*) AS c FROM jobs WHERE error IS NOT NULL AND error != '' GROUP BY error ORDER BY c DESC"
     ) {
       if let err = row["error"] as? String, !err.isEmpty {
-        byError[err] = intVal(row["c"])
+        byError[err] = QueueStore.intValue(row["c"])
       }
     }
 
     let maintCount =
-      (try? db.query("SELECT COUNT(*) AS c FROM maintenance").first).map { intVal($0["c"]) } ?? 0
+      (try? db.query("SELECT COUNT(*) AS c FROM maintenance").first).map {
+        QueueStore.intValue($0["c"])
+      } ?? 0
     let recoveryCount =
-      (try? db.query("SELECT COUNT(*) AS c FROM recovery").first).map { intVal($0["c"]) } ?? 0
+      (try? db.query("SELECT COUNT(*) AS c FROM recovery").first).map {
+        QueueStore.intValue($0["c"])
+      } ?? 0
 
     let cfg = try? loadSettings()
     let retentionDays = (cfg?["retention_days"] as? Int) ?? Preferences.defaultRetentionDays
-    let retentionMaxJobs = (cfg?["retention_max_jobs"] as? Int) ?? Preferences.defaultRetentionMaxJobs
+    let retentionMaxJobs =
+      (cfg?["retention_max_jobs"] as? Int) ?? Preferences.defaultRetentionMaxJobs
 
     var out: [String: Any] = [
       "db_path": dbURL.path,
-      "db_size_bytes": Jobs.databaseTotalBytes(at: dbURL),
+      "db_size_bytes": QueueStore.databaseTotalBytes(at: dbURL),
       "journal_mode": journalMode,
       "wal_mode": journalMode == "wal",
       "total_jobs": totalJobs,
@@ -1196,12 +1208,12 @@ struct WorkerClient {
       if let st = normalizedState {
         rows = try db.query(
           "SELECT * FROM jobs WHERE state=? ORDER BY COALESCE(changed, created, 0) DESC, rowid DESC LIMIT ?",
-          [st, clampedLimit]
+          [.text(st), .int64(Int64(clampedLimit))]
         ).map(db.parseJob)
       } else {
         rows = try db.query(
           "SELECT * FROM jobs ORDER BY COALESCE(changed, created, 0) DESC, rowid DESC LIMIT ?",
-          [clampedLimit]
+          [.int64(Int64(clampedLimit))]
         ).map(db.parseJob)
       }
       let nowTS = Date().timeIntervalSince1970
@@ -1240,9 +1252,7 @@ struct WorkerClient {
       keep ?? (cfg?["retention_max_jobs"] as? Int) ?? Preferences.defaultRetentionMaxJobs
     guard effectiveDays >= 0 else { throw Problem("Choose --days >= 0.") }
     guard effectiveKeep >= 0 else { throw Problem("Choose --keep >= 0.") }
-    try FileManager.default.createDirectory(
-      at: dataDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-    let jobs = try Jobs(dataDir.appendingPathComponent("queue.sqlite"))
+    let jobs = try openStore()
     let report = try jobs.prune(
       maxAgeDays: effectiveDays,
       maxTerminalJobs: effectiveKeep,
@@ -1254,20 +1264,40 @@ struct WorkerClient {
 
   // MARK: - Skill Sync & CLI Symlink Helpers
 
-  static func syncSharedSkill() throws -> [String] {
+  static func syncSharedSkill(customTargets: [String] = []) throws -> [String] {
     guard let src = WorkerPaths.bundledSkillURL else {
       throw Problem("Bundled SKILL.md not found inside Gemini Worker.app.")
     }
     let fm = FileManager.default
     let home = fm.homeDirectoryForCurrentUser
+    let content = try Data(contentsOf: src)
+    var synced: [String] = []
+    var seen: Set<String> = []
+
+    if !customTargets.isEmpty {
+      for raw in customTargets {
+        let expanded = (raw as NSString).expandingTildeInPath
+        let root = URL(fileURLWithPath: expanded, isDirectory: true)
+        let destDir = root.appendingPathComponent("gemini-worker", isDirectory: true)
+        try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
+        let destFile = destDir.appendingPathComponent("SKILL.md")
+        try content.write(to: destFile, options: .atomic)
+        if seen.insert(destFile.path).inserted {
+          synced.append(destFile.path)
+        }
+      }
+      return synced
+    }
+
     let targets = [
       home.appendingPathComponent(".gemini/config/skills"),
       home.appendingPathComponent(".codex/skills"),
       home.appendingPathComponent(".claude/skills"),
+      home.appendingPathComponent(".cursor/skills"),
+      home.appendingPathComponent(".windsurf/skills"),
+      home.appendingPathComponent(".opencode/skills"),
       home.appendingPathComponent(".dsh/skills"),
     ]
-    let content = try Data(contentsOf: src)
-    var synced: [String] = []
     for root in targets {
       let parent = root.deletingLastPathComponent()
       var isDir: ObjCBool = false
@@ -1278,14 +1308,18 @@ struct WorkerClient {
       try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
       let destFile = destDir.appendingPathComponent("SKILL.md")
       try content.write(to: destFile, options: .atomic)
-      synced.append(destFile.path)
+      if seen.insert(destFile.path).inserted {
+        synced.append(destFile.path)
+      }
     }
     return synced
   }
 
   static func installCLISymlink(targetDir: URL? = nil) throws -> String {
     let fm = FileManager.default
-    let dir = targetDir ?? fm.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin", isDirectory: true)
+    let dir =
+      targetDir
+      ?? fm.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin", isDirectory: true)
     try fm.createDirectory(at: dir, withIntermediateDirectories: true)
     let link = dir.appendingPathComponent("gemini-worker")
     let exePath: String
@@ -1346,8 +1380,30 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
   case "health":
     try printResult(try client.health())
     return 0
+  case "doctor":
+    var includeAX = false
+    for a in rest {
+      if a == "--ax" {
+        includeAX = true
+      } else {
+        throw Problem("Unknown option: \(a)")
+      }
+    }
+    try printResult(WorkerDoctor.run(client: client, includeAX: includeAX))
+    return 0
   case "sync-skills":
-    let synced = try WorkerClient.syncSharedSkill()
+    var customTargets: [String] = []
+    var i = 0
+    while i < rest.count {
+      let a = rest[i]
+      if a == "--target" {
+        customTargets.append(try nextValue(&i, a))
+      } else {
+        throw Problem("Unknown option: \(a)")
+      }
+      i += 1
+    }
+    let synced = try WorkerClient.syncSharedSkill(customTargets: customTargets)
     try printResult(["synced": synced, "count": synced.count])
     return 0
   case "install-cli":
@@ -1575,57 +1631,4 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
   default:
     return 64
   }
-}
-
-// MARK: - Built-in Offline Self-Tests
-
-func checkWorkerClient() throws {
-  let fm = FileManager.default
-  let dir = fm.temporaryDirectory.appendingPathComponent("gemini-worker-client-\(UUID().uuidString)")
-  try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-  defer { try? fm.removeItem(at: dir) }
-
-  let cfg = dir.appendingPathComponent("settings.json")
-  WorkerPaths.ensureDefaultSettingsIfNeeded(at: cfg)
-  let client = WorkerClient(dataDir: dir, configURL: cfg, allowLaunch: false)
-  let loaded = try client.loadSettings()
-  precondition((loaded["max_running"] as? Int) == 5)
-
-  // Task planning with fixed_home=true attaches resolved home.
-  let home = fm.homeDirectoryForCurrentUser.resolvingSymlinksInPath().path
-  let plannedHome = try client.plan(prompt: "read", mode: "task")
-  precondition((plannedHome["folder"] as? String) == home)
-
-  // Dedup + mismatch rejection.
-  let job1 = try client.enqueue(request: try client.plan(prompt: "hello"), requestID: "req-1")
-  let job2 = try client.enqueue(request: try client.plan(prompt: "hello"), requestID: "req-1")
-  precondition((job1["job_id"] as? String) == (job2["job_id"] as? String))
-  var dupFailed = false
-  do {
-    _ = try client.enqueue(request: try client.plan(prompt: "other"), requestID: "req-1")
-  } catch { dupFailed = true }
-  precondition(dupFailed)
-
-  // Clear blocker requires explicit confirmation.
-  var clearRejected = false
-  do {
-    _ = try client.clearBlocker(confirmClear: false)
-  } catch { clearRejected = true }
-  precondition(clearRejected)
-
-  // Cancel queued job immediately transitions to canceled.
-  let jid = job1["job_id"] as! String
-  let canceled = try client.cancel(jobID: jid)
-  precondition((canceled["state"] as? String) == "canceled")
-
-  // Watch exits immediately on already-finished job.
-  let watched = try client.watch(jobIDs: [jid], pollSeconds: 0.1, maxWait: 1.0)
-  precondition((watched["event"] as? String) == "job_finished")
-
-  // History & prune work cleanly offline and confirm WAL mode.
-  let hist = try client.history(limit: 10, state: nil, statsOnly: false)
-  precondition((hist["wal_mode"] as? Bool) == true)
-  precondition((hist["total_jobs"] as? Int) == 1)
-  let dryPrune = try client.prune(days: 0, keep: 0, dryRun: true, vacuum: false)
-  precondition((dryPrune["deleted_jobs"] as? Int) == 0)
 }

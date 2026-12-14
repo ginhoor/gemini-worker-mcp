@@ -15,6 +15,7 @@ struct ApprovalRules: Codable, Equatable {
     var jevThreshold: Double?
     var jevInstructions: String?
     var autoRunMarkedScripts: Bool?
+    var autoApproveMarkedScripts: Bool?
 
     static var file: URL {
         WorkerPaths.data.appendingPathComponent("rules.json")
@@ -32,18 +33,29 @@ struct ApprovalRules: Codable, Equatable {
         return min(max(jevThreshold, 0.5), 1.0)
     }
 
+    /// Disabled by default for open-source safety (explicit opt-in required to intercept `# gemini-worker:run` blocks).
     var markedScriptsEnabled: Bool {
-        autoRunMarkedScripts ?? true
+        autoRunMarkedScripts ?? false
     }
 
-    /// 「全部自动允许」总开关：打开后识别到的审批一律自动点「允许」。
+    /// Even when `autoAllowAllCommands` is enabled, marked local scripts still require manual confirmation
+    /// unless the user explicitly opts into `autoApproveMarkedScripts`.
+    var autoApprovesMarkedScripts: Bool {
+        markedScriptsEnabled && (autoApproveMarkedScripts ?? false)
+    }
+
+    /// 「全部自动允许」总开关：打开后识别到的 Gemini 命令卡片一律自动点「允许」（仍尊重 `reviewCommands`）。
     var allowsEverything: Bool {
         autoAllowAllCommands ?? false
     }
 
-    /// 全放行模式下仍然尊重 `reviewCommands` 强制人工审核名单。
-    func autoApprovesUnderYolo(_ command: String) -> Bool {
-        allowsEverything && !requiresReview(command)
+    /// 全放行模式下仍然尊重 `reviewCommands` 强制人工审核名单，且默认不自动放行本机标记脚本。
+    func autoApprovesUnderYolo(_ command: String, isLocalScript: Bool = false) -> Bool {
+        guard !requiresReview(command) else { return false }
+        if isLocalScript {
+            return allowsEverything && autoApprovesMarkedScripts
+        }
+        return allowsEverything
     }
 
     func requiresReview(_ command: String) -> Bool {

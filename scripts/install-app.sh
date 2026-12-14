@@ -100,21 +100,17 @@ fi
 for check_dir in "${check_db_dirs[@]}"; do
     db_path="$check_dir/queue.sqlite"
     if [[ -f "$db_path" ]]; then
-        busy_count=$(/usr/bin/python3 - "$db_path" "$hot_upgrade" <<'PY'
-import sqlite3, sys
-hot = sys.argv[2] == "1"
-states = ("starting", "sending") if hot else ("starting", "sending", "running")
-placeholders = ",".join("?" for _ in states)
-conn = sqlite3.connect(sys.argv[1], timeout=5)
-try:
-    row = conn.execute(
-        f"SELECT COUNT(*) FROM jobs WHERE state IN ({placeholders})", states
-    ).fetchone()
-    print(row[0] if row else 0)
-finally:
-    conn.close()
-PY
-)
+        if [[ "$hot_upgrade" -eq 1 ]]; then
+            state_filter="'starting','sending'"
+        else
+            state_filter="'starting','sending','running'"
+        fi
+        busy_count=$(/usr/bin/sqlite3 -cmd ".timeout 5000" "$db_path" \
+            "SELECT COUNT(*) FROM jobs WHERE state IN ($state_filter);" 2>/dev/null || echo "0")
+        busy_count=$(printf '%s' "$busy_count" | tr -d ' \t\r\n')
+        if [[ -z "$busy_count" ]]; then
+            busy_count="0"
+        fi
         if [[ "$busy_count" != "0" ]]; then
             if [[ "$hot_upgrade" -eq 1 ]]; then
                 echo "Refusing --hot-upgrade: $busy_count active job(s) in starting/sending state ($db_path)." >&2

@@ -12,73 +12,170 @@ struct Preferences: Equatable {
   static let retentionDaysRange = 1...3650
   static let defaultRetentionMaxJobs = 1000
   static let retentionMaxJobsRange = 10...100000
-  var chat = "carbon", level = "low", task = "carbon", folder = "", maxRunning = Preferences.defaultMaxRunning
+  static let defaultQueueExpireSeconds = 3600
+  static let queueExpireRange = 300...86400
+  static let models = ["hydrogen", "neon", "carbon"]
+
+  var language: AppLanguage = .auto
+  var chat = "carbon"
+  var level = "low"
+  var task = "carbon"
+  var folder = ""
+  var maxRunning = Preferences.defaultMaxRunning
   var autoRestartGeminiMB = Preferences.defaultAutoRestartGeminiMB
   var retentionDays = Preferences.defaultRetentionDays
   var retentionMaxJobs = Preferences.defaultRetentionMaxJobs
+  var queueExpireSeconds = Preferences.defaultQueueExpireSeconds
+  var customModels: [String] = []
   var fixedHome = false
   var folders = [String: String]()
-  static var homePath: String { FileManager.default.homeDirectoryForCurrentUser.path }
-  static func folderLabel(_ path: String) -> String {
-    path == "~" || path == homePath ? "用户主目录 · " + homePath : path
+
+  var availableTaskModels: [String] {
+    var out = Self.models
+    for m in customModels {
+      let slug = normalizeModelSlug(m)
+      if !slug.isEmpty && slug != "auto" && !out.contains(slug) {
+        out.append(slug)
+      }
+    }
+    return out
   }
+
+  static var homePath: String { FileManager.default.homeDirectoryForCurrentUser.path }
+
+  static func folderLabel(_ path: String, lang: AppLanguage? = nil) -> String {
+    if path == "~" || path == homePath {
+      return L("用户主目录 · ", "Home Directory · ", lang: lang) + homePath
+    }
+    return path
+  }
+
   func folderIssue(_ path: String, alias: String, editing: String) -> String? {
-    if path.isEmpty { return "请选择文件夹。" }
-    if path == "/" { return "不能选择磁盘根目录 /，可以选择用户主目录。" }
-    if alias.isEmpty { return "请输入文件夹别名。" }
-    if alias.contains("/") || alias == "~" { return "别名不能包含斜杠，也不能是 ~。" }
-    if alias != editing && folders[alias] != nil { return "此别名已存在，请换一个名称。" }
+    if path.isEmpty { return L("请选择文件夹。", "Please choose a folder.", lang: language) }
+    if path == "/" {
+      return L(
+        "不能选择磁盘根目录 /，可以选择用户主目录。",
+        "Cannot select the filesystem root /. Choose your home directory instead.",
+        lang: language)
+    }
+    if alias.isEmpty { return L("请输入文件夹别名。", "Please enter a folder alias.", lang: language) }
+    if alias.contains("/") || alias == "~" {
+      return L("别名不能包含斜杠，也不能是 ~。", "Alias cannot contain '/' or be '~'.", lang: language)
+    }
+    if alias != editing && folders[alias] != nil {
+      return L("此别名已存在，请换一个名称。", "This alias already exists. Choose another name.", lang: language)
+    }
     return nil
   }
-  static let models = ["hydrogen", "neon", "carbon"]
+
+  static func parseCustomModels(_ raw: Any?) -> [String] {
+    guard let list = raw as? [String] else { return [] }
+    var out: [String] = []
+    var seen: Set<String> = []
+    for item in list {
+      let slug = normalizeModelSlug(item)
+      if !slug.isEmpty && slug != "auto" && slug.count <= 64 && seen.insert(slug).inserted {
+        out.append(slug)
+      }
+    }
+    return out
+  }
+
   static func load(_ file: URL = WorkerPaths.config) throws -> Self {
     let data = try Data(contentsOf: file)
     guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
       let c = json["chat"] as? [String: Any], let t = json["task"] as? [String: Any],
-      let chat = c["model"] as? String, let task = t["model"] as? String,
-      (models + ["auto"]).contains(chat), models.contains(task)
+      let rawChat = c["model"] as? String, let rawTask = t["model"] as? String
     else { throw Problem("config_error") }
+    let chat = normalizeModelSlug(rawChat)
+    let task = normalizeModelSlug(rawTask)
+    let customModels = parseCustomModels(json["custom_models"])
+    let validTaskModels = Set(models + customModels)
+    let validChatModels = validTaskModels.union(["auto"])
+    guard validChatModels.contains(chat), validTaskModels.contains(task) else {
+      throw Problem("config_error")
+    }
     let level = c["thinking"] as? String ?? ""
     let limit = json["max_running"] as? Int ?? Self.defaultMaxRunning
     let restartMB = json["auto_restart_gemini_mb"] as? Int ?? Self.defaultAutoRestartGeminiMB
     let retentionDays = json["retention_days"] as? Int ?? Self.defaultRetentionDays
     let retentionMaxJobs = json["retention_max_jobs"] as? Int ?? Self.defaultRetentionMaxJobs
+    let queueExpireSeconds = json["queue_expire_seconds"] as? Int ?? Self.defaultQueueExpireSeconds
+    let language = AppLanguage.parse(json["language"] as? String)
     try require(
       Self.maxRunningRange.contains(limit)
         && (restartMB == 0 || Self.autoRestartGeminiRange.contains(restartMB))
         && (retentionDays == 0 || Self.retentionDaysRange.contains(retentionDays))
         && (retentionMaxJobs == 0 || Self.retentionMaxJobsRange.contains(retentionMaxJobs))
-        && ["", "low", "medium", "high"].contains(level), "config_error")
+        && (queueExpireSeconds == 0 || Self.queueExpireRange.contains(queueExpireSeconds))
+        && ["", "low", "medium", "high"].contains(level),
+      "config_error")
     return Self(
-      chat: chat, level: level, task: task, folder: t["folder"] as? String ?? "", maxRunning: limit,
+      language: language,
+      chat: chat,
+      level: level,
+      task: task,
+      folder: t["folder"] as? String ?? "",
+      maxRunning: limit,
       autoRestartGeminiMB: restartMB,
       retentionDays: retentionDays,
       retentionMaxJobs: retentionMaxJobs,
-      fixedHome: t["fixed_home"] as? Bool ?? false, folders: json["folders"] as? [String: String] ?? [:])
+      queueExpireSeconds: queueExpireSeconds,
+      customModels: customModels,
+      fixedHome: t["fixed_home"] as? Bool ?? false,
+      folders: json["folders"] as? [String: String] ?? [:]
+    )
   }
+
   func save(_ original: Self, file: URL = WorkerPaths.config) throws {
     try require(
       Self.maxRunningRange.contains(maxRunning),
-      "同时运行的会话上限需在 \(Self.maxRunningRange.lowerBound)–\(Self.maxRunningRange.upperBound) 之间。")
+      L(
+        "同时运行的会话上限需在 \(Self.maxRunningRange.lowerBound)–\(Self.maxRunningRange.upperBound) 之间。",
+        "Concurrent sessions must be between \(Self.maxRunningRange.lowerBound) and \(Self.maxRunningRange.upperBound).",
+        lang: language))
     try require(
       autoRestartGeminiMB == 0 || Self.autoRestartGeminiRange.contains(autoRestartGeminiMB),
-      "高内存重启阈值需为 0（关闭）或 \(Self.autoRestartGeminiRange.lowerBound)–\(Self.autoRestartGeminiRange.upperBound) MB。")
+      L(
+        "高内存重启阈值需为 0（关闭）或 \(Self.autoRestartGeminiRange.lowerBound)–\(Self.autoRestartGeminiRange.upperBound) MB。",
+        "Auto-restart memory threshold must be 0 (off) or \(Self.autoRestartGeminiRange.lowerBound)–\(Self.autoRestartGeminiRange.upperBound) MB.",
+        lang: language))
     try require(
       retentionDays == 0 || Self.retentionDaysRange.contains(retentionDays),
-      "历史保留天数需为 0（不限）或 \(Self.retentionDaysRange.lowerBound)–\(Self.retentionDaysRange.upperBound) 天。")
+      L(
+        "历史保留天数需为 0（不限）或 \(Self.retentionDaysRange.lowerBound)–\(Self.retentionDaysRange.upperBound) 天。",
+        "Retention days must be 0 (unlimited) or \(Self.retentionDaysRange.lowerBound)–\(Self.retentionDaysRange.upperBound).",
+        lang: language))
     try require(
       retentionMaxJobs == 0 || Self.retentionMaxJobsRange.contains(retentionMaxJobs),
-      "历史保留条数需为 0（不限）或 \(Self.retentionMaxJobsRange.lowerBound)–\(Self.retentionMaxJobsRange.upperBound) 条。")
-    guard try Self.load(file) == original else { throw Problem("配置已由其他程序更改，请重新打开设置。") }
+      L(
+        "历史保留条数需为 0（不限）或 \(Self.retentionMaxJobsRange.lowerBound)–\(Self.retentionMaxJobsRange.upperBound) 条。",
+        "Retention max jobs must be 0 (unlimited) or \(Self.retentionMaxJobsRange.lowerBound)–\(Self.retentionMaxJobsRange.upperBound).",
+        lang: language))
+    try require(
+      queueExpireSeconds == 0 || Self.queueExpireRange.contains(queueExpireSeconds),
+      L(
+        "排队超时需为 0（不过期）或 \(Self.queueExpireRange.lowerBound)–\(Self.queueExpireRange.upperBound) 秒。",
+        "Queue expiry must be 0 (never expire) or \(Self.queueExpireRange.lowerBound)–\(Self.queueExpireRange.upperBound) seconds.",
+        lang: language))
+    guard try Self.load(file) == original else {
+      throw Problem(
+        L("配置已由其他程序更改，请重新打开设置。", "Settings were modified externally. Please reopen Settings.", lang: language)
+      )
+    }
     let old = try Data(contentsOf: file)
-    var json = try JSONSerialization.jsonObject(with: old) as! [String: Any]
-    var c = json["chat"] as! [String: Any]
-    var t = json["task"] as! [String: Any]
+    guard var json = try JSONSerialization.jsonObject(with: old) as? [String: Any],
+      var c = json["chat"] as? [String: Any],
+      var t = json["task"] as? [String: Any]
+    else {
+      throw Problem("config_error")
+    }
     c["model"] = chat
     c["thinking"] = (level.isEmpty || chat == "auto") ? NSNull() as Any : level
     t["model"] = task
     t["fixed_home"] = fixedHome
     t["folder"] = folder.isEmpty ? NSNull() as Any : folder
+    json["language"] = language.rawValue
     json["chat"] = c
     json["task"] = t
     json["folders"] = folders
@@ -86,9 +183,14 @@ struct Preferences: Equatable {
     json["auto_restart_gemini_mb"] = autoRestartGeminiMB
     json["retention_days"] = retentionDays
     json["retention_max_jobs"] = retentionMaxJobs
+    json["queue_expire_seconds"] = queueExpireSeconds
+    json["custom_models"] = Self.parseCustomModels(customModels)
     let data = try JSONSerialization.data(
       withJSONObject: json, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-    guard try Data(contentsOf: file) == old else { throw Problem("配置有更新，请重新打开设置。") }
+    guard try Data(contentsOf: file) == old else {
+      throw Problem(
+        L("配置有更新，请重新打开设置。", "Settings changed while saving. Please reopen Settings.", lang: language))
+    }
     try (data + Data([10])).write(to: file, options: .atomic)
   }
 }
@@ -98,7 +200,8 @@ struct ApprovalPreferences: Equatable {
   var backgroundVisits = true
   var autoAllowDiagnostics = true
   var jevEnabled = false
-  var markedScripts = true
+  var markedScripts = false
+  var autoApproveMarkedScripts = false
   var jevConfigPath = ""
 
   init(rules: ApprovalRules?, backgroundVisits: Bool) {
@@ -108,6 +211,7 @@ struct ApprovalPreferences: Equatable {
       self.autoAllowDiagnostics = rules.autoAllowBuiltInDiagnostics
       self.jevEnabled = rules.jevEnabled
       self.markedScripts = rules.markedScriptsEnabled
+      self.autoApproveMarkedScripts = rules.autoApprovesMarkedScripts
       self.jevConfigPath = rules.jevConfigurationPath ?? ""
     }
   }
@@ -117,6 +221,7 @@ struct ApprovalPreferences: Equatable {
     rules.autoAllowBuiltInDiagnostics = autoAllowDiagnostics
     rules.jevEnabled = jevEnabled
     rules.autoRunMarkedScripts = markedScripts
+    rules.autoApproveMarkedScripts = markedScripts ? autoApproveMarkedScripts : false
     let trimmed = jevConfigPath.trimmingCharacters(in: .whitespacesAndNewlines)
     rules.jevConfigurationPath = trimmed.isEmpty ? nil : trimmed
   }
@@ -126,6 +231,7 @@ struct ApprovalPreferences: Equatable {
       || autoAllowDiagnostics != other.autoAllowDiagnostics
       || jevEnabled != other.jevEnabled
       || markedScripts != other.markedScripts
+      || autoApproveMarkedScripts != other.autoApproveMarkedScripts
       || jevConfigPath != other.jevConfigPath
   }
 }
@@ -156,13 +262,19 @@ struct SettingsView: View {
   @State private var sheet = false
   @State private var login: Bool
   @State private var maxRunningText: String
+  @State private var customModelsText: String
   @State private var autoPruneEnabled: Bool
   @State private var retentionDaysText: String
   @State private var retentionMaxJobsText: String
-  @State private var dbSummaryText = "读取中…"
+  @State private var dbSummaryText = ""
   @State private var pruneNotice = ""
   @State private var isPruningNow = false
   @State private var integrationNotice = ""
+  @State private var showAdvancedApprovals = false
+
+  private func t(_ zh: String, _ en: String) -> String {
+    L(zh, en, lang: config.language)
+  }
 
   init(
     state: MenuState,
@@ -185,9 +297,12 @@ struct SettingsView: View {
     _approval = State(initialValue: initialApproval)
     _login = State(initialValue: state.login == .enabled || state.login == .requiresApproval)
     _maxRunningText = State(initialValue: String(saved.maxRunning))
+    _customModelsText = State(initialValue: saved.customModels.joined(separator: ", "))
     _autoPruneEnabled = State(initialValue: saved.retentionDays > 0 || saved.retentionMaxJobs > 0)
     _retentionDaysText = State(initialValue: String(saved.retentionDays))
     _retentionMaxJobsText = State(initialValue: String(saved.retentionMaxJobs))
+    _dbSummaryText = State(initialValue: L("读取中…", "Loading…", lang: saved.language))
+    _showAdvancedApprovals = State(initialValue: initialApproval.jevEnabled)
   }
 
   var body: some View {
@@ -198,18 +313,21 @@ struct SettingsView: View {
           Text("Gemini Worker").font(.title2.weight(.semibold))
           Text(
             state.snapshot.description
-              + "  ·  \(state.snapshot.running) 项运行中，\(state.snapshot.waiting) 项排队"
+              + t(
+                "  ·  \(state.snapshot.running) 项运行中，\(state.snapshot.waiting) 项排队",
+                "  ·  \(state.snapshot.running) running, \(state.snapshot.waiting) queued"
+              )
           )
           .foregroundStyle(.secondary)
         }
         Spacer()
       }.padding(.horizontal, 24).padding(.vertical, 14)
-      Picker("设置分类", selection: $page) {
-        Text("模型与任务").tag(0)
-        Text("项目文件夹").tag(1)
-        Text("授权与审批").tag(2)
-        Text("后台运行").tag(3)
-        Text("MCP 接入").tag(4)
+      Picker(t("设置分类", "Section"), selection: $page) {
+        Text(t("模型与任务", "Models")).tag(0)
+        Text(t("项目文件夹", "Folders")).tag(1)
+        Text(t("授权与审批", "Approvals")).tag(2)
+        Text(t("后台运行", "Background")).tag(3)
+        Text(t("MCP 接入", "MCP Setup")).tag(4)
       }.labelsHidden().pickerStyle(.segmented).padding(.horizontal, 24)
       Group {
         if page == 0 {
@@ -228,37 +346,45 @@ struct SettingsView: View {
       HStack {
         Text(error).font(.callout).foregroundStyle(.red).lineLimit(2)
         Spacer()
-        Button("取消") { close() }.keyboardShortcut(.cancelAction)
-        Button("保存") { save() }.keyboardShortcut(.defaultAction)
+        Button(t("取消", "Cancel")) { close() }.keyboardShortcut(.cancelAction)
+        Button(t("保存", "Save")) { save() }.keyboardShortcut(.defaultAction)
       }.padding(.horizontal, 22).frame(height: 60)
-    }.frame(width: 640, height: 580).background(Color(nsColor: .windowBackgroundColor))
+    }.frame(width: 660, height: 600).background(Color(nsColor: .windowBackgroundColor))
       .sheet(isPresented: $sheet) { folderEditor }
   }
 
+  private func displayModelLabel(_ slug: String) -> String {
+    if Preferences.models.contains(slug) {
+      return "4 " + slug.capitalized
+    }
+    return slug
+  }
+
   var models: some View {
-    Form {
-      Section("对话 · Chat") {
-        Picker("默认模型", selection: $config.chat) {
-          Text("自动").tag("auto")
-          ForEach(Preferences.models, id: \.self) { Text("4 " + $0.capitalized).tag($0) }
+    let availableModels = config.availableTaskModels
+    return Form {
+      Section(t("对话 · Chat", "Chat Mode")) {
+        Picker(t("默认模型", "Default Model"), selection: $config.chat) {
+          Text(t("自动", "Auto")).tag("auto")
+          ForEach(availableModels, id: \.self) { Text(displayModelLabel($0)).tag($0) }
         }
-        Picker("思考等级", selection: $config.level) {
-          Text("跟随客户端").tag("")
-          Text("低").tag("low")
-          Text("中").tag("medium")
-          Text("高").tag("high")
+        Picker(t("思考等级", "Thinking Level"), selection: $config.level) {
+          Text(t("跟随客户端", "Client Default")).tag("")
+          Text(t("低", "Low")).tag("low")
+          Text(t("中", "Medium")).tag("medium")
+          Text(t("高", "High")).tag("high")
         }.pickerStyle(.segmented).disabled(config.chat == "auto")
       }
-      Section("任务 · Task") {
-        Picker("默认模型", selection: $config.task) {
-          ForEach(Preferences.models, id: \.self) { Text("4 " + $0.capitalized).tag($0) }
+      Section(t("任务 · Task", "Task Mode")) {
+        Picker(t("默认模型", "Default Model"), selection: $config.task) {
+          ForEach(availableModels, id: \.self) { Text(displayModelLabel($0)).tag($0) }
         }
-        Toggle("固定关联用户主目录", isOn: $config.fixedHome)
+        Toggle(t("固定关联用户主目录", "Pin User Home Folder (fixed_home)"), isOn: $config.fixedHome)
         if config.fixedHome {
-          LabeledContent("Gemini 关联目录", value: Preferences.homePath)
+          LabeledContent(t("Gemini 关联目录", "Attached Directory"), value: Preferences.homePath)
         } else {
-          Picker("默认文件夹", selection: $config.folder) {
-            Text("不关联").tag("")
+          Picker(t("默认文件夹", "Default Folder"), selection: $config.folder) {
+            Text(t("不关联", "None")).tag("")
             ForEach(config.folders.keys.sorted(), id: \.self) { Text($0).tag($0) }
             if !config.folder.isEmpty && config.folders[config.folder] == nil {
               Text(config.folder).tag(config.folder)
@@ -266,8 +392,43 @@ struct SettingsView: View {
           }
         }
       }
-      Text(config.fixedHome ? "当前项目目录是工作起点，Gemini 可访问主目录下的其他项目。" : "单次派单指定的模型和文件夹优先。更改仅对新任务生效。")
-        .foregroundStyle(.secondary)
+      Section(t("自定义模型名（可选）", "Custom Models (Optional)")) {
+        TextField(
+          t("逗号分隔，如：pro, flash, oxygen", "Comma-separated, e.g.: pro, flash, oxygen"),
+          text: $customModelsText
+        )
+        .textFieldStyle(.roundedBorder)
+        .onChange(of: customModelsText) { _, raw in
+          let parsed = Preferences.parseCustomModels(
+            raw.split(separator: ",").map { String($0) })
+          config.customModels = parsed
+          if config.chat != "auto" && !config.availableTaskModels.contains(config.chat) {
+            config.chat = "carbon"
+          }
+          if !config.availableTaskModels.contains(config.task) {
+            config.task = "carbon"
+          }
+        }
+        Text(
+          t(
+            "如果 Google 未来新增或重命名了 Gemini 桌面端模型，可在此填入客户端菜单中的模型关键词，无需重新编译。",
+            "If Google adds or renames models in Gemini.app, list their keywords here to use them without rebuilding."
+          )
+        )
+        .font(.callout).foregroundStyle(.secondary)
+      }
+      Text(
+        config.fixedHome
+          ? t(
+            "当前项目目录是工作起点，Gemini 可访问主目录下的其他项目。",
+            "The project path acts as the working starting point; Gemini can read sibling projects under Home."
+          )
+          : t(
+            "单次派单指定的模型和文件夹优先。更改仅对新任务生效。",
+            "Per-request model and folder overrides take precedence. Changes apply to new jobs."
+          )
+      )
+      .foregroundStyle(.secondary)
     }.formStyle(.grouped).onChange(of: config.chat) { _, value in
       if value == "auto" { config.level = "" }
     }
@@ -276,7 +437,7 @@ struct SettingsView: View {
   var projects: some View {
     VStack(alignment: .leading, spacing: 10) {
       HStack {
-        Text("文件夹别名").font(.headline)
+        Text(t("文件夹别名", "Folder Aliases")).font(.headline)
         Spacer()
         Button {
           if let item = config.folders.first(where: {
@@ -290,12 +451,12 @@ struct SettingsView: View {
             sheet = true
           }
         } label: {
-          Label("用户主目录", systemImage: "house")
+          Label(t("用户主目录", "Home Folder"), systemImage: "house")
         }
         Button {
           edit("")
         } label: {
-          Label("添加文件夹", systemImage: "plus")
+          Label(t("添加文件夹", "Add Folder"), systemImage: "plus")
         }
       }
       List {
@@ -303,85 +464,145 @@ struct SettingsView: View {
           HStack(spacing: 10) {
             Image(systemName: "folder.fill").font(.title2).foregroundStyle(.blue)
             VStack(alignment: .leading, spacing: 3) {
-              Text(key + (!config.fixedHome && key == config.folder ? " · 默认" : "")).fontWeight(.medium)
-              Text(Preferences.folderLabel(config.folders[key] ?? "")).foregroundStyle(.secondary)
+              Text(
+                key + (!config.fixedHome && key == config.folder ? t(" · 默认", " · Default") : "")
+              ).fontWeight(.medium)
+              Text(Preferences.folderLabel(config.folders[key] ?? "", lang: config.language))
+                .foregroundStyle(.secondary)
                 .lineLimit(1).truncationMode(.middle).help(config.folders[key] ?? "")
             }
             Spacer()
-            Button("编辑") { edit(key) }.buttonStyle(.borderless)
+            Button(t("编辑", "Edit")) { edit(key) }.buttonStyle(.borderless)
             Button {
               config.folders.removeValue(forKey: key)
               if config.folder == key { config.folder = "" }
             } label: {
               Image(systemName: "minus.circle")
-            }.buttonStyle(.borderless).help("移除别名，不删除文件").accessibilityLabel("移除 " + key)
+            }.buttonStyle(.borderless)
+              .help(t("移除别名，不删除文件", "Remove alias without deleting files"))
+              .accessibilityLabel(t("移除 ", "Remove ") + key)
           }.padding(.vertical, 5)
         }
       }.listStyle(.bordered).overlay {
-        if config.folders.isEmpty { Text("添加常用项目后，就可以按别名派单。").foregroundStyle(.secondary) }
+        if config.folders.isEmpty {
+          Text(t("添加常用项目后，就可以按别名派单。", "Add frequently used directories to reference them by alias."))
+            .foregroundStyle(.secondary)
+        }
       }
-      Text("首次使用请先在 Gemini 的「任务 → 文件夹」中关联目录。移除别名不会删除文件或撤销 Gemini 的权限。")
-        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+      Text(
+        t(
+          "首次使用请先在 Gemini 的「任务 → 文件夹」中关联目录。移除别名不会删除文件或撤销 Gemini 的权限。",
+          "First authorize the folder inside Gemini (Task → Folder). Removing an alias never deletes files or revokes Gemini access."
+        )
+      )
+      .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }.padding(24)
   }
 
   var approvals: some View {
     let rulesMissing = originalRules == nil
     let hasLog = FileManager.default.fileExists(atPath: LocalScriptRunner.logFile.path)
-    let displayJevPath = approval.jevConfigPath.isEmpty
-      ? (JevReview.configurationURL(at: nil).path as NSString).abbreviatingWithTildeInPath + "（默认）"
+    let displayJevPath =
+      approval.jevConfigPath.isEmpty
+      ? (JevReview.configurationURL(at: nil).path as NSString).abbreviatingWithTildeInPath
+        + t("（默认）", " (default)")
       : (approval.jevConfigPath as NSString).abbreviatingWithTildeInPath
     return Form {
       if rulesMissing {
         Section {
-          Text("当前无法读取 rules.json，自动放行已暂停。请点下方「编辑 rules.json…」修复后重新打开设置。")
-            .foregroundStyle(.red)
+          Text(
+            t(
+              "当前无法读取 rules.json，自动放行已暂停。请点下方「编辑 rules.json…」修复后重新打开设置。",
+              "Unable to read rules.json; auto-approvals are paused. Edit rules.json and reopen Settings."
+            )
+          )
+          .foregroundStyle(.red)
         }
       }
-      Section("自动放行") {
-        Toggle("全部自动允许（不弹窗）", isOn: $approval.allowAll)
+      Section(t("Gemini 命令卡片审批", "Gemini Command Approvals")) {
+        Toggle(t("全部自动允许（不弹窗）", "Auto-allow all Gemini command cards"), isOn: $approval.allowAll)
           .disabled(rulesMissing)
-        Text("打开后识别到的审批和 # gemini-worker:run（兼容 # gemini-ax:run）本机脚本一律自动允许；仅命中 reviewCommands 的命令仍弹窗人工确认。")
-          .font(.callout).foregroundStyle(.secondary)
-        Toggle("巡检后台会话（临时切换）", isOn: $approval.backgroundVisits)
-        Text("全部自动允许开启时，轮询侧栏中需要注意的会话，处理命令卡片后切回原对话。")
-          .font(.callout).foregroundStyle(.secondary)
-        Toggle("自动允许内置诊断命令", isOn: $approval.autoAllowDiagnostics)
-          .disabled(rulesMissing)
-        Toggle("自动接管 # gemini-worker:run 脚本", isOn: $approval.markedScripts)
-          .disabled(rulesMissing)
+        Text(
+          t(
+            "打开后，Gemini 弹出的命令卡片将自动点「允许」（仍遵守 rules.json 中的 reviewCommands 强制人工审核名单）。",
+            "Automatically clicks Allow on Gemini command cards while still honoring reviewCommands in rules.json."
+          )
+        )
+        .font(.callout).foregroundStyle(.secondary)
+        Toggle(t("巡检后台会话（临时切换）", "Sweep background conversations"), isOn: $approval.backgroundVisits)
+        Text(
+          t(
+            "全部自动允许开启时，轮询侧栏中需要注意的会话，处理命令卡片后切回原对话。",
+            "When auto-allow is enabled, temporarily visits background conversations marked Needs Attention and returns."
+          )
+        )
+        .font(.callout).foregroundStyle(.secondary)
+        Toggle(
+          t("自动允许内置只读诊断命令", "Auto-allow built-in read-only diagnostics"),
+          isOn: $approval.autoAllowDiagnostics
+        )
+        .disabled(rulesMissing)
       }
-      Section("Jev 审核") {
-        Toggle("未命中规则时由 Jev 审核", isOn: $approval.jevEnabled)
-          .disabled(rulesMissing)
-        LabeledContent("Jev 配置文件") {
-          HStack(spacing: 8) {
-            Text(displayJevPath)
-              .foregroundStyle(.secondary)
-              .lineLimit(1)
-              .truncationMode(.middle)
-              .help(displayJevPath)
-            Button("选择…") { chooseJevConfig() }
-              .disabled(rulesMissing)
-            if !approval.jevConfigPath.isEmpty {
-              Button("恢复默认") { approval.jevConfigPath = "" }
+      Section(t("本机标记脚本（高风险，默认关闭）", "Marked Local Scripts (Opt-In, Off by Default)")) {
+        Toggle(
+          t("启用 # gemini-worker:run 本机脚本接管", "Enable # gemini-worker:run local script runner"),
+          isOn: $approval.markedScripts
+        )
+        .disabled(rulesMissing)
+        if approval.markedScripts {
+          Toggle(
+            t("全放行模式下免确认自动执行标记脚本", "Auto-execute marked scripts under Allow All (unsafe)"),
+            isOn: $approval.autoApproveMarkedScripts
+          )
+          .disabled(rulesMissing || !approval.allowAll)
+        }
+        Text(
+          t(
+            "默认关闭以防范外部代码仓的提示词注入风险。仅在你信任所有工作区并需要本机 zsh 执行代码块时再开启。",
+            "Disabled by default to mitigate indirect prompt injection from untrusted repos. Only enable if you explicitly want local /bin/zsh execution."
+          )
+        )
+        .font(.callout).foregroundStyle(.secondary)
+      }
+      Section {
+        DisclosureGroup(
+          t("高级选项（外部 Jev 审核与规则文件）", "Advanced (External Jev Review & Rules)"),
+          isExpanded: $showAdvancedApprovals
+        ) {
+          Toggle(t("未命中规则时由 Jev (typesafe.ai) 审核", "Review unmatched commands with Jev (typesafe.ai)"), isOn: $approval.jevEnabled)
+            .disabled(rulesMissing)
+          LabeledContent(t("Jev 配置文件", "Jev .env File")) {
+            HStack(spacing: 8) {
+              Text(displayJevPath)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(displayJevPath)
+              Button(t("选择…", "Choose…")) { chooseJevConfig() }
                 .disabled(rulesMissing)
+              if !approval.jevConfigPath.isEmpty {
+                Button(t("恢复默认", "Reset")) { approval.jevConfigPath = "" }
+                  .disabled(rulesMissing)
+              }
             }
           }
-        }
-      }
-      Section("规则文件与日志") {
-        if let rules = originalRules {
-          LabeledContent("规则摘要") {
-            Text("已记住 \(rules.allowedCommands.count) 条命令 · \(rules.trustedADBHosts.count) 台 ADB 主机 · \(rules.reviewCommands.count) 条强制审核")
+          if let rules = originalRules {
+            LabeledContent(t("规则摘要", "Rules Summary")) {
+              Text(
+                t(
+                  "已记住 \(rules.allowedCommands.count) 条命令 · \(rules.trustedADBHosts.count) 台 ADB 主机 · \(rules.reviewCommands.count) 条强制审核",
+                  "\(rules.allowedCommands.count) remembered · \(rules.trustedADBHosts.count) ADB hosts · \(rules.reviewCommands.count) forced-review"
+                )
+              )
               .foregroundStyle(.secondary)
+            }
           }
-        }
-        HStack(spacing: 12) {
-          Button("编辑 rules.json…") { openRulesFile() }
-          Button("查看上次本机脚本日志…") { openLastScriptLog() }
-            .disabled(!hasLog)
-            .help(hasLog ? LocalScriptRunner.logFile.path : "暂无本机脚本执行日志")
+          HStack(spacing: 12) {
+            Button(t("编辑 rules.json…", "Edit rules.json…")) { openRulesFile() }
+            Button(t("查看上次本机脚本日志…", "Open Last Script Log…")) { openLastScriptLog() }
+              .disabled(!hasLog)
+              .help(hasLog ? LocalScriptRunner.logFile.path : t("暂无本机脚本执行日志", "No local script log yet"))
+          }
         }
       }
     }.formStyle(.grouped)
@@ -402,7 +623,7 @@ struct SettingsView: View {
     panel.canChooseDirectories = true
     panel.canChooseFiles = false
     panel.allowsMultipleSelection = false
-    panel.prompt = "选择项目"
+    panel.prompt = t("选择项目", "Choose Folder")
     if panel.runModal() == .OK, let url = panel.url {
       let folder = url.resolvingSymlinksInPath()
       path = (folder.path as NSString).abbreviatingWithTildeInPath
@@ -411,11 +632,11 @@ struct SettingsView: View {
   }
   private func chooseJevConfig() {
     let picker = NSOpenPanel()
-    picker.message = "请选择含 TYPESAFE_API_KEY 的 .env 文件"
+    picker.message = t("请选择含 TYPESAFE_API_KEY 的 .env 文件", "Choose a .env file containing TYPESAFE_API_KEY")
     picker.showsHiddenFiles = true
     guard picker.runModal() == .OK, let chosen = picker.url else { return }
     guard JevReview.apiKey(in: chosen) != nil else {
-      error = "所选文件没有可读取的 TYPESAFE_API_KEY。"
+      error = t("所选文件没有可读取的 TYPESAFE_API_KEY。", "No valid TYPESAFE_API_KEY found in the selected file.")
       return
     }
     error = ""
@@ -423,16 +644,16 @@ struct SettingsView: View {
   }
   private func openRulesFile() {
     if !NSWorkspace.shared.open(ApprovalRules.file) {
-      error = "无法打开 rules.json，请检查 " + ApprovalRules.file.path
+      error = t("无法打开 rules.json，请检查 ", "Unable to open rules.json at ") + ApprovalRules.file.path
     }
   }
   private func openLastScriptLog() {
     if FileManager.default.fileExists(atPath: LocalScriptRunner.logFile.path) {
       if !NSWorkspace.shared.open(LocalScriptRunner.logFile) {
-        error = "无法打开本机脚本日志。"
+        error = t("无法打开本机脚本日志。", "Unable to open local script log.")
       }
     } else {
-      error = "暂无本机脚本执行日志。"
+      error = t("暂无本机脚本执行日志。", "No local script execution log found.")
     }
   }
 
@@ -440,26 +661,32 @@ struct SettingsView: View {
     let key = alias.trimmingCharacters(in: .whitespacesAndNewlines)
     let issue = config.folderIssue(path, alias: key, editing: editing)
     return VStack(alignment: .leading, spacing: 15) {
-      Text("项目文件夹").font(.headline)
-      LabeledContent("别名") {
-        TextField("文件夹别名", text: $alias).labelsHidden().textFieldStyle(.roundedBorder)
+      Text(t("项目文件夹", "Project Folder")).font(.headline)
+      LabeledContent(t("别名", "Alias")) {
+        TextField(t("文件夹别名", "Folder alias"), text: $alias).labelsHidden().textFieldStyle(.roundedBorder)
       }
       HStack {
-        Text(Preferences.folderLabel(path)).truncationMode(.middle).lineLimit(1).help(
-          Preferences.folderLabel(path))
+        Text(Preferences.folderLabel(path, lang: config.language))
+          .truncationMode(.middle).lineLimit(1)
+          .help(Preferences.folderLabel(path, lang: config.language))
         Spacer()
-        Button("更改…") { choose() }
+        Button(t("更改…", "Change…")) { choose() }
       }
       if let issue {
         Text(issue).foregroundStyle(.red)
       } else if path == "~" || path == Preferences.homePath {
-        Text("保存只添加别名。使用此别名派单时，Gemini 将关联整个主目录。")
-          .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        Text(
+          t(
+            "保存只添加别名。使用此别名派单时，Gemini 将关联整个主目录。",
+            "Saving adds the alias only. Dispatching with this alias attaches your entire Home folder."
+          )
+        )
+        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
       }
       HStack {
         Spacer()
-        Button("取消") { sheet = false }.keyboardShortcut(.cancelAction)
-        Button("确定") {
+        Button(t("取消", "Cancel")) { sheet = false }.keyboardShortcut(.cancelAction)
+        Button(t("确定", "OK")) {
           if !editing.isEmpty {
             config.folders.removeValue(forKey: editing)
             if config.folder == editing { config.folder = key }
@@ -473,24 +700,31 @@ struct SettingsView: View {
 
   var background: some View {
     Form {
-      Section("菜单栏") {
-        Toggle("登录 Mac 时自动启动", isOn: $login)
-        if state.login == .requiresApproval {
-          Button("在系统设置中允许登录项…") { SMAppService.openSystemSettingsLoginItems() }
+      Section(t("界面与菜单栏", "Interface & Menu Bar")) {
+        Picker(t("显示语言", "Language"), selection: $config.language) {
+          Text(t("跟随系统（自动）", "System (Auto)")).tag(AppLanguage.auto)
+          Text("English").tag(AppLanguage.en)
+          Text("简体中文").tag(AppLanguage.zh)
         }
-        LabeledContent("当前状态", value: state.snapshot.description)
-        LabeledContent("辅助功能权限") {
+        Toggle(t("登录 Mac 时自动启动", "Launch at macOS Login"), isOn: $login)
+        if state.login == .requiresApproval {
+          Button(t("在系统设置中允许登录项…", "Approve Login Item in System Settings…")) {
+            SMAppService.openSystemSettingsLoginItems()
+          }
+        }
+        LabeledContent(t("当前状态", "Current Status"), value: state.snapshot.description)
+        LabeledContent(t("辅助功能权限", "Accessibility")) {
           HStack(spacing: 8) {
-            Text(state.accessibilityTrusted ? "已授权" : "未授权")
+            Text(state.accessibilityTrusted ? t("已授权", "Granted") : t("未授权", "Not Granted"))
               .foregroundStyle(state.accessibilityTrusted ? Color.secondary : Color.red)
             if !state.accessibilityTrusted {
-              Button("打开系统设置…") { onOpenAccessibility() }
+              Button(t("打开系统设置…", "Open System Settings…")) { onOpenAccessibility() }
             }
           }
         }
       }
-      Section("调度") {
-        LabeledContent("同时运行的会话上限") {
+      Section(t("调度", "Scheduling")) {
+        LabeledContent(t("同时运行的会话上限", "Max Concurrent Sessions")) {
           HStack(spacing: 6) {
             TextField("", text: $maxRunningText)
               .labelsHidden()
@@ -541,9 +775,12 @@ struct SettingsView: View {
               .font(.caption)
           }
         }
-        LabeledContent("额度自动采样", value: "运行中每 1 分钟 · 空闲每 30 分钟")
+        LabeledContent(
+          t("额度自动采样", "Usage Polling"),
+          value: t("运行中每 1 分钟 · 空闲每 30 分钟", "1 min active · 30 min idle")
+        )
         Toggle(
-          "空闲时自动重启高内存 Gemini",
+          t("空闲时自动重启高内存 Gemini", "Auto-restart bloated Gemini.app when idle"),
           isOn: Binding(
             get: { config.autoRestartGeminiMB > 0 },
             set: { enabled in
@@ -552,7 +789,7 @@ struct SettingsView: View {
           )
         )
         if config.autoRestartGeminiMB > 0 {
-          Picker("内存阈值", selection: $config.autoRestartGeminiMB) {
+          Picker(t("内存阈值", "Memory Threshold"), selection: $config.autoRestartGeminiMB) {
             ForEach(
               Array(Set(Preferences.autoRestartPresetsMB + [config.autoRestartGeminiMB])).sorted(),
               id: \.self
@@ -561,12 +798,17 @@ struct SettingsView: View {
             }
           }
         }
-        Text("默认并发 5（可调 1–50）；独立项目并行，同项目或父子项目排队。空闲自动重启仅在队列为空、无草稿且 Gemini 不在最前台时触发（冷却 30 分钟），重启后自动重连且不影响云端对话。")
-          .foregroundStyle(.secondary)
+        Text(
+          t(
+            "默认并发 5（可调 1–50）；独立项目并行，同项目或父子项目排队。空闲自动重启仅在队列为空、无草稿且 Gemini 不在最前台时触发（冷却 30 分钟）。",
+            "Default concurrency is 5 (1–50). Disjoint project directories run in parallel; overlapping paths serialize. Idle auto-restart triggers only when queue is empty, composer has no draft, and Gemini is not frontmost (30-min cooldown)."
+          )
+        )
+        .foregroundStyle(.secondary)
       }
-      Section("历史记录与数据库") {
+      Section(t("历史记录与数据库", "History & Queue Database")) {
         Toggle(
-          "空闲时自动清理历史任务",
+          t("空闲时自动清理历史任务", "Auto-prune terminal history while idle"),
           isOn: Binding(
             get: { autoPruneEnabled },
             set: { enabled in
@@ -586,7 +828,7 @@ struct SettingsView: View {
           )
         )
         if autoPruneEnabled {
-          LabeledContent("保留天数") {
+          LabeledContent(t("保留天数", "Retention Days")) {
             HStack(spacing: 6) {
               TextField("", text: $retentionDaysText)
                 .labelsHidden()
@@ -621,12 +863,12 @@ struct SettingsView: View {
                 in: 0...Preferences.retentionDaysRange.upperBound
               )
               .labelsHidden()
-              Text("天（0 不限）")
+              Text(t("天（0 不限）", "days (0 = unlimited)"))
                 .foregroundStyle(.secondary)
                 .font(.caption)
             }
           }
-          LabeledContent("最多保留条数") {
+          LabeledContent(t("最多保留条数", "Max Terminal Jobs")) {
             HStack(spacing: 6) {
               TextField("", text: $retentionMaxJobsText)
                 .labelsHidden()
@@ -670,19 +912,21 @@ struct SettingsView: View {
                 step: 100
               )
               .labelsHidden()
-              Text("条（0 不限）")
+              Text(t("条（0 不限）", "jobs (0 = unlimited)"))
                 .foregroundStyle(.secondary)
                 .font(.caption)
             }
           }
         }
-        LabeledContent("当前队列库") {
+        LabeledContent(t("当前队列库", "Queue Database")) {
           HStack(spacing: 8) {
             Text(dbSummaryText)
               .foregroundStyle(.secondary)
               .monospacedDigit()
-            Button(isPruningNow ? "清理中…" : "立即清理") { runManualPruneNow() }
-              .disabled(isPruningNow)
+            Button(isPruningNow ? t("清理中…", "Pruning…") : t("立即清理", "Prune Now")) {
+              runManualPruneNow()
+            }
+            .disabled(isPruningNow)
           }
         }
         if !pruneNotice.isEmpty {
@@ -690,19 +934,36 @@ struct SettingsView: View {
             .font(.callout)
             .foregroundStyle(.secondary)
         }
-        Text("默认保留 30 天内且最多 1000 条已结束任务（done / error / canceled），每 6 小时在队列空闲时自动清理。进行中与 unconfirmed 记录不会被自动删除；SQLite 已启用 WAL 并发模式。")
-          .foregroundStyle(.secondary)
+        Text(
+          t(
+            "默认保留 30 天内且最多 1000 条已结束任务（done / error / canceled），每 6 小时在队列空闲时自动清理。进行中与 unconfirmed 记录不会被自动删除；SQLite 已启用 WAL 并发模式。",
+            "Defaults to keeping terminal jobs (done/error/canceled) for 30 days / max 1000 rows, auto-pruned every 6h while idle. Active and unconfirmed jobs are never auto-deleted. SQLite WAL mode is enabled."
+          )
+        )
+        .foregroundStyle(.secondary)
       }
-      Section("配置文件") {
-        LabeledContent("Worker 配置") {
+      Section(t("配置文件与日志", "Config & Logs")) {
+        LabeledContent(t("Worker 配置", "Config File")) {
           Text((WorkerPaths.config.path as NSString).abbreviatingWithTildeInPath)
             .foregroundStyle(.secondary)
             .lineLimit(1)
             .truncationMode(.middle)
             .help(WorkerPaths.config.path)
         }
+        LabeledContent(t("运行日志", "Runtime Log")) {
+          Text((WorkerLogger.logFile.path as NSString).abbreviatingWithTildeInPath)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .help(WorkerLogger.logFile.path)
+        }
       }
-      Text("关闭窗口后 Worker 继续运行。菜单栏仅保留状态、暂停派单和待审命令处理。").foregroundStyle(.secondary)
+      Text(
+        t(
+          "关闭窗口后 Worker 继续运行。菜单栏仅保留状态、暂停派单和待审命令处理。",
+          "Closing this window keeps Gemini Worker running in the menu bar."
+        )
+      ).foregroundStyle(.secondary)
     }.formStyle(.grouped).onAppear { refreshDBSummary() }
   }
 
@@ -719,7 +980,7 @@ struct SettingsView: View {
     let pb = NSPasteboard.general
     pb.clearContents()
     pb.setString(text, forType: .string)
-    integrationNotice = "已复制：\(label)"
+    integrationNotice = t("已复制：\(label)", "Copied: \(label)")
   }
 
   var integrations: some View {
@@ -738,57 +999,76 @@ struct SettingsView: View {
       }
       """
     return Form {
-      Section("原生单 App MCP 服务（零 Python 依赖）") {
-        LabeledContent("Server 名称", value: "gemini_worker")
-        LabeledContent("启动命令") {
+      Section(t("原生单 App MCP 服务（零 Python 依赖）", "Native Single-App MCP Server (Zero Python)")) {
+        LabeledContent(t("Server 名称", "Server Name"), value: "gemini_worker")
+        LabeledContent(t("启动命令", "Command")) {
           HStack(spacing: 8) {
             Text("\"\(exe)\" mcp")
               .foregroundStyle(.secondary)
               .lineLimit(1)
               .truncationMode(.middle)
               .help("\"\(exe)\" mcp")
-            Button("复制") { copyToPasteboard("\"\(exe)\" mcp", label: "MCP 启动命令") }
-          }
-        }
-      }
-      Section("一键复制客户端接入配置") {
-        LabeledContent("Codex CLI") {
-          Button("复制接入命令") { copyToPasteboard(codexCmd, label: "Codex 接入命令") }
-        }
-        LabeledContent("Antigravity (AGY)") {
-          Button("复制接入命令") { copyToPasteboard(agyCmd, label: "AGY 接入命令") }
-        }
-        LabeledContent("Claude Code") {
-          Button("复制接入命令") { copyToPasteboard(claudeCmd, label: "Claude Code 接入命令") }
-        }
-        LabeledContent("Cursor / Windsurf / 通用 JSON") {
-          Button("复制 JSON 配置") { copyToPasteboard(genericJSON, label: "通用 MCP JSON 配置") }
-        }
-      }
-      Section("共享 Skill 与终端快捷命令") {
-        LabeledContent("共享 Skill (SKILL.md)") {
-          Button("同步到本机客户端") {
-            do {
-              let synced = try WorkerClient.syncSharedSkill()
-              if synced.isEmpty {
-                integrationNotice = "未检测到本机 AGY / Codex / Claude / DSH 配置目录。"
-              } else {
-                integrationNotice = "已同步 SKILL.md 到 \(synced.count) 个客户端目录。"
-              }
-            } catch let e as Problem {
-              integrationNotice = "同步失败：\(e.message)"
-            } catch {
-              integrationNotice = "同步失败：\(error.localizedDescription)"
+            Button(t("复制", "Copy")) {
+              copyToPasteboard("\"\(exe)\" mcp", label: t("MCP 启动命令", "MCP command"))
             }
           }
         }
-        LabeledContent("CLI 软链 (~/.local/bin/gemini-worker)") {
-          Button("安装 / 更新") {
+      }
+      Section(t("一键复制客户端接入配置", "One-Click Client Setup")) {
+        LabeledContent("Codex CLI") {
+          Button(t("复制接入命令", "Copy Command")) {
+            copyToPasteboard(codexCmd, label: t("Codex 接入命令", "Codex setup command"))
+          }
+        }
+        LabeledContent("Antigravity (AGY)") {
+          Button(t("复制接入命令", "Copy Command")) {
+            copyToPasteboard(agyCmd, label: t("AGY 接入命令", "AGY setup command"))
+          }
+        }
+        LabeledContent("Claude Code") {
+          Button(t("复制接入命令", "Copy Command")) {
+            copyToPasteboard(claudeCmd, label: t("Claude Code 接入命令", "Claude Code setup command"))
+          }
+        }
+        LabeledContent(t("Cursor / Windsurf / Zed / 通用 JSON", "Cursor / Windsurf / Generic JSON")) {
+          Button(t("复制 JSON 配置", "Copy JSON")) {
+            copyToPasteboard(genericJSON, label: t("通用 MCP JSON 配置", "Generic MCP JSON"))
+          }
+        }
+      }
+      Section(t("共享 Skill 与终端快捷命令", "Shared Skill & CLI")) {
+        LabeledContent(t("共享 Skill (SKILL.md)", "Shared Skill (SKILL.md)")) {
+          Button(t("同步到本机客户端", "Sync to Local Clients")) {
+            do {
+              let synced = try WorkerClient.syncSharedSkill()
+              if synced.isEmpty {
+                integrationNotice = t(
+                  "未检测到本机 AGY / Codex / Claude / Cursor / Windsurf / OpenCode / DSH 配置目录。",
+                  "No local agent skill directories detected."
+                )
+              } else {
+                integrationNotice = t(
+                  "已同步 SKILL.md 到 \(synced.count) 个客户端目录。",
+                  "Synced SKILL.md to \(synced.count) client directory(ies)."
+                )
+              }
+            } catch let e as Problem {
+              integrationNotice = t("同步失败：\(e.message)", "Sync failed: \(e.message)")
+            } catch {
+              integrationNotice = t(
+                "同步失败：\(error.localizedDescription)", "Sync failed: \(error.localizedDescription)")
+            }
+          }
+        }
+        LabeledContent(t("CLI 软链 (~/.local/bin/gemini-worker)", "CLI Symlink (~/.local/bin/gemini-worker)")) {
+          Button(t("安装 / 更新", "Install / Update")) {
             do {
               let path = try WorkerClient.installCLISymlink()
-              integrationNotice = "已安装软链：\(path)"
+              integrationNotice = t("已安装软链：\(path)", "Installed symlink: \(path)")
             } catch {
-              integrationNotice = "安装失败：\(error.localizedDescription)"
+              integrationNotice = t(
+                "安装失败：\(error.localizedDescription)",
+                "Install failed: \(error.localizedDescription)")
             }
           }
         }
@@ -798,13 +1078,19 @@ struct SettingsView: View {
             .foregroundStyle(.secondary)
         }
       }
-      Text("窗口提醒：官方 Gemini 主窗口可放在后台或非焦点状态，但必须保持完整展开在桌面（不可最小化、不可 ⌘H 隐藏、不可切为迷你悬浮框、不可收起左侧边栏）。")
-        .foregroundStyle(.secondary)
+      Text(
+        t(
+          "窗口提醒：官方 Gemini 主窗口可放在后台或非焦点状态，但必须保持完整展开在桌面（不可最小化、不可 ⌘H 隐藏、不可切为迷你悬浮框、不可收起左侧边栏）。",
+          "Window tip: Gemini.app can sit behind other windows, but its full main window and left sidebar must remain unfolded on your desktop (never minimized, hidden with ⌘H, or collapsed to mini mode)."
+        )
+      )
+      .foregroundStyle(.secondary)
     }.formStyle(.grouped)
   }
 
   private func stepMaxRunning(by delta: Int) {
-    let base = Int(maxRunningText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? config.maxRunning
+    let base =
+      Int(maxRunningText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? config.maxRunning
     let clamped = min(
       max(base + delta, Preferences.maxRunningRange.lowerBound),
       Preferences.maxRunningRange.upperBound)
@@ -860,32 +1146,48 @@ struct SettingsView: View {
       parsedDays == 0 || Preferences.retentionDaysRange.contains(parsedDays)
     else {
       throw Problem(
-        "历史保留天数需为 0（不限）或 \(Preferences.retentionDaysRange.lowerBound)–\(Preferences.retentionDaysRange.upperBound) 之间的整数。")
+        t(
+          "历史保留天数需为 0（不限）或 \(Preferences.retentionDaysRange.lowerBound)–\(Preferences.retentionDaysRange.upperBound) 之间的整数。",
+          "Retention days must be 0 (unlimited) or \(Preferences.retentionDaysRange.lowerBound)–\(Preferences.retentionDaysRange.upperBound)."
+        ))
     }
     guard let parsedMax = Int(trimmedMax),
       parsedMax == 0 || Preferences.retentionMaxJobsRange.contains(parsedMax)
     else {
       throw Problem(
-        "历史保留条数需为 0（不限）或 \(Preferences.retentionMaxJobsRange.lowerBound)–\(Preferences.retentionMaxJobsRange.upperBound) 之间的整数。")
+        t(
+          "历史保留条数需为 0（不限）或 \(Preferences.retentionMaxJobsRange.lowerBound)–\(Preferences.retentionMaxJobsRange.upperBound) 之间的整数。",
+          "Retention max jobs must be 0 (unlimited) or \(Preferences.retentionMaxJobsRange.lowerBound)–\(Preferences.retentionMaxJobsRange.upperBound)."
+        ))
     }
     guard parsedDays > 0 || parsedMax > 0 else {
-      throw Problem("保留天数与最多保留条数不能同时为 0；如需关闭请关闭上方自动清理开关。")
+      throw Problem(
+        t(
+          "保留天数与最多保留条数不能同时为 0；如需关闭请关闭上方自动清理开关。",
+          "Days and max jobs cannot both be 0. Toggle auto-pruning off instead."
+        ))
     }
     return (parsedDays, parsedMax)
   }
 
   private func refreshDBSummary() {
+    let lang = config.language
     DispatchQueue.global(qos: .utility).async {
-      let client = WorkerClient(dataDir: WorkerPaths.data, configURL: WorkerPaths.config, allowLaunch: false)
+      let client = WorkerClient(
+        dataDir: WorkerPaths.data, configURL: WorkerPaths.config, allowLaunch: false)
       let text: String
       if let stats = try? client.history(limit: 1, state: nil, statsOnly: true) {
         let total = (stats["total_jobs"] as? Int) ?? 0
-        let bytes = (stats["db_size_bytes"] as? Int64) ?? Int64((stats["db_size_bytes"] as? Int) ?? 0)
+        let bytes =
+          (stats["db_size_bytes"] as? Int64) ?? Int64((stats["db_size_bytes"] as? Int) ?? 0)
         let sizeStr = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
         let mode = ((stats["journal_mode"] as? String) ?? "unknown").uppercased()
-        text = "\(total) 条记录 · \(sizeStr) · \(mode)"
+        text = L(
+          "\(total) 条记录 · \(sizeStr) · \(mode)",
+          "\(total) jobs · \(sizeStr) · \(mode)",
+          lang: lang)
       } else {
-        text = "暂无队列数据库"
+        text = L("暂无队列数据库", "No queue database yet", lang: lang)
       }
       DispatchQueue.main.async {
         dbSummaryText = text
@@ -895,7 +1197,10 @@ struct SettingsView: View {
 
   private func runManualPruneNow() {
     guard autoPruneEnabled else {
-      pruneNotice = "当前已关闭自动清理；请先开启并设置保留天数/条数，或使用 gemini-worker prune 命令。"
+      pruneNotice = t(
+        "当前已关闭自动清理；请先开启并设置保留天数/条数，或使用 gemini-worker prune 命令。",
+        "Auto-pruning is off. Enable it first or run `gemini-worker prune`."
+      )
       return
     }
     let parsed: (days: Int, maxJobs: Int)
@@ -911,8 +1216,10 @@ struct SettingsView: View {
     }
     isPruningNow = true
     pruneNotice = ""
+    let lang = config.language
     DispatchQueue.global(qos: .userInitiated).async {
-      let client = WorkerClient(dataDir: WorkerPaths.data, configURL: WorkerPaths.config, allowLaunch: false)
+      let client = WorkerClient(
+        dataDir: WorkerPaths.data, configURL: WorkerPaths.config, allowLaunch: false)
       do {
         let res = try client.prune(
           days: parsed.days, keep: parsed.maxJobs, dryRun: false, vacuum: true)
@@ -921,14 +1228,20 @@ struct SettingsView: View {
         let delRec = (res["deleted_recovery"] as? Int) ?? 0
         let rem = (res["remaining_jobs"] as? Int) ?? 0
         let afterBytes =
-          (res["db_size_after_bytes"] as? Int64) ?? Int64((res["db_size_after_bytes"] as? Int) ?? 0)
+          (res["db_size_after_bytes"] as? Int64)
+          ?? Int64((res["db_size_after_bytes"] as? Int) ?? 0)
         let sizeStr = ByteCountFormatter.string(fromByteCount: afterBytes, countStyle: .file)
         let notice: String
         if delJobs + delMaint + delRec == 0 {
-          notice = "暂无过期记录（当前 \(rem) 条，\(sizeStr)）。"
+          notice = L(
+            "暂无过期记录（当前 \(rem) 条，\(sizeStr)）。",
+            "No expired records (\(rem) remaining, \(sizeStr)).",
+            lang: lang)
         } else {
-          notice =
-            "已清理 \(delJobs) 条历史任务（维护 \(delMaint) · 恢复 \(delRec)），剩余 \(rem) 条（\(sizeStr)）。"
+          notice = L(
+            "已清理 \(delJobs) 条历史任务（维护 \(delMaint) · 恢复 \(delRec)），剩余 \(rem) 条（\(sizeStr)）。",
+            "Pruned \(delJobs) jobs (maint \(delMaint) · recovery \(delRec)); \(rem) remaining (\(sizeStr)).",
+            lang: lang)
         }
         DispatchQueue.main.async {
           isPruningNow = false
@@ -938,12 +1251,15 @@ struct SettingsView: View {
       } catch let e as Problem {
         DispatchQueue.main.async {
           isPruningNow = false
-          error = "清理失败：\(e.message)"
+          error = L("清理失败：\(e.message)", "Prune failed: \(e.message)", lang: lang)
         }
       } catch {
         DispatchQueue.main.async {
           isPruningNow = false
-          self.error = "清理失败：\(error.localizedDescription)"
+          self.error = L(
+            "清理失败：\(error.localizedDescription)",
+            "Prune failed: \(error.localizedDescription)",
+            lang: lang)
         }
       }
     }
@@ -952,9 +1268,13 @@ struct SettingsView: View {
   private func save() {
     do {
       let trimmedLimit = maxRunningText.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard let parsedLimit = Int(trimmedLimit), Preferences.maxRunningRange.contains(parsedLimit) else {
+      guard let parsedLimit = Int(trimmedLimit), Preferences.maxRunningRange.contains(parsedLimit)
+      else {
         throw Problem(
-          "同时运行的会话上限需为 \(Preferences.maxRunningRange.lowerBound)–\(Preferences.maxRunningRange.upperBound) 之间的整数。")
+          t(
+            "同时运行的会话上限需为 \(Preferences.maxRunningRange.lowerBound)–\(Preferences.maxRunningRange.upperBound) 之间的整数。",
+            "Concurrent sessions must be an integer between \(Preferences.maxRunningRange.lowerBound) and \(Preferences.maxRunningRange.upperBound)."
+          ))
       }
       config.maxRunning = parsedLimit
       maxRunningText = String(parsedLimit)
@@ -967,7 +1287,9 @@ struct SettingsView: View {
       var approvalTouched = false
       if let originalRules, approval.ruleFieldsChanged(from: originalApproval) {
         guard try ApprovalRules.load() == originalRules else {
-          throw Problem("授权规则已由其他程序更改，请重新打开设置。")
+          throw Problem(
+            t("授权规则已由其他程序更改，请重新打开设置。", "Approval rules were modified externally. Please reopen Settings.")
+          )
         }
         var updated = originalRules
         approval.apply(to: &updated)

@@ -8,6 +8,10 @@ func ax(_ e: AX, _ name: String) -> CFTypeRef? {
   AXUIElementCopyAttributeValue(e, name as CFString, &v)
   return v
 }
+func asAXElement(_ ref: CFTypeRef?) -> AX? {
+  guard let ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
+  return (ref as! AX)
+}
 extension AXUIElement {
   var role: String { ax(self, "AXRole") as? String ?? "" }
   var id: String { ax(self, "AXIdentifier") as? String ?? "" }
@@ -177,7 +181,9 @@ struct Screen {
       }, "open_sidebar")
     var b: [String: AX] = [:]
     b["new"] = controls.first {
-      $0.role == "AXButton" && ["发起新对话", "New chat", "Start new chat"].contains($0.label)
+      $0.role == "AXButton" && isNewChatButtonLabel($0.label)
+    } ?? controls.first {
+      $0.role == "AXButton" && $0.id != "sidebar_toggle" && !$0.id.hasPrefix("sidebar.conversation.")
     }
     for row in outline.children {
       if let btn = row.children.first?.children.first, btn.id.hasPrefix("sidebar.conversation.") {
@@ -223,14 +229,51 @@ struct Screen {
   }
 }
 
-func modelName(_ s: String) -> String? {
-  let v = s.lowercased()
-  if v.hasPrefix("自动") || v.hasPrefix("auto") { return "auto" }
-  return ["hydrogen", "neon", "carbon"].first { v.contains($0) }
+let builtInModelNames = ["hydrogen", "neon", "carbon"]
+
+func isNewChatButtonLabel(_ label: String) -> Bool {
+  let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+  return [
+    "发起新对话", "發起新對話", "新对话", "新對話",
+    "New chat", "Start new chat",
+    "新しいチャット", "새 채팅", "Neuer Chat", "Nouveau chat", "Nuevo chat",
+  ].contains(trimmed)
+}
+
+func isThinkingSubmenuLabel(_ label: String) -> Bool {
+  let lower = label.lowercased()
+  return label.contains("思考等级") || label.contains("思考等級") || lower.contains("thinking")
+}
+
+func normalizeModelSlug(_ raw: String) -> String {
+  var v = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  for prefix in ["gemini ", "4 ", "3 "] {
+    if v.hasPrefix(prefix) {
+      v = String(v.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+  }
+  return v
+}
+
+func modelName(_ s: String, extraModels: [String] = []) -> String? {
+  let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard !trimmed.isEmpty, !isThinkingSubmenuLabel(trimmed) else { return nil }
+  let v = trimmed.lowercased()
+  if v.hasPrefix("自动") || v.hasPrefix("自動") || v.hasPrefix("auto") { return "auto" }
+  let candidates = extraModels.map(normalizeModelSlug).filter { !$0.isEmpty } + builtInModelNames
+  if let known = candidates.first(where: { v.contains($0) }) {
+    return known
+  }
+  // Fallback for future/custom Gemini models not yet in the built-in list.
+  let slug = normalizeModelSlug(trimmed)
+  guard !slug.isEmpty, slug.count <= 64 else { return nil }
+  return slug
 }
 func levelName(_ s: String) -> String? {
-  for (name, cn) in [("low", "低"), ("medium", "中"), ("high", "高")] {
-    if s.hasPrefix(cn) || s.lowercased().hasPrefix(name) { return name }
+  let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+  let lower = trimmed.lowercased()
+  for (name, cns) in [("low", ["低"]), ("medium", ["中"]), ("high", ["高"])] {
+    if cns.contains(where: { trimmed.hasPrefix($0) }) || lower.hasPrefix(name) { return name }
   }
   return nil
 }
@@ -238,8 +281,9 @@ func choices(_ btn: AX) -> [AX] {
   btn.children.filter { $0.role == "AXPopover" }.flatMap { $0.children }.flatMap { $0.children }
     .filter { $0.role == "AXButton" }
 }
-func selectModel(_ s: Screen, _ model: String, _ level: String?) throws {
+func selectModel(_ s: Screen, _ model: String, _ level: String?, extraModels: [String] = []) throws {
   let selector = try need(s.selector, "model_picker_missing")
+  let wanted = normalizeModelSlug(model)
   func models() throws -> [AX] {
     selector.press()
     return try until(2, "model_menu_missing") {
@@ -247,24 +291,28 @@ func selectModel(_ s: Screen, _ model: String, _ level: String?) throws {
       return m.isEmpty ? nil : m
     }
   }
-  if modelName(selector.label) != model {
+  if modelName(selector.label, extraModels: extraModels) != wanted {
     let options = try models()
-    guard let option = options.first(where: { modelName($0.label) == model }) else {
+    guard let option = options.first(where: {
+      modelName($0.label, extraModels: extraModels) == wanted
+        || normalizeModelSlug($0.label) == wanted
+        || $0.label.lowercased().contains(wanted)
+    }) else {
       options.first { $0.selected }?.press()
       throw Problem("model_unavailable")
     }
     option.press()
     try until(3, "model_not_applied") {
-      modelName(selector.label) == model && selector.children.isEmpty ? true : nil
+      let current = modelName(selector.label, extraModels: extraModels)
+      return (current == wanted || selector.label.lowercased().contains(wanted))
+        && selector.children.isEmpty ? true : nil
     }
   }
   if let level {
     for pass in 0...1 {
       let options = try models()
       guard
-        let sub = options.first(where: {
-          $0.label.contains("思考等级") || $0.label.lowercased().contains("thinking")
-        })
+        let sub = options.first(where: { isThinkingSubmenuLabel($0.label) })
       else {
         options.first { $0.selected }?.press()
         throw Problem("thinking_unavailable")
@@ -287,10 +335,17 @@ func selectModel(_ s: Screen, _ model: String, _ level: String?) throws {
   }
 }
 func folderButton(_ s: Screen) -> AX? {
-  s.controls.first { $0.role == "AXButton" && ["文件夹", "Folder", "Folders"].contains($0.label) }
+  s.controls.first {
+    $0.role == "AXButton"
+      && ["文件夹", "資料夾", "Folder", "Folders", "フォルダ", "폴더", "Ordner", "Dossier", "Carpeta"]
+        .contains($0.label)
+  }
+}
+func isRemoveSelectionLabel(_ label: String) -> Bool {
+  ["移除", "Remove", "移除此选择", "移除此選擇", "Remove selection", "削除", "제거"].contains(label)
 }
 func containsSelection(_ s: Screen) -> Bool {
-  s.controls.contains { ["移除", "Remove", "移除此选择", "Remove selection"].contains($0.label) }
+  s.controls.contains { isRemoveSelectionLabel($0.label) }
 }
 func connectedFolderPath(_ item: String) -> String? {
   guard item == "~" || item.hasPrefix("~/") || item.hasPrefix("/") else { return nil }
@@ -311,7 +366,11 @@ func attach(_ app: AX, _ s: Screen, _ path: String) throws {
   }
   guard matches.count == 1 else {
     AXUIElementPerformAction(menu, "AXCancel" as CFString)
-    throw Problem("folder_not_connected: Task → 文件夹 → 添加新文件夹，首次授权后移除草稿中的选择，再重试")
+    throw Problem(
+      L(
+        "folder_not_connected: Task → 文件夹 → 添加新文件夹，首次授权后移除草稿中的选择，再重试",
+        "folder_not_connected: In Gemini (Task → Folder → Add new folder), authorize the directory once, remove the draft chip, then retry"
+      ))
   }
   matches[0].press()
   AXUIElementPerformAction(menu, "AXCancel" as CFString)
@@ -333,9 +392,9 @@ func select(_ app: AX, _ target: String, from s: Screen, leavingRunning: Bool = 
     if target == "new" && containsSelection(s) {
       try s.idle(leavingRunning: leavingRunning)
       try require(canDrive(app), "user_interacting")
-      guard let remove = s.controls.first(where: {
-        ["移除", "Remove", "移除此选择", "Remove selection"].contains($0.label)
-      }) else { throw Problem("attachment_remove_unavailable") }
+      guard let remove = s.controls.first(where: { isRemoveSelectionLabel($0.label) }) else {
+        throw Problem("attachment_remove_unavailable")
+      }
       remove.press(0.35)
       return try until(4, "attachment_remove_failed") {
         guard let clean = try? Screen(app), clean.current == "new", !containsSelection(clean)
@@ -379,7 +438,8 @@ func matchesPrompt(_ nodes: [AX], _ prompt: String) -> Bool {
 
 func isTableCopyButton(_ label: String) -> Bool {
   let lower = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-  return lower == "复制表格" || lower == "copy table" || lower.contains("表格") || lower.contains("table")
+  return lower == "复制表格" || lower == "複製表格" || lower == "copy table"
+    || lower.contains("表格") || lower.contains("table") || lower.contains("テーブル")
 }
 
 func isResponseCopyButton(id: String, label: String) -> Bool {
@@ -623,6 +683,7 @@ func ensureIdleScreen(
 
 func dispatchTurn(
   _ r: Request, _ app: AX, _ start: Screen, leavingRunning: Bool = false,
+  extraModels: [String] = [],
   recentWorkerPrompts: [String] = [],
   sending: () throws -> Void
 ) throws
@@ -633,7 +694,7 @@ func dispatchTurn(
   let readyStart = try ensureIdleScreen(
     app, start, leavingRunning: leavingRunning, recentWorkerPrompts: recentWorkerPrompts)
   let mode = try need(r.mode, "mode_required")
-  let model = try need(r.model, "model_required")
+  let model = normalizeModelSlug(try need(r.model, "model_required"))
   let dest = r.conversation ?? "new"
   var s = try select(app, dest, from: readyStart, leavingRunning: leavingRunning)
   s = try ensureIdleScreen(app, s, recentWorkerPrompts: recentWorkerPrompts)
@@ -655,7 +716,7 @@ func dispatchTurn(
     }
     s = try ensureIdleScreen(app, s, recentWorkerPrompts: recentWorkerPrompts)
     try require(!containsSelection(s), "existing_attachment")
-    try selectModel(s, model, r.thinking)
+    try selectModel(s, model, r.thinking, extraModels: extraModels)
     if let folder = r.folder {
       let live = try Screen(app)
       try require(
@@ -677,7 +738,10 @@ func dispatchTurn(
   }
   func validate(_ screen: Screen) throws {
     try require(screen.current == dest && (dest != "new" || screen.mode == mode), "context_changed")
-    try require(modelName(screen.selector?.label ?? "") == model, "model_changed")
+    let currentLabel = screen.selector?.label ?? ""
+    let currentModel = modelName(currentLabel, extraModels: extraModels)
+    try require(
+      currentModel == model || currentLabel.lowercased().contains(model), "model_changed")
     if let f = r.folder {
       try require(hasFolder(screen, f), "folder_changed")
     } else {
@@ -783,8 +847,12 @@ func isGeminiServerErrorReply(_ text: String) -> Bool {
     "出了点问题。请稍后重试。",
     "出了点问题，请稍后重试。",
     "出了点问题。",
+    "出了點問題。請稍後重試。",
+    "出了點問題，請稍後重試。",
+    "出了點問題。",
     "发生错误。请稍后重试。",
     "发生错误，请稍后重试。",
+    "發生錯誤。請稍後重試。",
     "something went wrong. please try again later.",
     "something went wrong. please try again.",
     "something went wrong.",
@@ -830,9 +898,7 @@ func clearExactWorkerDraft(
     }) ?? false
   guard cleared else { return false }
   if removeAttachment, let cur = try? Screen(app), containsSelection(cur),
-    let remove = cur.controls.first(where: {
-      ["移除", "Remove", "移除此选择", "Remove selection"].contains($0.label)
-    })
+    let remove = cur.controls.first(where: { isRemoveSelectionLabel($0.label) })
   {
     remove.press(0.35)
     _ = try? until(3, "attachment_remove_failed") {
@@ -925,18 +991,14 @@ func clearComposer(_ app: AX) throws -> ClearReport {
   }
   for _ in 0..<5 {
     guard containsSelection(s) else { break }
-    guard let remove = s.controls.first(where: {
-      ["移除", "Remove", "移除此选择", "Remove selection"].contains($0.label)
-    }) else { throw Problem("attachment_remove_unavailable") }
-    let beforeCount = s.controls.filter {
-      ["移除", "Remove", "移除此选择", "Remove selection"].contains($0.label)
-    }.count
+    guard let remove = s.controls.first(where: { isRemoveSelectionLabel($0.label) }) else {
+      throw Problem("attachment_remove_unavailable")
+    }
+    let beforeCount = s.controls.filter { isRemoveSelectionLabel($0.label) }.count
     remove.press(0.35)
     s = try until(4, "attachment_remove_failed") {
       guard let live = try? Screen(app) else { return nil }
-      let afterCount = live.controls.filter {
-        ["移除", "Remove", "移除此选择", "Remove selection"].contains($0.label)
-      }.count
+      let afterCount = live.controls.filter { isRemoveSelectionLabel($0.label) }.count
       return afterCount < beforeCount ? live : nil
     }
     report.removedAttachments += 1
@@ -992,25 +1054,31 @@ private func parsePercentUsed(_ line: String) -> Int? {
   let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
   guard trimmed.contains("%") else { return nil }
   let lower = trimmed.lowercased()
-  guard trimmed.hasPrefix("已使用") || lower.hasSuffix("used") else { return nil }
+  guard trimmed.hasPrefix("已使用") || trimmed.hasPrefix("已用") || lower.hasSuffix("used")
+    || lower.contains("% used")
+  else { return nil }
   guard let n = extractFirstInt(trimmed), (0...100).contains(n) else { return nil }
   return n
 }
 
 private func isResetLine(_ line: String) -> Bool {
   let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-  return trimmed.hasPrefix("重置时间") || trimmed.lowercased().hasPrefix("resets")
+  return trimmed.hasPrefix("重置时间") || trimmed.hasPrefix("重設時間")
+    || trimmed.lowercased().hasPrefix("resets")
 }
 
 private func isUpdatedLine(_ line: String) -> Bool {
   let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-  return trimmed.hasPrefix("更新时间") || trimmed.lowercased().hasPrefix("updated")
+  return trimmed.hasPrefix("更新时间") || trimmed.hasPrefix("更新時間")
+    || trimmed.lowercased().hasPrefix("updated")
 }
 
 private func parseCreditsRemaining(_ line: String) -> Int? {
   let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
   let lower = trimmed.lowercased()
-  guard trimmed.hasPrefix("剩余点数") || lower.contains("credits remaining") else { return nil }
+  guard trimmed.hasPrefix("剩余点数") || trimmed.hasPrefix("剩餘點數")
+    || lower.contains("credits remaining")
+  else { return nil }
   return extractFirstInt(trimmed)
 }
 
@@ -1018,13 +1086,15 @@ func parseUsageSnapshot(
   texts: [String],
   mode: String,
   intervalSeconds: Int,
-  nowDate: Date = Date()
+  nowDate: Date = Date(),
+  language: AppLanguage? = nil
 ) throws -> UsageSnapshot {
   let cleaned = texts
     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
     .filter { !$0.isEmpty }
   if cleaned.contains(where: {
-    $0.contains("无法加载使用情况信息") || $0.lowercased().contains("unable to load usage information")
+    $0.contains("无法加载使用情况信息") || $0.contains("無法載入使用情況資訊")
+      || $0.lowercased().contains("unable to load usage information")
   }) {
     throw Problem("usage_load_failed")
   }
@@ -1040,7 +1110,7 @@ func parseUsageSnapshot(
     } else if creditsRemaining == nil, let credits = parseCreditsRemaining(line) {
       creditsRemaining = credits
     } else if let pct = parsePercentUsed(line) {
-      var label = "用量"
+      var label = L("用量", "Usage", lang: language)
       if i > 0 {
         let prev = cleaned[i - 1]
         if !isUpdatedLine(prev) && !isResetLine(prev) && parsePercentUsed(prev) == nil && prev.count <= 40 {
@@ -1070,14 +1140,14 @@ func parseUsageSnapshot(
   for item in items {
     let shortName: String
     switch item.window {
-    case "5h": shortName = "当前(5h)"
-    case "weekly": shortName = "每周"
+    case "5h": shortName = L("当前(5h)", "Current(5h)", lang: language)
+    case "weekly": shortName = L("每周", "Weekly", lang: language)
     default: shortName = item.label
     }
     summaryParts.append("\(shortName) \(item.percent_used)%")
   }
   if let credits = creditsRemaining, credits > 0 || summaryParts.isEmpty {
-    summaryParts.append("点数 \(credits)")
+    summaryParts.append(L("点数 \(credits)", "Credits \(credits)", lang: language))
   }
   let iso = ISO8601DateFormatter()
   iso.formatOptions = [.withInternetDateTime]
@@ -1096,9 +1166,9 @@ func parseUsageSnapshot(
 }
 
 let geminiSettingsTitles: Set<String> = [
-  "设置", "Settings", "常规", "General", "用量限额", "Usage limits",
-  "外观", "Appearance", "权限", "Permissions", "快捷键", "Shortcuts",
-  "通知", "Notifications", "关于", "About", "关联的应用", "Connected Apps",
+  "设置", "設定", "Settings", "常规", "一般", "General", "用量限额", "用量限額", "Usage limits",
+  "外观", "外觀", "Appearance", "权限", "權限", "Permissions", "快捷键", "快速鍵", "Shortcuts",
+  "通知", "Notifications", "关于", "關於", "About", "关联的应用", "Connected Apps",
   "关联的文件夹", "Connected Folders", "扩展程序", "Extensions",
   "个性化", "个性化智能服务", "Personalization", "浏览器", "Browser",
   "调试", "Debug", "任务", "Tasks", "Speak to Window",
@@ -1114,7 +1184,7 @@ func isGeminiSettingsWindowDescriptor(title: String, id: String, hasSettingsMark
 
 func isUsageReloadButton(help: String, description: String, title: String) -> Bool {
   let labels = [help, description, title].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-  return labels.contains(where: { ["重新加载", "Reload", "Refresh", "刷新"].contains($0) })
+  return labels.contains(where: { ["重新加载", "重新載入", "Reload", "Refresh", "刷新", "再読み込み"].contains($0) })
 }
 
 private func isGeminiSettingsWindow(_ w: AX) -> Bool {
@@ -1163,7 +1233,7 @@ private func findUsageTabRow(_ sw: AX) -> AX? {
       ax(node, "AXDescription") as? String ?? "",
       ax(node, "AXValue") as? String ?? "",
     ]
-    if candidates.contains(where: { $0 == "用量限额" || $0 == "Usage limits" }) {
+    if candidates.contains(where: { ["用量限额", "用量限額", "Usage limits"].contains($0) }) {
       var cur: AX? = node
       for _ in 0..<4 {
         guard let elem = cur else { break }
@@ -1171,7 +1241,7 @@ private func findUsageTabRow(_ sw: AX) -> AX? {
         if r == "AXRow" || r == "AXButton" || r == "AXRadioButton" {
           return elem
         }
-        cur = ax(elem, "AXParent").map { $0 as! AX }
+        cur = asAXElement(ax(elem, "AXParent"))
       }
       return node
     }
@@ -1206,14 +1276,13 @@ func readUsageLimits(_ app: AX, mode: String, intervalSeconds: Int) throws -> Us
   try require(canDrive(app), "user_interacting")
   let beforeMain = geminiMainWindows(app)
   if findGeminiSettingsWindow(app, excluding: beforeMain) == nil {
-    let mbRef = try need(ax(app, "AXMenuBar"), "menu_bar_missing")
-    let mb = mbRef as! AX
+    let mb = try need(asAXElement(ax(app, "AXMenuBar")), "menu_bar_missing")
     var settingsItem: AX?
     outer: for top in mb.children {
       for menu in top.children {
         for mi in menu.children {
           let t = ax(mi, "AXTitle") as? String ?? ""
-          if t == "设置…" || t == "Settings…" || t == "Settings..." {
+          if ["设置…", "設定…", "Settings…", "Settings...", "Preferences…"].contains(t) {
             settingsItem = mi
             break outer
           }
@@ -1230,7 +1299,7 @@ func readUsageLimits(_ app: AX, mode: String, intervalSeconds: Int) throws -> Us
     findGeminiSettingsWindow(app, excluding: beforeMain),
     "settings_window_missing")
   let currentTitle = ax(sw, "AXTitle") as? String ?? ""
-  if currentTitle != "用量限额" && currentTitle != "Usage limits" {
+  if !["用量限额", "用量限額", "Usage limits"].contains(currentTitle) {
     let tab = try until(3, "usage_tab_missing") { findUsageTabRow(sw) }
     tab.press(1.0)
     if tab.role == "AXRow" {
@@ -1239,7 +1308,7 @@ func readUsageLimits(_ app: AX, mode: String, intervalSeconds: Int) throws -> Us
     let _: Bool = try until(3, "usage_tab_switch_timeout") {
       guard let live = findGeminiSettingsWindow(app, excluding: beforeMain) else { return nil }
       let t = ax(live, "AXTitle") as? String ?? ""
-      return (t == "用量限额" || t == "Usage limits") ? true : nil
+      return ["用量限额", "用量限額", "Usage limits"].contains(t) ? true : nil
     }
   }
 

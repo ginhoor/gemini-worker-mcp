@@ -23,7 +23,9 @@ If you subscribe to **Antigravity** / **Gemini** and spend most of your coding t
 
 ## Key Features
 
-- **Single Native macOS App (Zero Python / Zero External Runtime)**: The menu-bar queue scheduler, Accessibility runner, CLI, and standard 9-tool **stdio MCP Server** (`health_check`, `submit`, `followup`, `status`, `result_by_id`, `recover_answer`, `cancel_job`, `clear_blocker`, `usage_limits`) all live inside `/Applications/Gemini Worker.app`.
+- **Single Native macOS App (Zero Python / Zero External Runtime)**: The menu-bar queue scheduler, Accessibility runner, CLI, and standard 10-tool **stdio MCP Server** (`health_check`, `submit`, `followup`, `status`, `result_by_id`, `recover_answer`, `cancel_job`, `clear_blocker`, `usage_limits`, `list_jobs`, complete with MCP Tool Annotations and `notifications/cancelled` support) all live inside `/Applications/Gemini Worker.app`.
+- **Bilingual i18n (`en` / `zh-Hans`) & Dynamic Custom Models**: Native UI, status hints, usage summaries, and Task `projectPrompt` context adapt automatically to English or Chinese (or follow explicit `"language": "auto" | "en" | "zh"`). Configure future or renamed Gemini models via `custom_models` in Settings or `settings.json` without rebuilding.
+- **Built-In Diagnostics & Safe Defaults**: Run `gemini-worker doctor [--ax]` for redacted environment & AX troubleshooting reports; high-risk `# gemini-worker:run` local script execution is **off by default** (explicit opt-in, process-group isolated, decoupled from command-card Allow All). See [SECURITY.md](SECURITY.md) for the full threat model.
 - **True Multi-Conversation Concurrency (Default 5, Adjustable 1–50)**: Configure `max_running` from `1` to `50` (default `5`) via direct numeric input or up/down stepper in the native Settings window. Run multiple Gemini conversations in parallel by passing disjoint existing subdirectories in `project` (e.g., `src/vm`, `src/gfx`, `src/platform`); identical or parent/child paths serialize automatically with explicit `wait_reason: "project_overlap"`.
 - **Activity-Based Stall Timeout (No Total Wall-Clock Cap)**: Tracks live response fingerprints (ignoring local ticking timers) so active long engineering tasks (60–90+ min) run to completion uninterrupted, while genuinely stalled turns auto-stop after `timeout` seconds of zero progress (default 600s = 10 min) and clean up any bounced-back draft.
 - **Lossless Markdown Collection**: Prefers the official **Copy response** button (with full clipboard snapshot & restore) so long outputs, code blocks, and tables come back intact.
@@ -152,6 +154,7 @@ The canonical MCP server name is **`gemini_worker`**, served directly by the app
 WORKER="/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker"
 
 "$WORKER" health
+"$WORKER" doctor [--ax]
 "$WORKER" submit --mode chat --model carbon --thinking high --prompt "Compare two caching architectures"
 "$WORKER" submit --mode task --model carbon --project "$PWD" --prompt "Read-only architecture review"
 "$WORKER" watch <JOB_ID_1> [JOB_ID_2 ...]
@@ -159,13 +162,13 @@ WORKER="/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker"
 "$WORKER" usage [--refresh]
 "$WORKER" history [--limit 20] [--state done] [--stats]
 "$WORKER" prune [--days 30] [--keep 1000] [--dry-run] [--vacuum]
-"$WORKER" sync-skills
+"$WORKER" sync-skills [--target DIR]
 "$WORKER" install-cli
 ```
 
 Runtime data (`settings.json`, `queue.sqlite`, `rules.json`, `ready.json`, `usage.json`) is stored in `~/Library/Application Support/Gemini Worker/` (auto-migrated from legacy `Gemini Desktop Worker` on upgrade).
 
-See [README.md](README.md) and [skills/gemini-worker/SKILL.md](skills/gemini-worker/SKILL.md) for full CLI usage, multi-track parallel workflows, DSH adapter configuration, and zero-token `watch` integration.
+See [README.md](README.md), [CHANGELOG.md](CHANGELOG.md), [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [skills/gemini-worker/SKILL.md](skills/gemini-worker/SKILL.md) for full CLI usage, multi-track parallel workflows, SwiftPM development (`swift test -Xswiftc -warnings-as-errors`), Homebrew Cask template (`packaging/homebrew/gemini-worker.rb`), and zero-token `watch` integration.
 
 ## Acknowledgements & License
 

@@ -28,7 +28,9 @@
 
 ## 核心特性
 
-- **纯原生单 App，零 Python / 零依赖**：菜单栏队列调度器、辅助功能执行器、CLI 命令行与标准 **stdio MCP Server**（`health_check`、`submit`、`followup`、`status`、`result_by_id`、`recover_answer`、`cancel_job`、`clear_blocker`、`usage_limits` 9 个工具）全部集成在单个 `Gemini Worker.app` 二进制内；拖进 `/Applications` 即可接入 **Codex、Antigravity (AGY)、Claude Code、Cursor、DSH** 及任意 stdio MCP 客户端。
+- **纯原生单 App，零 Python / 零依赖**：菜单栏队列调度器、辅助功能执行器、CLI 命令行与标准 **stdio MCP Server**（`health_check`、`submit`、`followup`、`status`、`result_by_id`、`recover_answer`、`cancel_job`、`clear_blocker`、`usage_limits`、`list_jobs` 共 10 个工具，完整支持 MCP Tool Annotations 与 `notifications/cancelled` 取消）全部集成在单个 `Gemini Worker.app` 二进制内；拖进 `/Applications` 即可接入 **Codex、Antigravity (AGY)、Claude Code、Cursor、Windsurf、Zed、OpenCode、DSH** 及任意 stdio MCP 客户端。
+- **中英双语界面与智能语言上下文**：原生菜单栏、设置界面、状态提示与 Task `projectPrompt` 上下文均支持中文 / English 自适应（默认 `language: "auto"` 按系统语言及提问语言匹配，也可在设置中手动切换），不再向英文仓库任务强行拼接中文前缀。
+- **自定义模型与多语言 AX 容错**：内置 `hydrogen` / `neon` / `carbon`（Chat 支持 `auto`），同时支持在「设置 → 模型与任务」或 `settings.json` 的 `custom_models` 填入未来新增或重命名的模型关键词，无需重新编译。
 - **Chat / Task 双模式 + 固定主目录工作起点**：
   - `chat`：纯讨论与方案评估，支持 `thinking` 思考档位（`low` / `medium` / `high`）；
   - `task`：关联本地目录读写代码；默认 `fixed_home` 关联用户主目录 `$HOME`，每次派单用 `project` 指定工作起点，既支持跨同级项目读取，又能隔离并发边界。
@@ -43,7 +45,8 @@
   - 自动识别「`出了点问题。请稍后重试。`」等通用服务端报错，避免假 `done`；
   - 支持**空闲自动重启高内存 Gemini 客户端**（默认 3 GB 阈值，可在设置窗调整或关闭；仅在队列空闲、无草稿且不在最前台时触发，重启后自动重连且不丢云端对话），配合 AX 防抖与渐进扫描大幅降低长跑卡顿；
   - **SQLite WAL 持久化队列 + 自动保留清理**：启用 `WAL` 并发模式避免多 MCP 进程写锁冲突；默认保留 **30 天内且最多 1000 条**已结束任务（`done` / `error` / `canceled`），每 6 小时队列空闲时自动清理（进行中与 `unconfirmed` 记录永不自动删除），支持在「设置 → 后台运行」图形界面自定义保留天数/条数或一键立即清理，也支持 `history` / `prune` 命令行审计与压缩；
-  - 内置可选审批规则引擎与原生 SwiftUI 设置窗口（部分 macOS Accessibility 自动化与审批规则代码直接借鉴/改编并致敬 MIT 开源项目 [`vorojar/gemini-ax`](https://github.com/vorojar/gemini-ax)）。
+  - **安全默认项与审批引擎**：高风险的 `# gemini-worker:run` 本机脚本执行**默认关闭**（需在设置中显式开启，且与「全部自动允许」独立解耦；运行时使用独立进程组并在超时时清理整个子进程树）；内置可选审批规则引擎与原生 SwiftUI 设置窗口（部分 macOS Accessibility 自动化与审批规则代码直接借鉴/改编并致敬 MIT 开源项目 [`vorojar/gemini-ax`](https://github.com/vorojar/gemini-ax)）。
+  - **一键诊断与统一日志**：新增 `gemini-worker doctor [--ax]` 输出脱敏环境与 AX 结构诊断报告（方便自助排障与提 Issue），运行日志统一输出至 `os.Logger` 与轮转文件 `~/Library/Logs/Gemini Worker/worker.log`。
 
 ---
 
@@ -242,19 +245,20 @@ bash scripts/install-app.sh
 
 ## CLI 与 MCP 工具一览
 
-### MCP 工具（9 个）
+### MCP 工具（10 个，含 MCP Tool Annotations）
 
 | 工具 | 作用 |
 | --- | --- |
 | `health_check` | 查看 Worker 状态、运行/排队数、并发上限、队列预览（含 `wait_reason` / `idle_s`）与最近额度摘要 |
-| `submit` | 提交 `chat` 或 `task` 任务，支持 `model`、`thinking`、`project`、`timeout`（无进展超时，默认 600s）、`request_id` 去重 |
+| `submit` | 提交 `chat` 或 `task` 任务，支持 `model`（含 `custom_models`）、`thinking`、`project`、`timeout`（无进展超时，默认 600s）、`request_id` 去重 |
 | `followup` | 在已完成任务的同一 Gemini 会话内继续追问，继承原模型与目录上下文，返回新 `job_id` |
 | `status` | 轻量查询任务状态，不拉取正文；运行中返回 `idle_s`，排队中返回 `wait_reason` / `blocked_by_job_id` |
-| `result_by_id` | 回收结果（可等待 `0`–`45` 秒）；遇到 UI 阻塞 2 秒内快速短路返回 `blocked_reason` |
+| `result_by_id` | 回收结果（可等待 `0`–`45` 秒，支持 `notifications/cancelled` 立即取消）；遇到 UI 阻塞 2 秒内快速短路返回 `blocked_reason` |
 | `recover_answer` | 只读补取 `unconfirmed` 或已完成的回复（默认 `allow_switch=True` 自动切过去复制并切回，绝不重发） |
 | `cancel_job` | 取消排队任务或请求停止运行中任务（自动清理退回输入框的本任务原草稿） |
 | `clear_blocker` | 仅在用户明确确认后（`confirm_clear=True`）远程清空未发送草稿/附件/菜单或还原最小化 |
 | `usage_limits` | 读取 5 小时/每周限额与重置时间缓存（`refresh=True` 立即原地刷新） |
+| `list_jobs` | 只读列出最近任务历史与队列状态/错误统计（适合跨会话找回 `job_id`） |
 
 ### CLI 常用命令
 
@@ -264,6 +268,7 @@ bash scripts/install-app.sh
 WORKER="/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker"
 
 "$WORKER" health
+"$WORKER" doctor [--ax]                         # 一键输出脱敏环境、权限、SQLite 与 AX 诊断报告
 "$WORKER" submit --mode chat --model carbon --thinking high --prompt '比较两种调度策略的优缺点'
 "$WORKER" submit --mode task --model carbon --project "$PWD" --prompt '只读分析目录结构，不修改文件'
 "$WORKER" status <JOB_ID>
@@ -276,7 +281,7 @@ WORKER="/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker"
 "$WORKER" usage [--refresh]
 "$WORKER" history [--limit 20] [--state done] [--stats]  # 查看历史任务记录、状态/错误统计与队列库体积
 "$WORKER" prune [--days 30] [--keep 1000] [--dry-run] [--vacuum]  # 手动清理过期历史记录并可选压缩数据库
-"$WORKER" sync-skills                           # 将内置 SKILL.md 同步到本机已存在的 Agent 客户端
+"$WORKER" sync-skills [--target DIR]            # 将内置 SKILL.md 同步到本机已存在的 Agent 客户端或自定义目录
 "$WORKER" install-cli                           # 创建 ~/.local/bin/gemini-worker 快捷软链
 ```
 
@@ -297,8 +302,11 @@ WORKER="/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker"
 
 ## 本地自检与开发测试
 
+仓库提供标准 SwiftPM [`Package.swift`](Package.swift)（可直接用 Xcode 或 VS Code SourceKit-LSP 打开开发），以及完整单测与端到端回归测试（详见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [SECURITY.md](SECURITY.md)）：
+
 ```sh
 sh -n scripts/build.sh scripts/install-app.sh scripts/package-release.sh
+swift test -Xswiftc -warnings-as-errors
 bash scripts/build.sh --check-only --universal
 node --test adapters/dsh/test_dsh_project.mjs
 python3 -B -m unittest discover -s tests -p 'test_worker.py' -v

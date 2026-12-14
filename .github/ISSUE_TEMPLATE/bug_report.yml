@@ -1,0 +1,40 @@
+name: Bug Report
+description: Report a bug, Accessibility issue, or MCP protocol problem
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please run `"/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker" doctor --ax` (which outputs a redacted diagnostic report without conversation text) and paste it below.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear summary of the issue and expected behavior.
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Environment
+      placeholder: "macOS 15.x (arm64), Gemini Worker v3.1.0, Gemini.app x.y.z, System Language: en / zh-Hans"
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `gemini-worker doctor --ax`
+      description: Redacted diagnostic JSON (please double-check no private paths remain before submitting).
+      render: json
+    validations:
+      required: false
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true

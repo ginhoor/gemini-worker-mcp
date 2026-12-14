@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-macos:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check shell scripts syntax
+        run: sh -n scripts/build.sh scripts/install-app.sh scripts/package-release.sh
+
+      - name: Verify single VERSION source consistency
+        run: |
+          ver=$(tr -d ' \t\r\n' < VERSION)
+          swift_ver=$(awk -F'"' '/^let workerAppVersion = / {print $2; exit}' App/L10n.swift)
+          test -n "$ver"
+          test "$ver" = "$swift_ver"
+
+      - name: Run SwiftPM unit tests (warnings as errors)
+        run: swift test -Xswiftc -warnings-as-errors
+
+      - name: Verify Universal 2 macOS .app build
+        run: bash scripts/build.sh --check-only --universal
+
+      - name: Run DSH adapter unit tests
+        run: node --test adapters/dsh/test_dsh_project.mjs
+
+      - name: Run end-to-end CLI & stdio MCP integration tests
+        run: python3 -B -m unittest discover -s tests -p 'test_worker.py' -v
