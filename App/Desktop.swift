@@ -156,6 +156,99 @@ func restartGeminiAppGracefully() -> Bool {
   }
   return false
 }
+struct ComposerTreeNode {
+  let role: String
+  let children: [ComposerTreeNode]
+}
+
+enum ComposerLocation: Equatable {
+  case direct(textAreaScrollIndex: Int)
+  case nested(panelIndex: Int, textAreaScrollIndex: Int)
+}
+
+func findComposerLocation(inRightPaneChildren children: [ComposerTreeNode]) -> ComposerLocation? {
+  func directTextAreaScrollIndices(in nodes: [ComposerTreeNode]) -> [Int] {
+    nodes.enumerated().compactMap { idx, node in
+      guard node.role == "AXScrollArea", node.children.first?.role == "AXTextArea" else {
+        return nil
+      }
+      return idx
+    }
+  }
+
+  let direct = directTextAreaScrollIndices(in: children)
+  if direct.count == 1 {
+    return .direct(textAreaScrollIndex: direct[0])
+  }
+  if direct.count > 1 {
+    return nil
+  }
+
+  // Start page (with or without a top banner such as a system-settings notice):
+  // locate the unique immediate AXScrollArea / AXGroup child owning AXScrollArea -> AXTextArea.
+  var nestedMatches: [ComposerLocation] = []
+  for (panelIdx, child) in children.enumerated()
+  where child.role == "AXScrollArea" || child.role == "AXGroup" {
+    let nested = directTextAreaScrollIndices(in: child.children)
+    if nested.count == 1 {
+      nestedMatches.append(.nested(panelIndex: panelIdx, textAreaScrollIndex: nested[0]))
+    } else if nested.count > 1 {
+      return nil
+    }
+  }
+  guard nestedMatches.count == 1 else { return nil }
+  return nestedMatches[0]
+}
+
+private func axFirstChild(_ element: AX) -> AX? {
+  var count = 0
+  let attr = kAXChildrenAttribute as CFString
+  if AXUIElementGetAttributeValueCount(element, attr, &count) == .success {
+    guard count > 0 else { return nil }
+    var result: CFArray?
+    if AXUIElementCopyAttributeValues(element, attr, 0, 1, &result) == .success,
+      let first = (result as? [AX])?.first
+    {
+      return first
+    }
+  }
+  return element.children.first
+}
+
+private func resolveComposerPanel(in right: AX) -> (panel: AX, box: AX)? {
+  let rightChildren = right.children
+  var directMatches: [AX] = []
+  for child in rightChildren where child.role == "AXScrollArea" {
+    if let first = axFirstChild(child), first.role == "AXTextArea" {
+      directMatches.append(first)
+    }
+  }
+  if directMatches.count == 1 {
+    return (right, directMatches[0])
+  }
+  if directMatches.count > 1 {
+    return nil
+  }
+
+  // Fallback for start page (including when Gemini displays a top notice/permission banner).
+  var nestedMatches: [(panel: AX, box: AX)] = []
+  for child in rightChildren where child.role == "AXScrollArea" || child.role == "AXGroup" {
+    var areas: [AX] = []
+    for grand in child.children where grand.role == "AXScrollArea" {
+      if let first = axFirstChild(grand), first.role == "AXTextArea" {
+        areas.append(first)
+      }
+    }
+    if areas.count == 1 {
+      nestedMatches.append((child, areas[0]))
+    } else if areas.count > 1 {
+      return nil
+    }
+  }
+  guard nestedMatches.count == 1 else { return nil }
+  return nestedMatches[0]
+}
+
 struct Screen {
   let pane: AX, composer: AX, box: AX
   let buttons: [String: AX], current: String
@@ -194,12 +287,11 @@ struct Screen {
     try require(selected.count == 1, "ambiguous_selection")
     current = selected.first!.key
     buttons = b
-    let panel = right.children.count == 1 ? (right.children.first ?? right) : right
-    let areas = panel.children.filter { $0.role == "AXScrollArea" }.compactMap { $0.children.first }
-      .filter { $0.role == "AXTextArea" }
-    try require(areas.count == 1, "composer_not_ready")
-    box = areas[0]
-    composer = panel
+    guard let resolved = resolveComposerPanel(in: right) else {
+      throw Problem("composer_not_ready")
+    }
+    box = resolved.box
+    composer = resolved.panel
     pane = right
   }
   var controls: [AX] { composer.children }
