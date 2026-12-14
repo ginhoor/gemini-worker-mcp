@@ -22,12 +22,28 @@ If you subscribe to **Antigravity** / **Gemini** and spend most of your coding t
 ## Key Features
 
 - **9 Standard stdio MCP Tools**: `health_check`, `submit`, `followup`, `status`, `result_by_id`, `recover_answer`, `cancel_job`, `clear_blocker`, `usage_limits`.
-- **True Multi-Conversation Concurrency**: Run up to 5 concurrent Gemini conversations at once by passing disjoint existing subdirectories in `project` (e.g., `src/vm`, `src/gfx`, `src/platform`); identical or parent/child paths serialize automatically with explicit `wait_reason: "project_overlap"`.
+- **True Multi-Conversation Concurrency (Default 5, Adjustable 1–50)**: Configure `max_running` from `1` to `50` (default `5`) via direct numeric input or up/down stepper in the native Settings window. Run multiple Gemini conversations in parallel by passing disjoint existing subdirectories in `project` (e.g., `src/vm`, `src/gfx`, `src/platform`); identical or parent/child paths serialize automatically with explicit `wait_reason: "project_overlap"`.
 - **Activity-Based Stall Timeout (No Total Wall-Clock Cap)**: Tracks live response fingerprints (ignoring local ticking timers) so active long engineering tasks (60–90+ min) run to completion uninterrupted, while genuinely stalled turns auto-stop after `timeout` seconds of zero progress (default 600s = 10 min) and clean up any bounced-back draft.
 - **Lossless Markdown Collection**: Prefers the official **Copy response** button (with full clipboard snapshot & restore) so long outputs, code blocks, and tables come back intact.
 - **Persistent Usage Limits Tracking**: Keeps Gemini's independent Settings → Usage limits window open and refreshes in place via the toolbar Reload button (1 min while active, 30 min while idle), without flickering open/close or blocking task scheduling.
 - **Zero-Token Event Watcher (`gemini-worker watch`)**: Watch one or multiple jobs with zero LLM token burn; exits immediately with compact JSON when any job finishes, fails, or hits a UI blocker.
-- **Native macOS Menu-Bar App & SwiftUI Settings**: Configure models, concurrency limit, fixed home directory, folder aliases, and optional approval rules (adapted from MIT-licensed [`vorojar/gemini-ax`](https://github.com/vorojar/gemini-ax)).
+- **Native macOS Menu-Bar App & SwiftUI Settings**: Configure models, adjustable concurrency limit (`1–50`), fixed home directory, folder aliases, and optional approval rules (with portions of the macOS Accessibility & approval implementation adapted from MIT-licensed [`vorojar/gemini-ax`](https://github.com/vorojar/gemini-ax)).
+
+## Concurrency Limits & Official Gemini Constraints
+
+`Gemini Worker` lets you configure `max_running` from **`1` to `50`** (default **`5`**, supporting both direct typing and up/down stepper controls). When tuning concurrency, keep these **official Gemini macOS app & Google service limits** in mind:
+
+1. **Tasks hard concurrency cap — 15 concurrent Tasks (official Google Support docs)**
+   - Google Support (*Create & manage schedules for tasks in Gemini*) explicitly states that up to **15 Tasks** can run concurrently; once 15 are running, newly submitted or scheduled tasks wait/block until in-flight tasks finish.
+   - Scheduled task limits: up to **50 active schedules** on Google AI Pro / Ultra, and up to **10** on Free / Plus.
+2. **Standard Chat concurrency — no published fixed numeric cap**
+   - Turns within a single conversation are serialized, while multiple distinct conversations can generate concurrently in the background (no extra windows required).
+   - Google does not publish a fixed numeric cap for concurrent macOS Chats, but burst server-side rate limits (`Too many requests` / server errors) apply in practice.
+3. **Compute-based quota is usually the first real bottleneck**
+   - Gemini uses compute-based usage limits (affected by model tier, context size, and multi-step tool / Computer Use complexity) enforced via a **rolling 5-hour window + weekly cap**.
+   - One Google account shares a single quota pool across macOS, web, and mobile—running heavy tasks in parallel multiplies 5-hour burn rate (monitor live via the menu bar or `usage_limits`).
+4. **Implicit constraints for Computer Use / local actions**
+   - No separate Computer Use concurrency number is published. Although it runs in an isolated background window without hijacking your primary mouse/keyboard, parallel local tasks are still constrained by local RAM/CPU, macOS permission dialogs, and shared file/app state conflicts.
 
 ## Quick Start (macOS)
 
@@ -82,6 +98,7 @@ bash scripts/install-app.sh
 
 See [README.md](README.md) and [skills/gemini-worker/SKILL.md](skills/gemini-worker/SKILL.md) for full CLI usage, multi-track parallel workflows, DSH adapter configuration, and zero-token `gemini-worker watch` integration.
 
-## License
+## Acknowledgements & License
 
-MIT License — see [LICENSE](LICENSE) and [App/LICENSE](App/LICENSE).
+- **Special thanks & tribute to [`vorojar/gemini-ax`](https://github.com/vorojar/gemini-ax)**: Portions of this project's macOS Accessibility automation, command approval engine, and `# gemini-ax:run` local script support were copied and adapted from `vorojar/gemini-ax` (MIT License). The original MIT license is preserved in [App/LICENSE](App/LICENSE).
+- MIT License — see [LICENSE](LICENSE) and [App/LICENSE](App/LICENSE).

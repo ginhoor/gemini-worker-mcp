@@ -108,7 +108,7 @@ private var stamp: String { String(Date().timeIntervalSince1970) }
 
 struct WorkerStatus {
   var state = "starting"
-  var running = 0, waiting = 0, limit = 3
+  var running = 0, waiting = 0, limit = Preferences.defaultMaxRunning
   var description: String {
     switch state {
     case "ready": return "已就绪"
@@ -670,6 +670,7 @@ func checkQueue() throws {
       .utf8
   ).write(to: file)
   let prefs = try Preferences.load(file)
+  precondition(prefs.maxRunning == Preferences.defaultMaxRunning && prefs.maxRunning == 5)
   let home = FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath().path
   precondition(prefs.folderIssue("~", alias: "example", editing: "") == nil)
   precondition(prefs.folderIssue("/", alias: "example", editing: "") != nil)
@@ -679,15 +680,26 @@ func checkQueue() throws {
   precondition(connectedFolderPath("example") == nil && overlap(home, home + "/Workspace"))
   var next = prefs
   next.level = "high"
-  next.maxRunning = 2
+  next.maxRunning = 50
   next.folders = ["test": "~"]
   next.folder = "test"
   next.fixedHome = true
   try next.save(prefs, file: file)
   let saved = try Preferences.load(file)
-  precondition(saved == next)
+  precondition(saved == next && saved.maxRunning == 50)
   let retained = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
   precondition(retained["future"] as? Int == 1)
+  // Out-of-range max_running values (0 or 51) must fail validation.
+  for badLimit in [0, 51] {
+    let badFile = dir.appendingPathComponent("bad-\(badLimit).json")
+    try Data(
+      #"{"chat":{"model":"neon","thinking":"low"},"task":{"model":"carbon","folder":null},"folders":{},"max_running":\#(badLimit)}"#
+        .utf8
+    ).write(to: badFile)
+    var threw = false
+    do { _ = try Preferences.load(badFile) } catch { threw = true }
+    precondition(threw)
+  }
   let root = dir.resolvingSymlinksInPath()
   let first = root.appendingPathComponent("first"), second = root.appendingPathComponent("second")
   try FileManager.default.createDirectory(at: first, withIntermediateDirectories: false)

@@ -3,7 +3,9 @@ import ServiceManagement
 import SwiftUI
 
 struct Preferences: Equatable {
-  var chat = "carbon", level = "low", task = "carbon", folder = "", maxRunning = 3
+  static let defaultMaxRunning = 5
+  static let maxRunningRange = 1...50
+  var chat = "carbon", level = "low", task = "carbon", folder = "", maxRunning = Preferences.defaultMaxRunning
   var fixedHome = false
   var folders = [String: String]()
   static var homePath: String { FileManager.default.homeDirectoryForCurrentUser.path }
@@ -27,14 +29,17 @@ struct Preferences: Equatable {
       (models + ["auto"]).contains(chat), models.contains(task)
     else { throw Problem("config_error") }
     let level = c["thinking"] as? String ?? ""
-    let limit = json["max_running"] as? Int ?? 3
+    let limit = json["max_running"] as? Int ?? Self.defaultMaxRunning
     try require(
-      (1...5).contains(limit) && ["", "low", "medium", "high"].contains(level), "config_error")
+      Self.maxRunningRange.contains(limit) && ["", "low", "medium", "high"].contains(level), "config_error")
     return Self(
       chat: chat, level: level, task: task, folder: t["folder"] as? String ?? "", maxRunning: limit,
       fixedHome: t["fixed_home"] as? Bool ?? false, folders: json["folders"] as? [String: String] ?? [:])
   }
   func save(_ original: Self, file: URL = WorkerPaths.config) throws {
+    try require(
+      Self.maxRunningRange.contains(maxRunning),
+      "同时运行的会话上限需在 \(Self.maxRunningRange.lowerBound)–\(Self.maxRunningRange.upperBound) 之间。")
     guard try Self.load(file) == original else { throw Problem("配置已由其他程序更改，请重新打开设置。") }
     let old = try Data(contentsOf: file)
     var json = try JSONSerialization.jsonObject(with: old) as! [String: Any]
@@ -118,6 +123,7 @@ struct SettingsView: View {
   @State private var path = ""
   @State private var sheet = false
   @State private var login: Bool
+  @State private var maxRunningText: String
 
   init(
     state: MenuState,
@@ -139,6 +145,7 @@ struct SettingsView: View {
     _config = State(initialValue: saved)
     _approval = State(initialValue: initialApproval)
     _login = State(initialValue: state.login == .enabled || state.login == .requiresApproval)
+    _maxRunningText = State(initialValue: String(saved.maxRunning))
   }
 
   var body: some View {
@@ -438,9 +445,60 @@ struct SettingsView: View {
         }
       }
       Section("调度") {
-        Stepper("同时运行的会话上限：\(config.maxRunning)", value: $config.maxRunning, in: 1...5)
+        LabeledContent("同时运行的会话上限") {
+          HStack(spacing: 6) {
+            TextField("", text: $maxRunningText)
+              .labelsHidden()
+              .multilineTextAlignment(.trailing)
+              .monospacedDigit()
+              .textFieldStyle(.roundedBorder)
+              .frame(width: 60)
+              .onChange(of: maxRunningText) { _, raw in
+                let digits = raw.filter(\.isNumber)
+                if digits != raw {
+                  maxRunningText = digits
+                  return
+                }
+                if let parsed = Int(digits), Preferences.maxRunningRange.contains(parsed) {
+                  if config.maxRunning != parsed {
+                    config.maxRunning = parsed
+                  }
+                }
+              }
+              .onSubmit {
+                clampMaxRunningText()
+              }
+              .onKeyPress(.upArrow) {
+                stepMaxRunning(by: 1)
+                return .handled
+              }
+              .onKeyPress(.downArrow) {
+                stepMaxRunning(by: -1)
+                return .handled
+              }
+            Stepper(
+              "",
+              value: Binding(
+                get: { config.maxRunning },
+                set: { newValue in
+                  let clamped = min(
+                    max(newValue, Preferences.maxRunningRange.lowerBound),
+                    Preferences.maxRunningRange.upperBound)
+                  config.maxRunning = clamped
+                  maxRunningText = String(clamped)
+                }
+              ),
+              in: Preferences.maxRunningRange
+            )
+            .labelsHidden()
+            Text("1–50")
+              .foregroundStyle(.secondary)
+              .font(.caption)
+          }
+        }
         LabeledContent("额度自动采样", value: "运行中每 1 分钟 · 空闲每 30 分钟")
-        Text("独立项目可以并行。同一项目和父子项目排队。未指定项目时按关联目录排队。").foregroundStyle(.secondary)
+        Text("默认 5，可手动输入或上下步进调节（1–50）。独立项目可并行，同项目或父子项目排队。官方 Gemini Tasks 并发硬上限为 15，实际还受服务端限流与 5 小时 / 每周算力额度制约。")
+          .foregroundStyle(.secondary)
       }
       Section("配置文件") {
         LabeledContent("Worker 配置") {
@@ -455,8 +513,37 @@ struct SettingsView: View {
     }.formStyle(.grouped)
   }
 
+  private func stepMaxRunning(by delta: Int) {
+    let base = Int(maxRunningText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? config.maxRunning
+    let clamped = min(
+      max(base + delta, Preferences.maxRunningRange.lowerBound),
+      Preferences.maxRunningRange.upperBound)
+    config.maxRunning = clamped
+    maxRunningText = String(clamped)
+  }
+
+  private func clampMaxRunningText() {
+    let trimmed = maxRunningText.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let parsed = Int(trimmed) else {
+      maxRunningText = String(config.maxRunning)
+      return
+    }
+    let clamped = min(
+      max(parsed, Preferences.maxRunningRange.lowerBound),
+      Preferences.maxRunningRange.upperBound)
+    config.maxRunning = clamped
+    maxRunningText = String(clamped)
+  }
+
   private func save() {
     do {
+      let trimmedLimit = maxRunningText.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard let parsedLimit = Int(trimmedLimit), Preferences.maxRunningRange.contains(parsedLimit) else {
+        throw Problem(
+          "同时运行的会话上限需为 \(Preferences.maxRunningRange.lowerBound)–\(Preferences.maxRunningRange.upperBound) 之间的整数。")
+      }
+      config.maxRunning = parsedLimit
+      maxRunningText = String(parsedLimit)
       if config != original { try config.save(original) }
       var approvalTouched = false
       if let originalRules, approval.ruleFieldsChanged(from: originalApproval) {

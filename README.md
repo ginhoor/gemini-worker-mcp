@@ -30,7 +30,7 @@
 - **Chat / Task 双模式 + 固定主目录工作起点**：
   - `chat`：纯讨论与方案评估，支持 `thinking` 思考档位（`low` / `medium` / `high`）；
   - `task`：关联本地目录读写代码；默认 `fixed_home` 关联用户主目录 `$HOME`，每次派单用 `project` 指定工作起点，既支持跨同级项目读取，又能隔离并发边界。
-- **单客户端多对话真并发（最多可配 5 路）**：同一仓库内，只要为不同子任务传入**互不相交的已存在子目录**（例如 `src/vm`、`src/gfx`、`src/platform` 或独立 worktree），Worker 会并发打开多条 Gemini 会话同时推进；相同或父子重叠目录自动串行保护防写冲突，并在 `status` / `health_check` 明确回报 `wait_reason: "project_overlap"`。
+- **单客户端多对话真并发（默认 5 路，可调 1–50 路）**：在原生设置界面支持**直接输入数字或上下步进调节** `max_running`（默认 `5`，最高可设为 `50`）。同一仓库内，只要为不同子任务传入**互不相交的已存在子目录**（例如 `src/vm`、`src/gfx`、`src/platform` 或独立 worktree），Worker 会并发打开多条 Gemini 会话同时推进；相同或父子重叠目录自动串行保护防写冲突，并在 `status` / `health_check` 明确回报 `wait_reason: "project_overlap"`。
 - **活跃内容指纹续期 + 无进展自动停止**：取消易误杀长任务的“总时长硬上限”。只要回复区持续有新输出或工具进展就自动续期（实测可稳定跑完 70–90 分钟复杂工程任务）；连续 `timeout` 秒（默认 600 秒 = 10 分钟）零新进展则自动校验并停止卡死任务，同时清理退回输入框的本任务草稿防止自锁。
 - **官方 `Copy response` 无损 Markdown 回收**：优先通过回复底部的官方「Copy response」按钮采集完整原始 Markdown（完整保留超长文本、代码块与表格），采集前自动快照并在读取后还原系统剪贴板（若期间用户复制了新内容则不覆盖）。
 - **额度自动监测（5h / 每周 / AI 点数）**：在 Gemini 独立设置窗常驻「用量限额」页，有任务时每 1 分钟、空闲时每 30 分钟原地点击工具栏「重新加载」刷新（不反复弹窗闪烁，也不干扰主窗口任务调度），菜单栏和 `usage_limits` 工具随时可查。
@@ -39,7 +39,27 @@
   - 草稿残留、最小化或菜单遮挡时快速短路回报 `blocked_reason`，绝不死循环；
   - `clear_blocker(confirm_clear=True)` 仅在用户明确确认后清理未发送草稿/附件/还原最小化，绝不自动按发送或批准系统弹窗；
   - 自动识别「`出了点问题。请稍后重试。`」等通用服务端报错，避免假 `done`；
-  - 内置可选审批规则引擎（改编自 MIT 开源项目 [`gemini-ax`](https://github.com/vorojar/gemini-ax)）与原生 SwiftUI 设置窗口。
+  - 内置可选审批规则引擎与原生 SwiftUI 设置窗口（部分 macOS Accessibility 自动化与审批规则代码直接借鉴/改编并致敬 MIT 开源项目 [`vorojar/gemini-ax`](https://github.com/vorojar/gemini-ax)）。
+
+---
+
+## 并发上限与 Gemini 官方限制说明
+
+本项目的本地调度上限 `max_running` 支持在设置窗口中**手动输入数字或点击上下步进（支持键盘 `↑` / `↓`）**，**默认 `5`，范围 `1–50`**。在实际调高并发数之前，建议先了解 **Gemini macOS 客户端与 Google 官方层面的真实边界**：
+
+1. **Tasks（任务）并发硬上限：最多 15 个同时运行（官方帮助文档明确说明）**
+   - 据 Google 官方帮助文档（*Create & manage schedules for tasks in Gemini*），同一时间最多允许 **15 个 Task** 并行运行；达到 15 个后，新提交或到点触发的定时任务都会被挡住，需等在途任务结束。
+   - 另附定时计划上限：Google AI Pro / Ultra 最多 **50 个活跃计划**，Free / Plus 最多 **10 个**。
+2. **普通 Chat 对话并发：官方未公布固定数字上限**
+   - 单对话内串行（同一会话不能同时跑两轮生成），但多个不同对话可在后台同时生成（无需多开窗口）。
+   - Google 未对 macOS 客户端单独公开「最多同时生成几个 Chat」的硬数字，实际受 Google 服务端突发限流（`Too many requests` / 服务端报错）制约。
+3. **真正最容易先碰到的限制是「算力额度」，而不是并发槽位数**
+   - Gemini 按算力型配额（compute-based usage limits）计量，受模型档位、上下文长度、多步工具调用 / Computer Use 复杂度影响，采用 **5 小时滚动窗口 + 每周上限**。
+   - 同一 Google 账号在 macOS 客户端、网页端和移动端共享同一个额度池；并发开多路重任务会成倍加速消耗 5 小时窗口（可用菜单栏与 `usage_limits` 实时监控）。
+4. **Computer Use / 本地操作任务的隐性并发制约**
+   - 官方未另行公布 Computer Use 专属并行数上限；它虽在独立后台窗口执行、不抢占主鼠标键盘，但并发多路本地操作时容易受本机内存 / CPU 资源、系统权限审批弹窗，以及同文件 / 同应用状态冲突限制。
+
+> **实践建议**：日常多轨编码推荐沿用默认 `5`；若机器内存充足且均为短平快调研或 Chat 并发，可按需在设置中调高（最高 `50`），同时留意官方 15 路 Task 硬上限与 5 小时算力窗口消耗。
 
 ---
 
@@ -246,7 +266,7 @@ uv run pytest -q tests/test_queue_offline.py
 
 ---
 
-## 致谢与许可
+## 致敬与许可
 
+- **特别致敬 [`vorojar/gemini-ax`](https://github.com/vorojar/gemini-ax)**：本项目的部分 macOS Accessibility 辅助功能操作、命令审批规则与 `# gemini-ax:run` 本机脚本接管实现直接参考、复制并改编自 `vorojar/gemini-ax`（MIT License），在此向原作者致敬与感谢！原项目 MIT 许可完整保留于 [App/LICENSE](App/LICENSE)。
 - 本项目基于 **MIT License** 开源（见 [LICENSE](LICENSE)）。
-- 菜单栏中的 macOS Accessibility 命令审批规则模块改编自开源项目 [`vorojar/gemini-ax`](https://github.com/vorojar/gemini-ax)（MIT License，原许可保留于 [App/LICENSE](App/LICENSE)）。
