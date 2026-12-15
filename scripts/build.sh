@@ -19,7 +19,7 @@ if [[ ! -f "$repo_root/VERSION" ]]; then
     exit 1
 fi
 app_version=$(tr -d ' \t\r\n' < "$repo_root/VERSION")
-app_build="49"
+app_build="50"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
