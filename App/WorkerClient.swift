@@ -158,14 +158,14 @@ struct WorkerClient {
     return dict
   }
 
-  private func blockerInfo(_ snap: [String: Any]?) -> [String: Any] {
+  private func blockerInfo(_ snap: [String: Any]?, ignorePaused: Bool = false) -> [String: Any] {
     guard let snap, let state = snap["state"] as? String, !state.isEmpty else { return [:] }
+    if ignorePaused && state == "paused" { return [:] }
     let lang = configuredLanguage(from: try? loadSettings())
     if let hint = Self.blockingHint(for: state, lang: lang) {
       return ["worker_state": state, "blocked_reason": hint]
     }
-    let running = (snap["running"] as? Int) ?? 0
-    if !Self.normalStates.contains(state) && running == 0 {
+    if !Self.normalStates.contains(state) {
       return [
         "worker_state": state,
         "blocked_reason": L(
@@ -653,6 +653,11 @@ struct WorkerClient {
       default:
         return "watch_or_wait"
       }
+    case "running", "starting", "sending":
+      if hasBlocker {
+        return "ask_user_before_clear_blocker"
+      }
+      return "watch_or_wait"
     default:
       return "watch_or_wait"
     }
@@ -681,7 +686,11 @@ struct WorkerClient {
     var waitReason: String? = nil
     var hasBlocker = false
     if row.state == "running" {
-      for (k, v) in activeJobTelemetry(runnerSnapshot(), jobID: row.id, req: req) { out[k] = v }
+      let snap = runnerSnapshot()
+      for (k, v) in activeJobTelemetry(snap, jobID: row.id, req: req) { out[k] = v }
+      let blk = blockerInfo(snap, ignorePaused: true)
+      hasBlocker = !blk.isEmpty
+      for (k, v) in blk { out[k] = v }
     } else if row.state == "queued" {
       let snap = runnerSnapshot()
       let blk = blockerInfo(snap)
@@ -915,8 +924,9 @@ struct WorkerClient {
       if isCancelled() { throw Problem("request_cancelled") }
       let row = try db.getJob(jobID)
       let mono = ProcessInfo.processInfo.systemUptime
-      if row.state == "queued" {
-        if !blockerInfo(runnerSnapshot()).isEmpty {
+      if row.state == "queued" || row.state == "running" {
+        let blk = blockerInfo(runnerSnapshot(), ignorePaused: row.state == "running")
+        if !blk.isEmpty {
           if blockedSince == nil {
             blockedSince = mono
           } else if mono - (blockedSince ?? mono) >= 2.0 {
@@ -1055,7 +1065,15 @@ struct WorkerClient {
       }
 
       let hasQueued = rows.contains { $0.state == "queued" }
-      let blocker = hasQueued ? blockerInfo(snap) : [:]
+      let hasRunning = rows.contains { $0.state == "running" }
+      let blocker: [String: Any]
+      if hasQueued {
+        blocker = blockerInfo(snap, ignorePaused: false)
+      } else if hasRunning {
+        blocker = blockerInfo(snap, ignorePaused: true)
+      } else {
+        blocker = [:]
+      }
       if !blocker.isEmpty {
         if blockedSince == nil {
           blockedSince = nowMono
@@ -1064,6 +1082,9 @@ struct WorkerClient {
             "event": "worker_blocked",
             "jobs": jobsView,
             "usage_summary": usageSummary,
+            "client_action": "ask_user_before_clear_blocker",
+            "next_step":
+              "Stop waiting and report blocked_reason to the user. Call clear_blocker(confirm_clear=true) ONLY after explicit user confirmation.",
           ]
           for (k, v) in blocker { out[k] = v }
           return out

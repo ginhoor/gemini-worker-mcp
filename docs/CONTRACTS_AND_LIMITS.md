@@ -50,7 +50,7 @@ Every `status`, `result_by_id`, `submit`, `followup`, and `cancel` response incl
 | `error` | `queue_expired` | `resubmit_if_still_needed` | Unblocked queued job exceeded `queue_expire_seconds`. Safe to resubmit if still needed. |
 | `error` | other | `inspect_error_before_retry` | Fix invalid model/path/config before retrying. |
 | `canceled` | — | `stopped_no_rollback` | Queued or running turn stopped; local file changes made before stop are **not** rolled back. |
-| `queued` | `worker_blocked` / `blocked_reason` | `ask_user_before_clear_blocker` | Stop polling immediately; report `job_id` + `blocked_reason` to the user. Call `clear_blocker(confirm_clear=true)` **only** after explicit human confirmation. |
+| `queued` / `running` | `worker_blocked` / `blocked_reason` | `ask_user_before_clear_blocker` | Stop polling immediately; report `job_id` + `blocked_reason` to the user. Call `clear_blocker(confirm_clear=true)` **only** after explicit human confirmation (`paused` only blocks `queued` dispatch, not `running` polling). |
 | `queued` | `project_overlap` | `wait_or_use_disjoint_subdirectories` | Serialized behind an active/earlier job on the same or parent/child directory. Wait or split future parallel jobs into disjoint subdirectories. |
 | `queued` | `same_conversation` | `wait_for_active_turn` | Follow-up serialized behind an active turn in the same Gemini conversation. |
 | `queued` | `capacity_limit` | `wait_for_slot` | Active jobs reached `max_running`; waiting for a free slot. |

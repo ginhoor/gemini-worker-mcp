@@ -743,6 +743,39 @@ final class GeminiWorkerTests: XCTestCase {
       WorkerClient.recommendedClientAction(
         state: "queued", error: nil, waitReason: "worker_blocked", hasBlocker: true),
       "ask_user_before_clear_blocker")
+    XCTAssertEqual(
+      WorkerClient.recommendedClientAction(
+        state: "running", error: nil, waitReason: nil, hasBlocker: true),
+      "ask_user_before_clear_blocker")
+    XCTAssertEqual(
+      WorkerClient.recommendedClientAction(
+        state: "running", error: nil, waitReason: nil, hasBlocker: false),
+      "watch_or_wait")
+
+    // Running job surfaces draft_present blocker but ignores paused (which only pauses queued dispatch).
+    let lockFD = Darwin.open(
+      dir.appendingPathComponent("runner.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+    XCTAssertGreaterThanOrEqual(lockFD, 0)
+    XCTAssertEqual(flock(lockFD, LOCK_EX | LOCK_NB), 0)
+    defer {
+      flock(lockFD, LOCK_UN)
+      close(lockFD)
+    }
+
+    let db = try QueueStore(inDataDir: dir)
+    try db.exec("UPDATE jobs SET state='running' WHERE id=?", [.text(subJobID)])
+    try Data(#"{"state":"draft_present","running":1,"queued":0}"#.utf8)
+      .write(to: dir.appendingPathComponent("ready.json"))
+    let blockedRunning = try client.result(jobID: subJobID, waitSeconds: 0, includeAnswer: false)
+    XCTAssertEqual(blockedRunning["worker_state"] as? String, "draft_present")
+    XCTAssertNotNil(blockedRunning["blocked_reason"] as? String)
+    XCTAssertEqual(blockedRunning["client_action"] as? String, "ask_user_before_clear_blocker")
+
+    try Data(#"{"state":"paused","running":1,"queued":0}"#.utf8)
+      .write(to: dir.appendingPathComponent("ready.json"))
+    let pausedRunning = try client.result(jobID: subJobID, waitSeconds: 0, includeAnswer: false)
+    XCTAssertNil(pausedRunning["blocked_reason"])
+    XCTAssertEqual(pausedRunning["client_action"] as? String, "watch_or_wait")
   }
 
   // MARK: - Quota-Saving Relay Store, Hook, Connect & Plugin Installer
