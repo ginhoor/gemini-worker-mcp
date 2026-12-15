@@ -760,11 +760,35 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
         self.assertEqual(rev_res["revoked"], tok_res["jti"])
         self.assertEqual(rev_res["revoked_count"], 1)
 
-        # 3. client_action, watch_command and next_step are emitted on active submit/status responses
+        # 3. client_action, watch_command and immediate-watch next_step are emitted on active submit/status responses
         job = json.loads(self._run_cli("submit", "--mode", "chat", "--prompt", "check contract").stdout)
         self.assertIn("client_action", job)
         self.assertIn(f"watch {job['job_id']}", job["watch_command"])
         self.assertIn("watch", job["next_step"])
+        self.assertIn("IMMEDIATELY", job["next_step"])
+
+        # 4. Running cancel surfaces cancel_requested across cancel/status and explains blocked Stop semantics
+        with sqlite3.connect(self.data_dir / "queue.sqlite") as conn:
+            conn.execute("UPDATE jobs SET state='running' WHERE id=?", (job["job_id"],))
+            conn.commit()
+        (self.data_dir / "ready.json").write_text(
+            json.dumps({"state": "switch_failed", "running": 1, "queued": 0}),
+            encoding="utf-8",
+        )
+        lock_fd = os.open(self.data_dir / "runner.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            canceled = json.loads(self._run_cli("cancel", job["job_id"]).stdout)
+            self.assertEqual(canceled["state"], "running")
+            self.assertTrue(canceled["cancel_requested"])
+            self.assertEqual(canceled["client_action"], "ask_user_before_clear_blocker")
+            self.assertIn("Cancel requested", canceled["next_step"])
+
+            st = json.loads(self._run_cli("status", job["job_id"]).stdout)
+            self.assertTrue(st["cancel_requested"])
+            self.assertIn("done", st["next_step"])
+        finally:
+            os.close(lock_fd)
 
 
 if __name__ == "__main__":

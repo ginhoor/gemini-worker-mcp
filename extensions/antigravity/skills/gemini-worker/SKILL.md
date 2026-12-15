@@ -49,11 +49,11 @@ description: >-
    - **`timeout` 口径**：`timeout` 为**无进展/静默超时**（默认 `600` 秒 = 10 分钟，范围 `30`–`3600`），**不设总时长硬上限**。只要 Gemini 持续有新输出或工具进展就会一直自动续期直到完成（长工程任务直接沿用默认 `600` 秒即可，无需为了总时长改大）；若连续 `timeout` 秒完全无进展，Worker 会自动停止卡死任务并记为 `stalled_timeout`。
    - 拿到 `job_id` 后：若用户要求「先返回任务号 / 后台跑」，直接汇报 `job_id`；否则进入步骤 2。
 2. **等待与回收（优先零 Token 事件守望，其次轻量轮询）**：
-   - **后台长任务监工（强烈推荐，零空转 Token）**：若宿主 Agent 支持后台命令完成自动唤醒（如 DSH 的 `bash(run_in_background=True)`），派完 1 笔或多笔并行任务后，**不要**设 5 分钟高频定时轮询空转，直接后台运行：
+   - **后台长任务监工（强烈推荐，零空转 Token，且务必立刻挂起）**：若宿主 Agent 支持后台命令完成自动唤醒（如 DSH 的 `bash(run_in_background=True)`），在 `submit` / `followup` 返回 `job_id` 后的**紧接着下一步、开始任何本地代码排查之前**，就应立刻在后台运行返回的 `watch_command`（不要等到回合快结束才挂，否则若中途模型空停或断流会丢失唤醒）：
      ```sh
      "/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker" watch <job_id_1> [job_id_2 ...]
      ```
-     任务健康运行期间完全静默（0 LLM Token）；任一任务完成/报错/超时或队列遇到持续 UI 阻塞时，命令立即退出并输出紧凑 JSON 唤醒原会话。唤醒后再对已完成的 `job_id` 调 `result_by_id(job_id=..., wait_seconds=0)` 取正文。
+     任务健康运行期间完全静默（0 LLM Token）；任一任务完成/报错/超时或队列遇到持续 UI 阻塞时，命令立即退出并输出紧凑 JSON 唤醒原会话（即便主会话中途提前停止也能自愈续接）。唤醒后再对已完成的 `job_id` 调 `result_by_id(job_id=..., wait_seconds=0)` 取正文。
    - **短任务即时等待**：调 `result_by_id(job_id=..., wait_seconds=45)`；轻量查状态与运行中静默秒数（`idle_s`）用 `status(job_id=...)`。
    - **防死锁短路与远程授权清理**：若 `submit`、`watch` 或 `result_by_id` 返回了 `blocked_reason`（如 `draft_present` / `existing_attachment` / `busy_or_draft` / `menu_or_dialog_open` / `dialog_or_minimized` / `paused` 等），**立即停止等待**，向用户汇报 `job_id` 与具体的 `blocked_reason`：
      - **严禁未经用户同意自动清空**：先询问用户是否授权远程清空未发送草稿/残留附件/菜单（或一并取消排队任务）；
@@ -72,4 +72,4 @@ description: >-
 ## 4. 异常处理铁律
 
 - **严禁重发 `unconfirmed` 任务**：任务变为 `unconfirmed` 时绝不重发 `submit`。先尝试只读调用 `recover_answer(job_id=...)`（默认 `allow_switch=True`，侧边栏可见时自动切过去只读复制并切回，绝不发送）；若仍未完成或不可见，再请用户人工核实。
-- **取消任务 `cancel_job`**：仅在用户明确要求或任务确认失控时调用；排队中取消立即生效，运行中取消会尝试停止生成但无法回滚已做的文件改动。
+- **取消任务 `cancel_job`**：仅在用户明确要求或任务确认失控时调用；排队中取消立即生效，运行中取消会标记 `cancel_requested: true` 并在下次可触达会话时尝试点击停止（若当时 Gemini 处于阻塞态无法切入会话、或 Gemini 在点停前已生成完成，最终状态仍可能变为 `done`，且无法回滚已做的文件改动）。

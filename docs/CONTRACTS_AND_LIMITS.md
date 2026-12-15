@@ -39,7 +39,7 @@ On daemon startup (`App/QueueStore.swift`):
 
 ### 1.4 Caller Next-Action Contract (`client_action`)
 
-Every `status`, `result_by_id`, `submit`, `followup`, and `cancel` response includes a machine-readable `client_action` field (`WorkerClient.recommendedClientAction`). In addition, busy jobs (`queued` / `starting` / `sending` / `running`) include a ready-to-run `watch_command` and an inline `next_step` wakeup reminder (and `watch` includes `remaining_active_ids` + `watch_remaining_command` when one of multiple parallel jobs completes), reinforced globally by MCP `initialize.result.instructions` so long-running agent sessions do not forget to arm a wakeup after context compaction:
+Every `status`, `result_by_id`, `submit`, `followup`, and `cancel` response includes a machine-readable `client_action` field (`WorkerClient.recommendedClientAction`). In addition, busy jobs (`queued` / `starting` / `sending` / `running`) include a ready-to-run `watch_command` and an inline `next_step` reminder to arm `watch` **immediately on the step right after `submit`/`followup` (before starting local investigation)** so background wakeups self-heal even if the host turn stops unexpectedly (`watch` also includes `remaining_active_ids` + `watch_remaining_command` when one of multiple parallel jobs completes). When `cancel_job` is requested on a `running` job, `cancel_requested: true` stays visible across `cancel_job`, `status`, `result_by_id`, and `watch` until the job reaches a terminal state (`canceled`, or `done` if Gemini finished before Stop could be pressed, e.g. while UI-blocked), reinforced globally by MCP `initialize.result.instructions`:
 
 | `state` | `error` / `wait_reason` | `client_action` | Required Caller Behavior |
 | --- | --- | --- | --- |
@@ -49,7 +49,7 @@ Every `status`, `result_by_id`, `submit`, `followup`, and `cancel` response incl
 | `error` | `gemini_server_error` | `retry_with_new_request_id_after_inspect` | Upstream Gemini returned a server error banner. Inspect state before retrying with a new `request_id`. |
 | `error` | `queue_expired` | `resubmit_if_still_needed` | Unblocked queued job exceeded `queue_expire_seconds`. Safe to resubmit if still needed. |
 | `error` | other | `inspect_error_before_retry` | Fix invalid model/path/config before retrying. |
-| `canceled` | — | `stopped_no_rollback` | Queued or running turn stopped; local file changes made before stop are **not** rolled back. |
+| `canceled` | — | `stopped_no_rollback` | Queued or running turn stopped; local file changes made before stop are **not** rolled back. While a running cancellation is still pending (`cancel_requested: true`), Worker will press Stop on the next reachable poll; if blocked or already finished, the job may still end in `done`. |
 | `queued` / `running` | `worker_blocked` / `blocked_reason` | `ask_user_before_clear_blocker` | Stop polling immediately; report `job_id` + `blocked_reason` to the user. Call `clear_blocker(confirm_clear=true)` **only** after explicit human confirmation (`paused` only blocks `queued` dispatch, not `running` polling). |
 | `queued` | `project_overlap` | `wait_or_use_disjoint_subdirectories` | Serialized behind an active/earlier job on the same or parent/child directory. Wait or split future parallel jobs into disjoint subdirectories. |
 | `queued` | `same_conversation` | `wait_for_active_turn` | Follow-up serialized behind an active turn in the same Gemini conversation. |

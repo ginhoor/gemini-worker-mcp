@@ -442,7 +442,8 @@ final class QueueStore {
         .text(state),
         .text(id),
       ])
-    try? FileManager.default.removeItem(at: WorkerPaths.cancel(id))
+    try? FileManager.default.removeItem(
+      at: url.deletingLastPathComponent().appendingPathComponent(id + ".cancel"))
     QueueNotify.postQueueChanged()
   }
 

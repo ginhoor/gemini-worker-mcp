@@ -590,29 +590,42 @@ struct WorkerClient {
     return "\"\(escapedExe)\" watch \(joinedIDs)"
   }
 
+  private func isCancelRequested(_ jobID: String) -> Bool {
+    FileManager.default.fileExists(atPath: dataDir.appendingPathComponent(jobID + ".cancel").path)
+  }
+
   static func nextStepHint(
     state: String,
     error: String?,
     waitReason: String?,
     hasBlocker: Bool,
-    watchCommand: String?
+    watchCommand: String?,
+    cancelRequested: Bool = false
   ) -> String? {
     if state == "unconfirmed" {
       return
         "Do NOT resend submit. Call read-only recover_answer(job_id) once; if still unresolved, ask the user to inspect Gemini.app."
     }
     guard Self.busyStates.contains(state) else { return nil }
+    let watchRef = watchCommand ?? "gemini-worker watch <job_id>"
+    if cancelRequested {
+      if hasBlocker || waitReason == "worker_blocked" {
+        return
+          "Cancel requested, but Worker cannot reach the Gemini conversation to press Stop while blocked. Report job_id + blocked_reason to the user (call clear_blocker(confirm_clear=true) ONLY after explicit user confirmation); the job may continue running or finish as 'done' once Gemini is reachable."
+      }
+      return
+        "Cancel requested; Worker will press Stop on the next poll (or finish as 'done' if Gemini already completed). Run `\(watchRef)` in a background shell or check status to confirm final state (local file changes are not rolled back)."
+    }
     if hasBlocker || waitReason == "worker_blocked" {
       return
         "Stop waiting and report job_id + blocked_reason to the user. Call clear_blocker(confirm_clear=true) ONLY after explicit user confirmation."
     }
-    let watchRef = watchCommand ?? "gemini-worker watch <job_id>"
     if waitReason == "project_overlap" {
       return
-        "Serialized behind an overlapping directory job. If you plan to continue after completion, run `\(watchRef)` in a background shell (0 tokens, wakes on finish/block) instead of ending the turn bare; pass disjoint subdirectories for future parallel jobs."
+        "Serialized behind an overlapping directory job. Immediately arm a background wakeup by running `\(watchRef)` right now — BEFORE doing other local work or ending your turn (0 tokens, wakes on finish/block even if this turn stops early); pass disjoint subdirectories for future parallel jobs."
     }
     return
-      "If you plan to review or continue after completion, do NOT end your turn without a wakeup: run `\(watchRef)` in a background shell (0 tokens, wakes immediately; pass multiple job_ids to watch parallel jobs together), or poll result_by_id(wait_seconds=45) for short tasks (<2 min) or inside a lightweight subagent."
+      "If you plan to review or continue after completion, IMMEDIATELY run `\(watchRef)` in a background shell on the very next step — BEFORE starting local investigation or ending your turn (0 tokens, wakes on finish/block and self-heals even if this turn stops early; pass multiple job_ids to watch parallel jobs together). Only poll result_by_id(wait_seconds=45) for short tasks (<2 min) or inside a lightweight subagent."
   }
 
   static func recommendedClientAction(
@@ -717,6 +730,10 @@ struct WorkerClient {
         out["answer"] = row.answer ?? NSNull()
       }
     }
+    let cancelRequested = Self.busyStates.contains(row.state) && isCancelRequested(row.id)
+    if cancelRequested {
+      out["cancel_requested"] = true
+    }
     let action = Self.recommendedClientAction(
       state: row.state,
       error: row.error,
@@ -733,7 +750,8 @@ struct WorkerClient {
       error: row.error,
       waitReason: waitReason,
       hasBlocker: hasBlocker,
-      watchCommand: watchCmd
+      watchCommand: watchCmd,
+      cancelRequested: cancelRequested
     ) {
       out["next_step"] = nextStep
     }
@@ -1036,6 +1054,9 @@ struct WorkerClient {
         } else if row.state == "running" {
           for (k, v) in activeJobTelemetry(snap, jobID: row.id, req: req) { item[k] = v }
         }
+        if Self.busyStates.contains(row.state) && isCancelRequested(row.id) {
+          item["cancel_requested"] = true
+        }
         return item
       }
     }
@@ -1078,14 +1099,27 @@ struct WorkerClient {
         if blockedSince == nil {
           blockedSince = nowMono
         } else if nowMono - (blockedSince ?? nowMono) >= blockerGrace {
+          let cancelPendingIDs = rows.filter {
+            Self.busyStates.contains($0.state) && isCancelRequested($0.id)
+          }.map(\.id)
+          let nextStep: String
+          if !cancelPendingIDs.isEmpty {
+            nextStep =
+              "Cancel requested for \(cancelPendingIDs.joined(separator: ", ")), but Worker cannot reach Gemini to press Stop while blocked. Report blocked_reason to the user (call clear_blocker(confirm_clear=true) ONLY after explicit user confirmation); those jobs may continue running or finish as 'done' once Gemini is reachable."
+          } else {
+            nextStep =
+              "Stop waiting and report blocked_reason to the user. Call clear_blocker(confirm_clear=true) ONLY after explicit user confirmation."
+          }
           var out: [String: Any] = [
             "event": "worker_blocked",
             "jobs": jobsView,
             "usage_summary": usageSummary,
             "client_action": "ask_user_before_clear_blocker",
-            "next_step":
-              "Stop waiting and report blocked_reason to the user. Call clear_blocker(confirm_clear=true) ONLY after explicit user confirmation.",
+            "next_step": nextStep,
           ]
+          if !cancelPendingIDs.isEmpty {
+            out["cancel_requested_ids"] = cancelPendingIDs
+          }
           for (k, v) in blocker { out[k] = v }
           return out
         }
