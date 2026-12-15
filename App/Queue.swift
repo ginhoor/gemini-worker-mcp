@@ -144,6 +144,10 @@ struct WorkerStatus {
   }
 }
 
+func idleProbeIntervalSeconds(state: String) -> Double {
+  (state == "ready" || state == "paused") ? 15.0 : 5.0
+}
+
 func pollIntervalSeconds(activeCount: Int) -> Double {
   switch activeCount {
   case ...1: return 4.0
@@ -334,7 +338,7 @@ final class DesktopQueue {
         && (now - lastUsageRefresh >= usageInterval)
         && (now - lastUsageAttempt >= 60)
       if !probe && active.isEmpty && waiting.isEmpty && retry == nil && maint == nil && !usageDue
-        && now - lastProbe < 5
+        && now - lastProbe < idleProbeIntervalSeconds(state: snapshot.state)
         && snap.running == snapshot.running && snap.waiting == snapshot.waiting
         && snap.limit == snapshot.limit && paused == (snapshot.state == "paused")
       {
@@ -420,6 +424,7 @@ final class DesktopQueue {
     if paused { snap.state = "paused" }
     let latestActive =
       (try? db?.queryRecords("SELECT id,changed FROM jobs WHERE state='running'")) ?? []
+    lastProbe = now
     writeReadySnapshot(snap: snap, baseInfo: info, active: latestActive)
   }
 

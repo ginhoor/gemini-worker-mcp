@@ -160,7 +160,8 @@ enum WorkerDoctor {
             geminiInfo["screen_ready"] = true
             geminiInfo["screen_mode"] = screen.mode ?? "conversation"
             geminiInfo["screen_model"] = modelName(screen.selector?.label ?? "") ?? "unknown"
-            geminiInfo["sidebar_conversation_count"] = max(0, screen.buttons.count - 1)
+            geminiInfo["sidebar_conversation_count"] = screen.sidebarRowCount
+            geminiInfo["sidebar_visible_conversation_count"] = screen.visibleConversationCount
             addCheck("gemini_window", "ok", "1 main window ready, mode=\(screen.mode ?? "conversation")")
           } catch let e as Problem {
             geminiInfo["screen_ready"] = false

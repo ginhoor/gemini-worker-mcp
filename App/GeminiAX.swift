@@ -345,6 +345,16 @@ struct SidebarQueue {
     }
 }
 
+func shouldTriggerSidebarSweep(
+    backgroundEnabled: Bool,
+    scanInProgress: Bool,
+    now: TimeInterval,
+    lastSweepCompleted: TimeInterval,
+    minInterval: TimeInterval
+) -> Bool {
+    backgroundEnabled && !scanInProgress && (now - lastSweepCompleted) >= minInterval
+}
+
 private struct Sidebar {
     let window: AXUIElement
     let buttons: [String: AXUIElement]
@@ -352,43 +362,113 @@ private struct Sidebar {
     let pending: [String]
     static let newChat = "new"
 
-    init?(_ window: AXUIElement) {
+    private static func locate(in window: AXUIElement) -> (newChat: AXUIElement?, outline: AXUIElement)? {
         // Search only the sidebar, never buttons inside a model response.
+        // Never wrap AXOutline in Node.init (which eagerly fetches all AXChildren).
         let groups = Node(window).children.map(Node.init).filter { $0.role == kAXGroupRole }
         guard let split = groups.flatMap({ $0.children }).map(Node.init).first(where: { $0.role == kAXSplitGroupRole }),
               let left = split.children.first.map(Node.init), left.role == kAXGroupRole else { return nil }
         let controls = left.children.map(Node.init)
         guard controls.contains(where: { $0.identifier == "sidebar_toggle" }),
-              let outline = controls.filter({ $0.role == kAXScrollAreaRole }).flatMap({ $0.children })
-                .map(Node.init).first(where: { $0.role == kAXOutlineRole }) else { return nil }
-        var buttons: [String: AXUIElement] = [:]
-        var selection: [String] = []
-        var pending: [String] = []
+              let outline = controls.filter({ $0.role == kAXScrollAreaRole })
+                .flatMap({ $0.children })
+                .first(where: { (axValue($0, kAXRoleAttribute) as? String) == kAXOutlineRole }) else { return nil }
         let newChatCandidate = controls.first(where: {
             $0.role == kAXButtonRole && isNewChatButtonLabel($0.label ?? "")
         }) ?? controls.first(where: {
             $0.role == kAXButtonRole && $0.identifier != "sidebar_toggle" && !$0.identifier.hasPrefix("sidebar.conversation.")
         })
-        if let newChat = newChatCandidate {
-            buttons[Self.newChat] = newChat.element
-            if axValue(newChat.element, kAXSelectedAttribute) as? Bool == true { selection.append(Self.newChat) }
-        }
-        for row in outline.children {
-            guard let cell = (axValue(row, kAXChildrenAttribute) as? [AXUIElement])?.first,
-                  let button = (axValue(cell, kAXChildrenAttribute) as? [AXUIElement])?.first else { continue }
-            let item = Node(button)
-            let id = item.identifier
-            guard item.role == kAXButtonRole, id.hasPrefix("sidebar.conversation."), buttons[id] == nil else { continue }
-            buttons[id] = button
-            if axValue(button, kAXSelectedAttribute) as? Bool == true { selection.append(id) }
-            if let label = axValue(button, kAXDescriptionAttribute) as? String, SidebarQueue.needsAttention(label) {
-                pending.append(id)
+        return (newChatCandidate?.element, outline)
+    }
+
+    static func selectedID(in window: AXUIElement) -> String? {
+        guard let located = locate(in: window) else { return nil }
+        let newChatSelected = located.newChat.map { axValue($0, kAXSelectedAttribute) as? Bool == true } ?? false
+        var selectedRowIDs: [String] = []
+        if let selectedRows = axValue(located.outline, kAXSelectedRowsAttribute) as? [AXUIElement] {
+            for row in selectedRows {
+                if let btn = sidebarConversationButton(fromRow: row), btn.selected {
+                    selectedRowIDs.append(btn.id)
+                }
             }
         }
-        guard selection.count == 1 else { return nil }
+        var visibleSelectedIDs: [String] = []
+        if !newChatSelected && selectedRowIDs.isEmpty,
+           let visibleRows = axValue(located.outline, kAXVisibleRowsAttribute) as? [AXUIElement] {
+            for row in visibleRows {
+                if let btn = sidebarConversationButton(fromRow: row), btn.selected {
+                    visibleSelectedIDs.append(btn.id)
+                }
+            }
+        }
+        return resolveSidebarSelection(
+            newChatSelected: newChatSelected,
+            selectedRowIDs: selectedRowIDs,
+            visibleSelectedIDs: visibleSelectedIDs
+        )
+    }
+
+    static func button(for id: String, in window: AXUIElement) -> AXUIElement? {
+        guard let located = locate(in: window) else { return nil }
+        if id == Self.newChat { return located.newChat }
+        if let selectedRows = axValue(located.outline, kAXSelectedRowsAttribute) as? [AXUIElement] {
+            for row in selectedRows {
+                if let btn = sidebarConversationButton(fromRow: row), btn.id == id {
+                    return btn.element
+                }
+            }
+        }
+        if let visibleRows = axValue(located.outline, kAXVisibleRowsAttribute) as? [AXUIElement] {
+            for row in visibleRows {
+                if let btn = sidebarConversationButton(fromRow: row), btn.id == id {
+                    return btn.element
+                }
+            }
+        }
+        return nil
+    }
+
+    init?(_ window: AXUIElement) {
+        guard let located = Self.locate(in: window) else { return nil }
+        var buttons: [String: AXUIElement] = [:]
+        var selectedRowIDs: [String] = []
+        var visibleSelectedIDs: [String] = []
+        var pending: [String] = []
+        let newChatSelected = located.newChat.map { axValue($0, kAXSelectedAttribute) as? Bool == true } ?? false
+        if let newChat = located.newChat {
+            buttons[Self.newChat] = newChat
+        }
+
+        // Resolve current selection via AXSelectedRows (O(1)) so off-screen selected chats still resolve cleanly.
+        if let selectedRows = axValue(located.outline, kAXSelectedRowsAttribute) as? [AXUIElement] {
+            for row in selectedRows {
+                guard let btn = sidebarConversationButton(fromRow: row, includeDescription: true) else { continue }
+                buttons[btn.id] = btn.element
+                if btn.selected { selectedRowIDs.append(btn.id) }
+            }
+        }
+
+        // Inspect only materialized visible rows (AXVisibleRows) to avoid off-screen SwiftUI row churn.
+        if let visibleRows = axValue(located.outline, kAXVisibleRowsAttribute) as? [AXUIElement] {
+            for row in visibleRows {
+                guard let btn = sidebarConversationButton(fromRow: row, includeDescription: true) else { continue }
+                let isNew = buttons[btn.id] == nil
+                if isNew { buttons[btn.id] = btn.element }
+                if btn.selected { visibleSelectedIDs.append(btn.id) }
+                if let label = btn.description, SidebarQueue.needsAttention(label), !pending.contains(btn.id) {
+                    pending.append(btn.id)
+                }
+            }
+        }
+
+        guard let resolvedSelected = resolveSidebarSelection(
+            newChatSelected: newChatSelected,
+            selectedRowIDs: selectedRowIDs,
+            visibleSelectedIDs: visibleSelectedIDs
+        ) else { return nil }
         self.window = window
         self.buttons = buttons
-        self.selected = selection[0]
+        self.selected = resolvedSelected
         self.pending = pending
     }
 }
@@ -413,6 +493,8 @@ final class Monitor {
     private var rescanRequested = false
     private var lastScanUptime: TimeInterval = 0
     private let minScanInterval: TimeInterval = 0.85
+    private var lastSweepCompletedUptime: TimeInterval = -100
+    private let minSweepInterval: TimeInterval = 12.0
     private var initial = true
     private var sidebarTimer: Timer?
     private var sweepRequested = false
@@ -449,12 +531,20 @@ final class Monitor {
         }
         observer = result
         if onPrompts != nil {
-            let timer = Timer(timeInterval: 8, repeats: true) { [weak self] _ in
+            let timer = Timer(timeInterval: minSweepInterval, repeats: true) { [weak self] _ in
                 guard let self else { return }
+                let now = ProcessInfo.processInfo.systemUptime
+                guard shouldTriggerSidebarSweep(
+                    backgroundEnabled: Self.backgroundEnabled,
+                    scanInProgress: self.scanScheduled,
+                    now: now,
+                    lastSweepCompleted: self.lastSweepCompletedUptime,
+                    minInterval: self.minSweepInterval
+                ) else { return }
                 self.sweepRequested = true
                 self.scheduleScan()
             }
-            timer.tolerance = 1.0
+            timer.tolerance = 2.0
             RunLoop.main.add(timer, forMode: .common)
             sidebarTimer = timer
         }
@@ -484,6 +574,9 @@ final class Monitor {
                 self.scan()
                 if sweep { self.visitPendingConversation() }
                 DispatchQueue.main.async {
+                    let finished = ProcessInfo.processInfo.systemUptime
+                    self.lastScanUptime = finished
+                    if sweep { self.lastSweepCompletedUptime = finished }
                     self.scanScheduled = false
                     if self.rescanRequested {
                         self.rescanRequested = false
@@ -502,7 +595,7 @@ final class Monitor {
     private let containerNotifications = [kAXLayoutChangedNotification, kAXRowCountChangedNotification,
                                           kAXValueChangedNotification, kAXCreatedNotification,
                                           kAXSelectedChildrenChangedNotification, kAXUIElementDestroyedNotification]
-    private let observableRoles: Set<String> = [kAXWindowRole, kAXListRole, kAXTableRole, kAXOutlineRole, kAXScrollAreaRole, kAXSplitGroupRole]
+    private let observableRoles: Set<String> = [kAXWindowRole, kAXListRole, kAXTableRole, kAXScrollAreaRole, kAXSplitGroupRole]
 
     private func findConversation(in window: Node) -> Conversation? {
         let branches: Set<String> = [kAXWindowRole, kAXGroupRole, kAXSplitGroupRole, kAXScrollAreaRole]
@@ -526,7 +619,13 @@ final class Monitor {
                 }
                 continue
             }
-            stack.append(contentsOf: node.children.suffix(12).map(Node.init).filter {
+            let candidates: [AXUIElement]
+            if node.role == kAXSplitGroupRole, let rightPane = node.children.last {
+                candidates = [rightPane]
+            } else {
+                candidates = Array(node.children.suffix(12))
+            }
+            stack.append(contentsOf: candidates.map(Node.init).filter {
                 branches.contains($0.role) && !$0.children.isEmpty
             })
         }
@@ -660,7 +759,7 @@ final class Monitor {
     }
 
     private func findPrompts() -> (windowCount: Int, containers: [AXUIElement], prompts: [Prompt], scripts: [MarkedLocalScript]) {
-        let windows = axValue(application, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        let windows = geminiMainWindows(application)
         var containers: [AXUIElement] = []
         var prompts: [Prompt] = []
         var scripts: [MarkedLocalScript] = []
@@ -678,7 +777,8 @@ final class Monitor {
                 }
                 continue
             }
-            // Some Gemini screens don't expose the conversation as a scroll area of rows.
+            // Some Gemini screens (e.g. New Chat start page) don't expose the conversation as a scroll area of rows.
+            // Never descend into the sidebar pane or any AXOutline to avoid materializing off-screen rows.
             let started = ProcessInfo.processInfo.systemUptime
             var stack = [root]
             var remaining = 220
@@ -692,8 +792,17 @@ final class Monitor {
                 if observableRoles.contains(node.role) || node.children.count > 12 {
                     containers.append(node.element)
                 }
+                let rawChildren: [AXUIElement]
+                if node.role == kAXSplitGroupRole, let rightPane = node.children.last {
+                    rawChildren = [rightPane]
+                } else {
+                    rawChildren = Array(node.recentChildren)
+                }
                 // Gemini appends new conversation rows after the history.
-                let children = node.recentChildren.map(Node.init)
+                let children = rawChildren.compactMap { child -> Node? in
+                    guard (axValue(child, kAXRoleAttribute) as? String) != kAXOutlineRole else { return nil }
+                    return Node(child)
+                }
                 if let prompt = Prompt(card: node.element, children: children) {
                     prompts.append(prompt)
                     containers.append(node.element)
@@ -752,21 +861,14 @@ final class Monitor {
     private func emptyComposer(_ window: AXUIElement) -> Bool {
         let groups = Node(window).children.map(Node.init).filter { $0.role == kAXGroupRole }
         guard let split = groups.flatMap({ $0.children }).map(Node.init).first(where: { $0.role == kAXSplitGroupRole }),
-              let right = split.children.last.map(Node.init) else { return false }
-        // The start page has one additional scroll area around the composer.
-        var level = right.children.map(Node.init)
-        for _ in 0..<3 {
-            for item in level where item.role == kAXTextAreaRole {
-                return axValue(item.element, kAXValueAttribute) as? String == ""
-            }
-            level = level.filter { $0.role == kAXScrollAreaRole }.flatMap { $0.children }.map(Node.init)
-        }
-        return false
+              let right = split.children.last,
+              let resolved = resolveComposerPanel(in: right) else { return false }
+        return axValue(resolved.box, kAXValueAttribute) as? String == ""
     }
 
     private func visitPendingConversation() {
         guard Self.backgroundEnabled, (try? ApprovalRules.loadOrMigrate())?.allowsEverything == true else { return }
-        let windows = axValue(application, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        let windows = geminiMainWindows(application)
         let sidebars = windows.compactMap(Sidebar.init)
         let visible = Set(sidebars.map(\.selected))
         let pending = sidebars.flatMap(\.pending)
@@ -781,28 +883,29 @@ final class Monitor {
             var ignored: [AXUIElement] = []
             if findRecentItems(in: conversation, watching: &ignored, readScripts: false).prompt != nil { return }
         }
-        guard canSwitch(window), Sidebar(window)?.selected == original else { return }
+        guard canSwitch(window), Sidebar.selectedID(in: window) == original else { return }
         sidebarQueue.deferVisit(id, until: now + 90)
         // AXPress can report invalidUIElement even on a successful sidebar switch.
         // Check the new selection rather than retrying the click.
         AXUIElementPerformAction(target, kAXPressAction as CFString)
         defer {
-            if let current = Sidebar(window), current.selected == id, let previous = current.buttons[original],
+            if Sidebar.selectedID(in: window) == id,
+               let previous = Sidebar.button(for: original, in: window) ?? source.buttons[original],
                canSwitch(window), emptyComposer(window) {
                 AXUIElementPerformAction(previous, kAXPressAction as CFString)
                 for _ in 0..<8 {
                     Thread.sleep(forTimeInterval: 0.1)
-                    if let restored = Sidebar(window), restored.selected != id { break }
+                    if let restored = Sidebar.selectedID(in: window), restored != id { break }
                 }
             }
         }
-        let deadline = now + 3
+        let deadline = ProcessInfo.processInfo.systemUptime + 3
         while ProcessInfo.processInfo.systemUptime < deadline {
             Thread.sleep(forTimeInterval: 0.2)
             guard canSwitch(window) else { return }
-            guard let current = Sidebar(window) else { continue }
-            if current.selected == original { continue }
-            guard current.selected == id else { return }
+            guard let currentID = Sidebar.selectedID(in: window) else { continue }
+            if currentID == original { continue }
+            guard currentID == id else { return }
             guard let conversation = findConversation(in: Node(window)) else { continue }
             if hasFailedTurn(conversation) {
                 sidebarQueue.deferVisit(id, until: .infinity)
@@ -812,7 +915,7 @@ final class Monitor {
             guard let prompt = findRecentItems(in: conversation, watching: &ignored, readScripts: false).prompt,
                   let command = prompt.command else { continue }
             guard Self.backgroundEnabled, let rules = try? ApprovalRules.loadOrMigrate(), rules.autoApprovesUnderYolo(command),
-                  canSwitch(window), Sidebar(window)?.selected == id,
+                  canSwitch(window), Sidebar.selectedID(in: window) == id,
                   let confirmed = prompt.recheck(command: command) else { return }
             let result = pressReviewedPrompt(CommandReview(prompt: confirmed, command: command))
             if case .pressed(_, dismissed: true) = result {
