@@ -158,14 +158,14 @@ struct WorkerClient {
     return dict
   }
 
-  private func blockerInfo(_ snap: [String: Any]?) -> [String: Any] {
+  private func blockerInfo(_ snap: [String: Any]?, ignorePaused: Bool = false) -> [String: Any] {
     guard let snap, let state = snap["state"] as? String, !state.isEmpty else { return [:] }
+    if ignorePaused && state == "paused" { return [:] }
     let lang = configuredLanguage(from: try? loadSettings())
     if let hint = Self.blockingHint(for: state, lang: lang) {
       return ["worker_state": state, "blocked_reason": hint]
     }
-    let running = (snap["running"] as? Int) ?? 0
-    if !Self.normalStates.contains(state) && running == 0 {
+    if !Self.normalStates.contains(state) {
       return [
         "worker_state": state,
         "blocked_reason": L(
@@ -581,6 +581,40 @@ struct WorkerClient {
     return preview
   }
 
+  static func watchCommand(
+    for jobIDs: [String],
+    executablePath: String = ClientIntegration.resolvedExecutablePath()
+  ) -> String {
+    let escapedExe = executablePath.replacingOccurrences(of: "\"", with: "\\\"")
+    let joinedIDs = jobIDs.joined(separator: " ")
+    return "\"\(escapedExe)\" watch \(joinedIDs)"
+  }
+
+  static func nextStepHint(
+    state: String,
+    error: String?,
+    waitReason: String?,
+    hasBlocker: Bool,
+    watchCommand: String?
+  ) -> String? {
+    if state == "unconfirmed" {
+      return
+        "Do NOT resend submit. Call read-only recover_answer(job_id) once; if still unresolved, ask the user to inspect Gemini.app."
+    }
+    guard Self.busyStates.contains(state) else { return nil }
+    if hasBlocker || waitReason == "worker_blocked" {
+      return
+        "Stop waiting and report job_id + blocked_reason to the user. Call clear_blocker(confirm_clear=true) ONLY after explicit user confirmation."
+    }
+    let watchRef = watchCommand ?? "gemini-worker watch <job_id>"
+    if waitReason == "project_overlap" {
+      return
+        "Serialized behind an overlapping directory job. If you plan to continue after completion, run `\(watchRef)` in a background shell (0 tokens, wakes on finish/block) instead of ending the turn bare; pass disjoint subdirectories for future parallel jobs."
+    }
+    return
+      "If you plan to review or continue after completion, do NOT end your turn without a wakeup: run `\(watchRef)` in a background shell (0 tokens, wakes immediately; pass multiple job_ids to watch parallel jobs together), or poll result_by_id(wait_seconds=45) for short tasks (<2 min) or inside a lightweight subagent."
+  }
+
   static func recommendedClientAction(
     state: String,
     error: String?,
@@ -619,6 +653,11 @@ struct WorkerClient {
       default:
         return "watch_or_wait"
       }
+    case "running", "starting", "sending":
+      if hasBlocker {
+        return "ask_user_before_clear_blocker"
+      }
+      return "watch_or_wait"
     default:
       return "watch_or_wait"
     }
@@ -647,7 +686,11 @@ struct WorkerClient {
     var waitReason: String? = nil
     var hasBlocker = false
     if row.state == "running" {
-      for (k, v) in activeJobTelemetry(runnerSnapshot(), jobID: row.id, req: req) { out[k] = v }
+      let snap = runnerSnapshot()
+      for (k, v) in activeJobTelemetry(snap, jobID: row.id, req: req) { out[k] = v }
+      let blk = blockerInfo(snap, ignorePaused: true)
+      hasBlocker = !blk.isEmpty
+      for (k, v) in blk { out[k] = v }
     } else if row.state == "queued" {
       let snap = runnerSnapshot()
       let blk = blockerInfo(snap)
@@ -674,12 +717,26 @@ struct WorkerClient {
         out["answer"] = row.answer ?? NSNull()
       }
     }
-    out["client_action"] = Self.recommendedClientAction(
+    let action = Self.recommendedClientAction(
       state: row.state,
       error: row.error,
       waitReason: waitReason,
       hasBlocker: hasBlocker
     )
+    out["client_action"] = action
+    let watchCmd = Self.busyStates.contains(row.state) ? Self.watchCommand(for: [row.id]) : nil
+    if let watchCmd {
+      out["watch_command"] = watchCmd
+    }
+    if let nextStep = Self.nextStepHint(
+      state: row.state,
+      error: row.error,
+      waitReason: waitReason,
+      hasBlocker: hasBlocker,
+      watchCommand: watchCmd
+    ) {
+      out["next_step"] = nextStep
+    }
     return out
   }
 
@@ -867,8 +924,9 @@ struct WorkerClient {
       if isCancelled() { throw Problem("request_cancelled") }
       let row = try db.getJob(jobID)
       let mono = ProcessInfo.processInfo.systemUptime
-      if row.state == "queued" {
-        if !blockerInfo(runnerSnapshot()).isEmpty {
+      if row.state == "queued" || row.state == "running" {
+        let blk = blockerInfo(runnerSnapshot(), ignorePaused: row.state == "running")
+        if !blk.isEmpty {
           if blockedSince == nil {
             blockedSince = mono
           } else if mono - (blockedSince ?? mono) >= 2.0 {
@@ -992,16 +1050,30 @@ struct WorkerClient {
 
       let finished = rows.filter { !Self.busyStates.contains($0.state) }.map(\.id)
       if !finished.isEmpty {
-        return [
+        var out: [String: Any] = [
           "event": "job_finished",
           "triggered_ids": finished,
           "jobs": jobsView,
           "usage_summary": usageSummary,
         ]
+        let remaining = rows.filter { Self.busyStates.contains($0.state) }.map(\.id)
+        if !remaining.isEmpty {
+          out["remaining_active_ids"] = remaining
+          out["watch_remaining_command"] = Self.watchCommand(for: remaining)
+        }
+        return out
       }
 
       let hasQueued = rows.contains { $0.state == "queued" }
-      let blocker = hasQueued ? blockerInfo(snap) : [:]
+      let hasRunning = rows.contains { $0.state == "running" }
+      let blocker: [String: Any]
+      if hasQueued {
+        blocker = blockerInfo(snap, ignorePaused: false)
+      } else if hasRunning {
+        blocker = blockerInfo(snap, ignorePaused: true)
+      } else {
+        blocker = [:]
+      }
       if !blocker.isEmpty {
         if blockedSince == nil {
           blockedSince = nowMono
@@ -1010,6 +1082,9 @@ struct WorkerClient {
             "event": "worker_blocked",
             "jobs": jobsView,
             "usage_summary": usageSummary,
+            "client_action": "ask_user_before_clear_blocker",
+            "next_step":
+              "Stop waiting and report blocked_reason to the user. Call clear_blocker(confirm_clear=true) ONLY after explicit user confirmation.",
           ]
           for (k, v) in blocker { out[k] = v }
           return out

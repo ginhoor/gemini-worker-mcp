@@ -2,6 +2,17 @@
 
 All notable changes to **Gemini Worker MCP** are documented in this file.
 
+## [3.2.1] - 2026-12-15
+
+### Fixed
+- **Surface UI blockers for `running` jobs (eliminates silent "zombie" stalls)**: `status`, `result_by_id`, and `watch` previously checked `blockerInfo` only for `queued` jobs, hiding `draft_present` / `dialog_or_minimized` / `open_sidebar` / `menu_or_dialog_open` blockers when all active jobs were already `running` and preventing the daemon from switching conversations to collect finished replies. `running` jobs now immediately report `worker_state`, `blocked_reason`, `client_action: "ask_user_before_clear_blocker"`, and `next_step` (while still ignoring `paused`, which only pauses new `queued` dispatch), and `watch` / `result_by_id` short-circuit cleanly on persistent UI blockers.
+
+### Added
+- **Universal anti-drop wakeup hints (`watch_command`, `next_step`, `watch_remaining_command`, MCP `instructions`)**:
+  - Every in-flight `submit`, `followup`, `status`, and non-terminal `result_by_id` response now includes a ready-to-run `watch_command` and an inline `next_step` reminder so long-running agent sessions do not drop task chains after context compaction.
+  - Multi-job `watch` completion events now emit `remaining_active_ids` and `watch_remaining_command` when parallel jobs remain running.
+  - Added standard MCP `initialize.result.instructions` and updated `submit`/`followup` descriptions to guide all MCP clients uniformly toward zero-token background `watch` (with lightweight subagent or short-task `result_by_id` fallback).
+
 ## [3.2.0] - 2026-12-14
 
 ### Added
