@@ -2,6 +2,16 @@
 
 All notable changes to **Gemini Worker MCP** are documented in this file.
 
+## [3.3.0] - 2026-12-16
+
+### Added
+- **Read-Only GitHub Release Update Detection (`App/UpdateChecker.swift`)**:
+  - Added zero-dependency SemVer update checker querying GitHub Releases (`/releases/latest`) with conditional `ETag` (`If-None-Match` / `304`), 5s timeout, 24h automatic background cadence, and `0600` `update.json` cache.
+  - Strictly read-only & privacy-preserving: sends zero telemetry/user data, strictly allowlists `https://github.com/ginhoor/gemini-worker-mcp/` release URLs, never silently downloads or replaces signed binaries, and can be disabled in Settings (`check_for_updates: false`) or via `GEMINI_WORKER_NO_UPDATE_CHECK=1`.
+  - Surfaced non-intrusively in the menu bar dropdown (`✨ Update Available` + manual `Check for Updates…` with open-release & copy-upgrade-command actions), Settings header pill badge & Background tab controls, `GeminiWorker check-update [--cached]` CLI, `doctor` / `health_check` cached `update` fields, and the SEP-1865 MCP App live panel.
+- **Zero-Network Local MCP Subprocess Version Drift Notice**:
+  - `health_check`, `doctor`, and the SEP-1865 live panel now compare the running MCP/CLI process version (`client_version`) against the live menu-bar daemon version in `ready.json` (`version`). After a `--hot-upgrade`, stale long-lived MCP host subprocesses automatically surface `mcp_restart_recommended: true` and `client_version_notice` reminding users to restart the host client (e.g., DSH / Antigravity / Claude Code) to pick up updated tools and instructions.
+
 ## [3.2.3] - 2026-12-16
 
 ### Fixed
