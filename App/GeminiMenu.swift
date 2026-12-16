@@ -49,6 +49,9 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
   private var unreadableNoticeDismissed = false
   private var unreadableNoticeWork: DispatchWorkItem?
   private var stabilityCheckWork: DispatchWorkItem?
+  private var reconnectWork: DispatchWorkItem?
+  private var reconnectPID: pid_t?
+  private var reconnectAttempts = 0
   private var scriptStability: [String: Date] = [:]
   private var presentedReviews: [CommandReview] = []
   private var attemptedReviews: [CommandReview] = []
@@ -109,10 +112,17 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
       self.state.snapshot = value
       self.refreshSystemPermissions()
       self.refreshIcon()
-      if self.monitor == nil && self.state.accessibilityTrusted
+      if self.state.accessibilityTrusted
         && !NSRunningApplication.runningApplications(withBundleIdentifier: geminiBundleID).isEmpty
       {
-        self.connect()
+        if self.monitor == nil {
+          self.connect()
+        } else if self.monitor?.registeredAppNotificationCount == 0,
+          self.reconnectWork == nil,
+          value.state != "open_gemini" && value.state != "starting"
+        {
+          self.connect(force: true)
+        }
       }
     }
     worker.onUsage = { [weak self] usage in
@@ -142,6 +152,7 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     jevRequest?.task.cancel()
     unreadableNoticeWork?.cancel()
     stabilityCheckWork?.cancel()
+    reconnectWork?.cancel()
     monitor?.stopObserving()
   }
 
@@ -261,9 +272,15 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     if !force && pid != nil && pid == activePID && monitor != nil { return }
 
     monitor?.stopObserving()
+    reconnectWork?.cancel()
+    reconnectWork = nil
     cancelJev()
     monitor = nil
     activePID = nil
+    if pid != reconnectPID {
+      reconnectPID = pid
+      reconnectAttempts = 0
+    }
     pendingCount = 0
     presentedReviews.removeAll()
     attemptedReviews.removeAll()
@@ -297,6 +314,21 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     monitor = newMonitor
     activePID = pid
+    if newMonitor.registeredAppNotificationCount > 0 {
+      reconnectAttempts = 0
+    } else if let delay = axReconnectRetryDelay(attempt: reconnectAttempts) {
+      reconnectAttempts += 1
+      let expectedPID = pid
+      let work = DispatchWorkItem { [weak self] in
+        guard let self else { return }
+        self.reconnectWork = nil
+        if self.activePID == expectedPID && self.monitor?.registeredAppNotificationCount == 0 {
+          self.connect(force: true)
+        }
+      }
+      reconnectWork = work
+      DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
     updateStatus(L("正在检查 Gemini…", "Inspecting Gemini…"))
     newMonitor.scheduleScan()
   }

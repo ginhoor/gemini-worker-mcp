@@ -473,6 +473,16 @@ private struct Sidebar {
     }
 }
 
+func axReconnectRetryDelay(attempt: Int) -> TimeInterval? {
+    switch attempt {
+    case 0: return 1.0
+    case 1: return 2.0
+    case 2: return 4.0
+    case 3: return 8.0
+    default: return nil
+    }
+}
+
 final class Monitor {
     static var backgroundEnabled: Bool {
         get { !UserDefaults.standard.bool(forKey: "disableBackgroundVisits") }
@@ -499,6 +509,7 @@ final class Monitor {
     private var sidebarTimer: Timer?
     private var sweepRequested = false
     private var sidebarQueue = SidebarQueue()
+    private(set) var registeredAppNotificationCount = 0
 
     init(pid: pid_t, autoAllowReadOnly: Bool, onPrompts: ((Int, [CommandReview]) -> Void)? = nil) {
         self.application = AXUIElementCreateApplication(pid)
@@ -553,6 +564,7 @@ final class Monitor {
                          kAXFocusedUIElementChangedNotification, kAXLayoutChangedNotification, kAXCreatedNotification].filter {
             AXObserverAddNotification(result, application, $0 as CFString, context) == .success
         }
+        registeredAppNotificationCount = supported.count
         log("已连接 Gemini（PID \(pid)），应用级 AX 通知 \(supported.count) 项。")
         return true
     }
