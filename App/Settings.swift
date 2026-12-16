@@ -565,21 +565,21 @@ struct SettingsView: View {
           .foregroundStyle(.red)
         }
       }
-      Section(t("Gemini 命令卡片审批", "Gemini Command Approvals")) {
-        Toggle(t("全部自动允许（不弹窗）", "Auto-allow all Gemini command cards"), isOn: $approval.allowAll)
+      Section(t("Gemini 命令与权限卡片审批", "Gemini Command & Permission Approvals")) {
+        Toggle(t("全部自动允许（不弹窗）", "Auto-allow all Gemini cards"), isOn: $approval.allowAll)
           .disabled(rulesMissing)
         Text(
           t(
-            "打开后，Gemini 弹出的命令卡片将自动点「允许」（仍遵守 rules.json 中的 reviewCommands 强制人工审核名单）。",
-            "Automatically clicks Allow on Gemini command cards while still honoring reviewCommands in rules.json."
+            "打开后，Gemini 对话内嵌的命令卡片与权限确认卡片（如目录/应用访问权限、下载 Python 软件包等）将自动点「允许」（仍遵守 rules.json 中的 reviewCommands 强制人工审核名单，且绝不自动点击 macOS 系统弹窗）。",
+            "Automatically clicks Allow on inline Gemini command and permission cards (folder/app access, Python package downloads, etc.) while still honoring reviewCommands in rules.json and never touching macOS system sheets."
           )
         )
         .font(.callout).foregroundStyle(.secondary)
         Toggle(t("巡检后台会话（临时切换）", "Sweep background conversations"), isOn: $approval.backgroundVisits)
         Text(
           t(
-            "全部自动允许开启时，轮询侧栏中需要注意的会话，处理命令卡片后切回原对话。",
-            "When auto-allow is enabled, temporarily visits background conversations marked Needs Attention and returns."
+            "全部自动允许开启时，轮询侧栏中需要注意的会话，处理命令或权限卡片后切回原对话。",
+            "When auto-allow is enabled, temporarily visits background conversations marked Needs Attention, handles approval cards, and returns."
           )
         )
         .font(.callout).foregroundStyle(.secondary)

@@ -1360,4 +1360,229 @@ final class GeminiWorkerTests: XCTestCase {
         state: "error", error: "gemini_session_ended", waitReason: nil, hasBlocker: false,
         watchCommand: nil) ?? "").contains("Inspect local workspace"))
   }
+
+  // MARK: - Inline Permission Cards, Awaiting-Approval Watch & Partial AX Reconnect
+
+  func testInlinePermissionCardDetectionApprovalWatchAndPartialAXReconnect() throws {
+    // 1. Standard "Run command" card still matches as .command.
+    let commandCardNodes = [
+      CardNodeSnapshot(
+        role: kAXHeadingRole, identifier: "", label: "运行命令", value: "运行命令",
+        hasChildren: false, index: 0),
+      CardNodeSnapshot(
+        role: kAXStaticTextRole, identifier: "", label: "命令", value: "命令",
+        hasChildren: false, index: 1),
+      CardNodeSnapshot(
+        role: kAXStaticTextRole, identifier: "", label: "/bin/pwd", value: "/bin/pwd",
+        hasChildren: false, index: 2),
+      CardNodeSnapshot(
+        role: kAXButtonRole, identifier: "tab_stop_拒绝", label: "拒绝", value: "",
+        hasChildren: false, index: 3),
+      CardNodeSnapshot(
+        role: kAXButtonRole, identifier: "tab_stop_允许", label: "允许", value: "",
+        hasChildren: false, index: 4),
+    ]
+    let commandMatch = try XCTUnwrap(matchGeminiPromptCard(nodes: commandCardNodes))
+    XCTAssertEqual(commandMatch.kind, .command)
+    XCTAssertEqual(commandMatch.allowNodeIndex, 4)
+    XCTAssertEqual(commandMatch.denyNodeIndex, 3)
+    XCTAssertEqual(commandMatch.title, "运行命令")
+
+    // 2. Folder/app access permission card (取消 / Allow, even without tab_stop_* IDs).
+    let folderCardNodes = [
+      CardNodeSnapshot(
+        role: kAXStaticTextRole, identifier: "",
+        label: "要授予对“SampleProject”的访问权限吗？",
+        value: "要授予对“SampleProject”的访问权限吗？",
+        hasChildren: false, index: 0),
+      CardNodeSnapshot(
+        role: kAXStaticTextRole, identifier: "",
+        label: "要允许 Gemini 为完成任务而查看和控制“SampleProject”吗？",
+        value: "要允许 Gemini 为完成任务而查看和控制“SampleProject”吗？",
+        hasChildren: false, index: 1),
+      CardNodeSnapshot(
+        role: kAXButtonRole, identifier: "", label: "取消", value: "",
+        hasChildren: false, index: 2),
+      CardNodeSnapshot(
+        role: kAXButtonRole, identifier: "", label: "Allow", value: "",
+        hasChildren: false, index: 3),
+    ]
+    let folderMatch = try XCTUnwrap(matchGeminiPromptCard(nodes: folderCardNodes))
+    XCTAssertEqual(folderMatch.kind, .permission)
+    XCTAssertEqual(folderMatch.allowNodeIndex, 3)
+    XCTAssertEqual(folderMatch.denyNodeIndex, 2)
+    XCTAssertEqual(folderMatch.title, "要授予对“SampleProject”的访问权限吗？")
+    XCTAssertTrue((folderMatch.summary ?? "").contains("查看和控制"))
+
+    // 3. Python/PyPI package download permission card (不允许 / Allow).
+    let pypiCardNodes = [
+      CardNodeSnapshot(
+        role: kAXStaticTextRole, identifier: "",
+        label: "要让 Gemini 下载 Python 软件包，以便完成此任务吗？",
+        value: "要让 Gemini 下载 Python 软件包，以便完成此任务吗？",
+        hasChildren: false, index: 0),
+      CardNodeSnapshot(
+        role: kAXStaticTextRole, identifier: "",
+        label: "Gemini 需要从 Python 的官方软件包仓库 (PyPI) 下载经过验证的开源软件包。",
+        value: "Gemini 需要从 Python 的官方软件包仓库 (PyPI) 下载经过验证的开源软件包。",
+        hasChildren: false, index: 1),
+      CardNodeSnapshot(
+        role: kAXButtonRole, identifier: "", label: "不允许", value: "",
+        hasChildren: false, index: 2),
+      CardNodeSnapshot(
+        role: kAXButtonRole, identifier: "", label: "Allow", value: "",
+        hasChildren: false, index: 3),
+    ]
+    let pypiMatch = try XCTUnwrap(matchGeminiPromptCard(nodes: pypiCardNodes))
+    XCTAssertEqual(pypiMatch.kind, .permission)
+    XCTAssertEqual(pypiMatch.title, "要让 Gemini 下载 Python 软件包，以便完成此任务吗？")
+    XCTAssertTrue((pypiMatch.summary ?? "").contains("PyPI"))
+
+    // 4. English permission card (Don't allow / Allow).
+    let enCardNodes = [
+      CardNodeSnapshot(
+        role: kAXHeadingRole, identifier: "",
+        label: "Let Gemini download Python packages to complete this task?",
+        value: "", hasChildren: false, index: 0),
+      CardNodeSnapshot(
+        role: kAXButtonRole, identifier: "", label: "Don't allow", value: "",
+        hasChildren: false, index: 1),
+      CardNodeSnapshot(
+        role: kAXButtonRole, identifier: "", label: "Allow", value: "",
+        hasChildren: false, index: 2),
+    ]
+    let enMatch = try XCTUnwrap(matchGeminiPromptCard(nodes: enCardNodes))
+    XCTAssertEqual(enMatch.kind, .permission)
+    XCTAssertEqual(enMatch.title, "Let Gemini download Python packages to complete this task?")
+
+    // 5. Exclusions prevent false positives on replies, crash cards, sheets, and composers.
+    XCTAssertNil(
+      matchGeminiPromptCard(
+        nodes: pypiCardNodes + [
+          CardNodeSnapshot(
+            role: kAXButtonRole, identifier: "copy-button", label: "复制回答", value: "",
+            hasChildren: false, index: 4)
+        ]))
+    XCTAssertNil(
+      matchGeminiPromptCard(
+        nodes: pypiCardNodes + [
+          CardNodeSnapshot(
+            role: kAXSheetRole, identifier: "", label: "", value: "",
+            hasChildren: true, index: 4)
+        ]))
+    XCTAssertNil(
+      matchGeminiPromptCard(
+        nodes: pypiCardNodes + [
+          CardNodeSnapshot(
+            role: kAXButtonRole, identifier: "send_button", label: "发送", value: "",
+            hasChildren: false, index: 4)
+        ]))
+    XCTAssertNil(
+      matchGeminiPromptCard(nodes: [
+        CardNodeSnapshot(
+          role: kAXStaticTextRole, identifier: "", label: "出了点问题", value: "出了点问题",
+          hasChildren: false, index: 0),
+        CardNodeSnapshot(
+          role: kAXButtonRole, identifier: "", label: "返回", value: "",
+          hasChildren: false, index: 1),
+        CardNodeSnapshot(
+          role: kAXButtonRole, identifier: "", label: "重试", value: "",
+          hasChildren: false, index: 2),
+      ]))
+    XCTAssertNil(
+      matchGeminiPromptCard(nodes: [
+        CardNodeSnapshot(
+          role: kAXStaticTextRole, identifier: "", label: "Some heading", value: "Some heading",
+          hasChildren: false, index: 0),
+        CardNodeSnapshot(
+          role: kAXButtonRole, identifier: "", label: "Allow", value: "",
+          hasChildren: false, index: 1),
+      ]))
+
+    // 6. detectPendingApprovalCard catches permission cards even after long summary bullets.
+    let turnTailWithPyPICard = [
+      AnswerNode(role: "AXStaticText", id: "", label: "1. Build script completed.", text: "1. Build script completed."),
+      AnswerNode(role: "AXStaticText", id: "", label: "2. Verification passed.", text: "2. Verification passed."),
+      AnswerNode(
+        role: "AXStaticText", id: "",
+        label: "要让 Gemini 下载 Python 软件包，以便完成此任务吗？",
+        text: "要让 Gemini 下载 Python 软件包，以便完成此任务吗？"),
+      AnswerNode(
+        role: "AXStaticText", id: "",
+        label: "系统只会询问一次。", text: "系统只会询问一次。"),
+      AnswerNode(role: "AXButton", id: "", label: "不允许", text: ""),
+      AnswerNode(role: "AXButton", id: "", label: "Allow", text: ""),
+      AnswerNode(role: "AXStaticText", id: "", label: "正在等待输入", text: "正在等待输入"),
+    ]
+    XCTAssertEqual(
+      detectPendingApprovalCard(in: turnTailWithPyPICard),
+      "要让 Gemini 下载 Python 软件包，以便完成此任务吗？")
+    XCTAssertFalse(isGeminiSessionEndedCard(nodes: turnTailWithPyPICard))
+
+    let completedTurn = [
+      AnswerNode(role: "AXStaticText", id: "", label: "Done.", text: "Done."),
+      AnswerNode(role: "AXButton", id: "copy-button", label: "复制回答", text: ""),
+    ]
+    XCTAssertNil(detectPendingApprovalCard(in: completedTurn))
+
+    // 7. Partial AX observer notification registration triggers reconnect retry until all 5 attach.
+    XCTAssertTrue(shouldRetryAXObserverRegistration(registeredCount: 0, expectedCount: Monitor.expectedAppNotificationCount))
+    XCTAssertTrue(shouldRetryAXObserverRegistration(registeredCount: 3, expectedCount: Monitor.expectedAppNotificationCount))
+    XCTAssertFalse(shouldRetryAXObserverRegistration(registeredCount: 5, expectedCount: Monitor.expectedAppNotificationCount))
+
+    // 8. awaiting_approval telemetry flows through status, watch(approval_required), and MCPAppUI.
+    let dir = try makeTempDir("approval-watch")
+    let cfg = dir.appendingPathComponent("settings.json")
+    WorkerPaths.ensureDefaultSettingsIfNeeded(at: cfg)
+    let lockFD = Darwin.open(
+      dir.appendingPathComponent("runner.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+    XCTAssertGreaterThanOrEqual(lockFD, 0)
+    XCTAssertEqual(flock(lockFD, LOCK_EX | LOCK_NB), 0)
+    defer {
+      flock(lockFD, LOCK_UN)
+      close(lockFD)
+    }
+    let client = WorkerClient(dataDir: dir, configURL: cfg, allowLaunch: false)
+    let submitted = try client.enqueue(
+      request: try client.plan(prompt: "approval watch test"), requestID: "approval-watch-1")
+    let jobID = try XCTUnwrap(submitted["job_id"] as? String)
+    let db = try QueueStore(inDataDir: dir)
+    try db.exec("UPDATE jobs SET state='running' WHERE id=?", [.text(jobID)])
+
+    let promptTitle = "要让 Gemini 下载 Python 软件包，以便完成此任务吗？"
+    let readyPayload: [String: Any] = [
+      "state": "busy",
+      "running": 1,
+      "queued": 0,
+      "version": workerAppVersion,
+      "awaiting_approval_jobs": [jobID],
+      "active_jobs": [
+        jobID: [
+          "idle_s": 18,
+          "last_activity_at": Date().timeIntervalSince1970 - 18,
+          "awaiting_approval": true,
+          "approval_prompt": promptTitle,
+        ]
+      ],
+    ]
+    let readyData = try JSONSerialization.data(withJSONObject: readyPayload)
+    try readyData.write(to: dir.appendingPathComponent("ready.json"))
+
+    let st = try client.result(jobID: jobID, waitSeconds: 0, includeAnswer: false)
+    XCTAssertEqual(st["awaiting_approval"] as? Bool, true)
+    XCTAssertEqual(st["approval_prompt"] as? String, promptTitle)
+    XCTAssertEqual(st["client_action"] as? String, "ask_user_to_approve_in_gemini")
+    XCTAssertTrue((st["next_step"] as? String ?? "").contains("waiting for approval"))
+
+    let watchEvt = try client.watch(
+      jobIDs: [jobID], pollSeconds: 0.1, maxWait: 2.0, blockerGrace: 0.15)
+    XCTAssertEqual(watchEvt["event"] as? String, "approval_required")
+    XCTAssertEqual(watchEvt["triggered_ids"] as? [String], [jobID])
+    XCTAssertEqual(watchEvt["client_action"] as? String, "ask_user_to_approve_in_gemini")
+    XCTAssertEqual((watchEvt["approval_prompts"] as? [String: String])?[jobID], promptTitle)
+
+    let html = MCPAppUI.renderHTML(version: workerAppVersion)
+    XCTAssertTrue(html.contains("awaiting_approval"))
+    XCTAssertTrue(html.contains("awaiting approval"))
+  }
 }

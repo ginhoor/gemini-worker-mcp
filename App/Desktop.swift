@@ -802,13 +802,13 @@ private func findCompletedAnswerRow(_ s: Screen, _ prompt: String, allowFollowin
   if tail.joined().contains(where: { $0.id.hasPrefix("chat.failedTurnErr") }) {
     throw Problem("gemini_failed_turn")
   }
-  if tail.joined().contains(where: { ["tab_stop_允许", "tab_stop_Allow"].contains($0.id) }) {
+  let tailAnswerNodes = tail.joined().map {
+    AnswerNode(role: $0.role, id: $0.id, label: $0.label, text: $0.text)
+  }
+  if detectPendingApprovalCard(in: tailAnswerNodes) != nil {
     return nil
   }
   if s.button("stop_button") == nil {
-    let tailAnswerNodes = tail.joined().map {
-      AnswerNode(role: $0.role, id: $0.id, label: $0.label, text: $0.text)
-    }
     if isGeminiSessionEndedCard(nodes: tailAnswerNodes) {
       throw Problem("gemini_session_ended")
     }
@@ -1053,10 +1053,67 @@ func dispatchTurn(
 }
 
 enum Inspection {
-  case waiting(fingerprint: UInt64?, hasStop: Bool)
+  case waiting(fingerprint: UInt64?, hasStop: Bool, awaitingApproval: String? = nil)
   case canceled
   case stalledStopped
   case complete(String)
+}
+
+/// Detect a pending inline Gemini approval/permission card (e.g., "Run command",
+/// folder/app access consent, or Python package download consent) inside turn tail nodes.
+func detectPendingApprovalCard(in nodes: [AnswerNode]) -> String? {
+  guard
+    let allowIdx = nodes.lastIndex(where: {
+      isGeminiAllowButton(role: $0.role, identifier: $0.id, label: $0.label)
+    })
+  else { return nil }
+  // Never treat a turn that already emitted a completed response copy button after the button as pending.
+  if nodes[allowIdx...].contains(where: { isResponseCopyButton(id: $0.id, label: $0.label) }) {
+    return nil
+  }
+  let allowNode = nodes[allowIdx]
+  let low = max(0, allowIdx - 14)
+  let high = min(nodes.count - 1, allowIdx + 14)
+  let hasNearbyNegative = (low...high).contains { idx in
+    idx != allowIdx
+      && isGeminiNegativeButton(
+        role: nodes[idx].role, identifier: nodes[idx].id, label: nodes[idx].label)
+  }
+  guard hasNearbyNegative || allowButtonIDs.contains(allowNode.id) else { return nil }
+
+  let titleSearchLow = max(0, allowIdx - 18)
+  let ignoredTailTexts: Set<String> = [
+    "了解详情", "瞭解詳情", "learn more", "开源许可", "開源許可", "open source licenses",
+    "正在等待输入", "正在等待輸入", "waiting for input",
+  ]
+  var candidates: [String] = []
+  for idx in titleSearchLow..<allowIdx {
+    let n = nodes[idx]
+    guard n.role == "AXHeading" || n.role == "AXStaticText" else { continue }
+    let raw = (!n.text.isEmpty ? n.text : n.label).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard raw.count >= 2, raw.count <= 220 else { continue }
+    let lower = raw.lowercased()
+    if allowButtonLabels.contains(lower) || negativeButtonLabels.contains(lower)
+      || ignoredTailTexts.contains(lower)
+    {
+      continue
+    }
+    if commandTitles.contains(raw) {
+      return raw
+    }
+    candidates.append(raw)
+  }
+  if let question = candidates.last(where: {
+    $0.contains("？") || $0.contains("?") || $0.contains("权限") || $0.contains("權限")
+      || $0.lowercased().contains("allow ") || $0.lowercased().contains("grant ")
+      || $0.lowercased().contains("permission") || $0.lowercased().contains("download")
+  }) {
+    return question.count > 160 ? String(question.prefix(160)) + "…" : question
+  }
+  if let heading = candidates.last(where: { $0.count >= 4 && $0.count <= 120 }) {
+    return heading
+  }
+  return "Gemini approval required"
 }
 
 func normalizeProgressFragment(_ raw: String) -> String {
@@ -1129,9 +1186,7 @@ func isGeminiSessionEndedCard(nodes: [AnswerNode]) -> Bool {
   if nodes.contains(where: { isResponseCopyButton(id: $0.id, label: $0.label) }) {
     return false
   }
-  if nodes.contains(where: {
-    ["tab_stop_允许", "tab_stop_允許", "tab_stop_Allow", "tab_stop_許可"].contains($0.id)
-  }) {
+  if detectPendingApprovalCard(in: nodes) != nil {
     return false
   }
 
@@ -1734,7 +1789,8 @@ func inspectIdleTurnDisposition(
 func inspectTurn(
   _ app: AX, _ r: Request, _ cid: String, currentOnly: Bool = false,
   allowFollowingTurns: Bool = false, managedRunningConversations: Set<String> = [],
-  previousFingerprint: UInt64? = nil, stopIfStalled: Bool = false
+  previousFingerprint: UInt64? = nil, stopIfStalled: Bool = false,
+  allowAutoApprove: Bool = false
 ) throws -> Inspection {
   let start = try Screen(app)
   guard !currentOnly || start.current == cid else {
@@ -1749,10 +1805,12 @@ func inspectTurn(
   let allRows = live.rows
   // Progressive walk: inspect only the tail 4 rows first to avoid walking tens of thousands of
   // old AX nodes on every poll; fall back to 12 rows only if the prompt is further up.
-  var rows = allRows.suffix(4).map { $0.walk(16, limit: 2500) }
+  var sampledRows = Array(allRows.suffix(4))
+  var rows = sampledRows.map { $0.walk(16, limit: 2500) }
   var promptIndex = rows.lastIndex(where: { matchesPrompt($0, prompt) })
   if promptIndex == nil && allRows.count > 4 {
-    rows = allRows.suffix(12).map { $0.walk(18, limit: 8000) }
+    sampledRows = Array(allRows.suffix(12))
+    rows = sampledRows.map { $0.walk(18, limit: 8000) }
     promptIndex = rows.lastIndex(where: { matchesPrompt($0, prompt) })
   }
   guard let i = promptIndex else {
@@ -1763,9 +1821,10 @@ func inspectTurn(
     if !currentOnly && stopIfStalled {
       throw Problem(hasStop ? "stalled_timeout_stop_unconfirmed" : "stalled_timeout_check_gemini")
     }
-    return .waiting(fingerprint: nil, hasStop: hasStop)
+    return .waiting(fingerprint: nil, hasStop: hasStop, awaitingApproval: nil)
   }
   let rawTail = rows.dropFirst(i + 1)
+  let rawTailRoots = Array(sampledRows.dropFirst(i + 1))
   let tail: ArraySlice<[AX]>
   if allowFollowingTurns {
     tail = rawTail.prefix(while: { !isFollowingPromptRow($0) })
@@ -1775,11 +1834,28 @@ func inspectTurn(
     }
     tail = rawTail
   }
+  let tailRoots = Array(rawTailRoots.prefix(tail.count))
   if tail.joined().contains(where: { $0.id.hasPrefix("chat.failedTurnErr") }) {
     throw Problem("gemini_failed_turn")
   }
   let tailNodes = tail.joined().map {
     AnswerNode(role: $0.role, id: $0.id, label: $0.label, text: $0.text)
+  }
+  var pendingApproval = detectPendingApprovalCard(in: tailNodes)
+  if pendingApproval != nil && allowAutoApprove && !currentOnly && canDrive(app),
+    let rules = try? ApprovalRules.loadOrMigrate(), rules.allowsEverything,
+    let cardPrompt = findFirstGeminiPrompt(in: tailRoots),
+    let reviewText = cardPrompt.reviewText,
+    rules.autoApprovesUnderYolo(reviewText, isLocalScript: false)
+  {
+    if pressAndConfirmInlinePrompt(cardPrompt, expectedText: reviewText) {
+      log(
+        cardPrompt.kind == .permission
+          ? "已自动放行在途会话中的 Gemini 权限确认卡片。"
+          : "已自动放行在途会话中的 Gemini 命令确认卡片。")
+      pendingApproval = nil
+      return .waiting(fingerprint: nil, hasStop: true, awaitingApproval: nil)
+    }
   }
   let fp = computeProgressFingerprint(totalRows: allRows.count, tailNodes: tailNodes)
   let progressed = previousFingerprint == nil || fp != previousFingerprint
@@ -1815,21 +1891,21 @@ func inspectTurn(
       if try pressVerifiedStop(stop, failureError: "stop_unconfirmed") {
         return .canceled
       }
-      return .waiting(fingerprint: fp, hasStop: true)
+      return .waiting(fingerprint: fp, hasStop: true, awaitingApproval: pendingApproval)
     }
     if !currentOnly && stopIfStalled && !progressed {
       if try pressVerifiedStop(stop, failureError: "stalled_timeout_stop_unconfirmed") {
         return .stalledStopped
       }
-      return .waiting(fingerprint: fp, hasStop: true)
+      return .waiting(fingerprint: fp, hasStop: true, awaitingApproval: pendingApproval)
     }
-    return .waiting(fingerprint: fp, hasStop: true)
+    return .waiting(fingerprint: fp, hasStop: true, awaitingApproval: pendingApproval)
   }
   if isGeminiSessionEndedCard(nodes: tailNodes) {
     throw Problem("gemini_session_ended")
   }
   guard try findCompletedAnswerRow(live, prompt, allowFollowingTurns: allowFollowingTurns) != nil else {
-    if isGeminiSessionEndedCard(nodes: paneOverlayAnswerNodes(live)) {
+    if pendingApproval == nil && isGeminiSessionEndedCard(nodes: paneOverlayAnswerNodes(live)) {
       throw Problem("gemini_session_ended")
     }
     switch inspectIdleTurnDisposition(
@@ -1843,7 +1919,7 @@ func inspectTurn(
     case .stalledStopped:
       return .stalledStopped
     case .waiting:
-      return .waiting(fingerprint: fp, hasStop: false)
+      return .waiting(fingerprint: fp, hasStop: false, awaitingApproval: pendingApproval)
     }
   }
   nap(0.45)
@@ -1851,7 +1927,7 @@ func inspectTurn(
   guard final.current == cid,
     let text = try collectAnswer(final, prompt, allowFollowingTurns: allowFollowingTurns)
   else {
-    return .waiting(fingerprint: fp, hasStop: false)
+    return .waiting(fingerprint: fp, hasStop: false, awaitingApproval: pendingApproval)
   }
   if isGeminiServerErrorReply(text) {
     throw Problem("gemini_server_error")

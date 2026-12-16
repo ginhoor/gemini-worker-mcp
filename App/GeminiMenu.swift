@@ -117,7 +117,11 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
       {
         if self.monitor == nil {
           self.connect()
-        } else if self.monitor?.registeredAppNotificationCount == 0,
+        } else if let registered = self.monitor?.registeredAppNotificationCount,
+          registered == 0
+            || (shouldRetryAXObserverRegistration(
+              registeredCount: registered,
+              expectedCount: Monitor.expectedAppNotificationCount) && self.reconnectAttempts == 0),
           self.reconnectWork == nil,
           value.state != "open_gemini" && value.state != "starting"
         {
@@ -314,7 +318,10 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     monitor = newMonitor
     activePID = pid
-    if newMonitor.registeredAppNotificationCount > 0 {
+    if !shouldRetryAXObserverRegistration(
+      registeredCount: newMonitor.registeredAppNotificationCount,
+      expectedCount: Monitor.expectedAppNotificationCount)
+    {
       reconnectAttempts = 0
     } else if let delay = axReconnectRetryDelay(attempt: reconnectAttempts) {
       reconnectAttempts += 1
@@ -322,7 +329,12 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
       let work = DispatchWorkItem { [weak self] in
         guard let self else { return }
         self.reconnectWork = nil
-        if self.activePID == expectedPID && self.monitor?.registeredAppNotificationCount == 0 {
+        if self.activePID == expectedPID,
+          let registered = self.monitor?.registeredAppNotificationCount,
+          shouldRetryAXObserverRegistration(
+            registeredCount: registered,
+            expectedCount: Monitor.expectedAppNotificationCount)
+        {
           self.connect(force: true)
         }
       }
@@ -700,12 +712,14 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
         submitApproval(candidate, trigger: .automatic)
         return
       }
-      if !candidate.isLocalScript && rules?.allows(candidate.command) == true {
+      if !candidate.isLocalScript && !candidate.isPermissionCard && rules?.allows(candidate.command) == true {
         submitApproval(candidate, trigger: .automatic)
         return
       }
       if !presentedReviews.contains(where: candidate.matches) {
-        if !candidate.isLocalScript, let rules, rules.shouldReviewWithJev(candidate.command) {
+        if !candidate.isLocalScript && !candidate.isPermissionCard,
+          let rules, rules.shouldReviewWithJev(candidate.command)
+        {
           reviewWithJev(candidate, rules: rules)
           return
         }
@@ -871,13 +885,14 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
       firstPresentation = false
     }
     let isLocal = candidate?.isLocalScript == true
+    let isPermission = candidate?.isPermissionCard == true
     let rememberAllowed =
-      !isLocal && (candidate.map { rules?.requiresReview($0.command) == false } ?? false)
+      !isLocal && !isPermission && (candidate.map { rules?.requiresReview($0.command) == false } ?? false)
     let adbHost =
       rememberAllowed
       ? candidate.flatMap { adbConnectionHost($0.command, sdkRoots: rules?.sdkRoots ?? []) } : nil
     let canRememberParts =
-      !isLocal && (candidate.flatMap { rules?.rememberableParts(in: $0.command) } != nil)
+      !isLocal && !isPermission && (candidate.flatMap { rules?.rememberableParts(in: $0.command) } != nil)
     let window = CommandReviewPanel(
       review: candidate, rememberAllowed: canRememberParts, adbHost: adbHost,
       notice: notice,
@@ -936,11 +951,18 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
           saved = self.modifyRules { rules in
             rules.recordManualApproval(candidate.command, remember: remember)
           }
+        } else {
+          log(
+            candidate.isPermissionCard
+              ? "已自动放行前台会话中的 Gemini 权限确认卡片。"
+              : "已自动放行前台会话中的 Gemini 命令确认卡片。")
         }
         self.pendingCount = max(0, self.pendingCount - 1)
         self.updateStatus(
           saved
-            ? L("已确认原命令卡片关闭", "Command card approved & dismissed")
+            ? (candidate.isPermissionCard
+              ? L("已确认 Gemini 权限卡片关闭", "Permission card approved & dismissed")
+              : L("已确认原命令卡片关闭", "Command card approved & dismissed"))
             : L("已允许，但审批记录未保存", "Allowed, but failed to save rules"))
       case .pressed(let error, false):
         let uncertain = error == .success || error == .cannotComplete
@@ -993,7 +1015,9 @@ private final class CommandReviewPanel: NSPanel, NSWindowDelegate {
     title =
       review?.isLocalScript == true
       ? L("审核本机执行脚本", "Review Local Script")
-      : L("审核 Gemini 命令", "Review Gemini Command")
+      : (review?.isPermissionCard == true
+        ? L("审核 Gemini 权限请求", "Review Gemini Permission")
+        : L("审核 Gemini 命令", "Review Gemini Command"))
     level = .floating
     collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
     isReleasedWhenClosed = false
@@ -1020,7 +1044,11 @@ private final class CommandReviewPanel: NSPanel, NSWindowDelegate {
       ? L(
         "核对下方带 # gemini-worker:run 标记的脚本，再决定是否在本机执行。",
         "Review the # gemini-worker:run script below before running it locally.")
-      : L("核对下方命令，再决定是否允许这次执行。", "Review the command below before approving it.")
+      : (review.isPermissionCard
+        ? L(
+          "核对下方 Gemini 内嵌权限请求，再决定是否点击「允许」。",
+          "Review the inline Gemini permission request below before clicking Allow.")
+        : L("核对下方命令，再决定是否允许这次执行。", "Review the command below before approving it."))
     let description = NSTextField(wrappingLabelWithString: notice ?? defaultDescription)
     let scroll = NSScrollView()
     scroll.hasVerticalScroller = true
@@ -1064,9 +1092,11 @@ private final class CommandReviewPanel: NSPanel, NSWindowDelegate {
         "Remember ADB connect & device listing for \(adbHost) across port changes.")
     } else {
       progress.stringValue =
-        rememberable
-        ? L("会分别记住每条完整命令，下次组合时仍可复用。", "Each exact command will be remembered for reuse.")
-        : L("适用于当前这张命令卡片。", "Applies only to this command card.")
+        review.isPermissionCard
+        ? L("仅适用于当前这张 Gemini 权限确认卡片。", "Applies only to this Gemini permission card.")
+        : (rememberable
+          ? L("会分别记住每条完整命令，下次组合时仍可复用。", "Each exact command will be remembered for reuse.")
+          : L("适用于当前这张命令卡片。", "Applies only to this command card."))
     }
     progress.textColor = .secondaryLabelColor
     let stack = addContent([description, scroll, progress, buttons])

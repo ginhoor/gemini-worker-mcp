@@ -2,6 +2,21 @@
 
 All notable changes to **Gemini Worker MCP** are documented in this file.
 
+## [3.3.3] - 2026-12-16
+
+### Added
+- **Unified inline Gemini permission card detection & auto-allow (`App/GeminiAX.swift`, `App/GeminiMenu.swift`, `App/Desktop.swift`)**:
+  - Generalized approval card matching beyond `"运行命令"` / `"Run command"` (`Deny` / `Allow`) to also recognize Gemini's inline permission/consent cards such as folder/app access prompts (`"要授予对...的访问权限吗？"` with `取消` / `Allow`) and Python package download prompts (`"要让 Gemini 下载 Python 软件包，以便完成此任务吗？"` with `不允许` / `Allow`), supporting both flat and shallowly nested SwiftUI button groups while never touching macOS system sheets (`AXSheet`).
+  - Under Auto-Allow (`autoAllowAllCommands: true`), inline permission cards are automatically approved across foreground conversations, visible background sidebar sweeps (`visitPendingConversation`), and in-flight scheduler polls (`inspectTurn` — even when a conversation has scrolled off-screen), while still honoring `reviewCommands`.
+  - When Auto-Allow is off, inline permission cards open the review panel with dedicated permission-request labels (without command-remembering or Jev command scoring).
+- **Explicit `awaiting_approval` telemetry & `watch` `approval_required` event (`App/Queue.swift`, `App/WorkerClient.swift`, `App/MCPAppUI.swift`)**:
+  - Running jobs waiting on an unapproved inline card now surface `awaiting_approval: true`, `approval_prompt`, and `client_action: "ask_user_to_approve_in_gemini"` across `status`, `result_by_id`, `health_check`, `ready.json`, and the SEP-1865 live panel.
+  - `GeminiWorker watch` emits `event: "approval_required"` after `blockerGrace` (default 5s) instead of waiting silently until `stall_timeout`, and `result_by_id` short-circuits after 4s of persistent pending approval.
+
+### Fixed
+- **Tightened AX observer reconnect for partial registrations (`App/GeminiAX.swift`, `App/GeminiMenu.swift`)**: Retries AX observer registration with bounded exponential backoff (`1s → 2s → 4s → 8s`) whenever fewer than all 5 app-level notifications attach during cold `Gemini.app` startup (previously retried only at `0`), and adds a 12s fallback foreground scan when background sweeps are disabled.
+- **Fixed nested-card dismissal verification (`App/GeminiAX.swift`)**: Dismissal checks now verify both `AXUIElement` validity on the Allow button and full card `recheck`, preventing false-positive dismissal reports when the Allow button lives inside a nested HStack group.
+
 ## [3.3.2] - 2026-12-16
 
 ### Fixed
