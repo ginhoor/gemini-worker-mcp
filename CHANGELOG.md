@@ -2,6 +2,14 @@
 
 All notable changes to **Gemini Worker MCP** are documented in this file.
 
+## [3.2.3] - 2026-12-16
+
+### Fixed
+- **Eliminate continuous Gemini.app & WindowServer high CPU from off-screen sidebar AXOutline traversal (`App/Desktop.swift`, `App/GeminiAX.swift`, `App/Queue.swift`, `App/Doctor.swift`)**:
+  - `Screen(app)` now resolves the active sidebar selection in O(1) via `AXSelectedRows` (falling back to `AXVisibleRows`) and batches AX attributes via `AXUIElementCopyMultipleAttributeValues`, avoiding full off-screen `AXOutline` row materialization on every poll.
+  - Approval-card monitoring (`GeminiAX.swift`) now gates sidebar sweeps via `shouldTriggerSidebarSweep` and scans visible rows lazily instead of repeatedly traversing hundreds of off-screen conversations.
+  - Increased idle scheduler probe interval from `5s` to `15s` in `ready` / `paused` states (`idleProbeIntervalSeconds(state:)`), and exposed `sidebar_visible_conversation_count` alongside `sidebar_conversation_count` in `GeminiWorker doctor`.
+
 ## [3.2.2] - 2026-12-16
 
 ### Improved
