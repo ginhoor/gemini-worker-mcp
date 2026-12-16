@@ -200,7 +200,7 @@ func findComposerLocation(inRightPaneChildren children: [ComposerTreeNode]) -> C
   return nestedMatches[0]
 }
 
-private func axFirstChild(_ element: AX) -> AX? {
+func axFirstChild(_ element: AX) -> AX? {
   var count = 0
   let attr = kAXChildrenAttribute as CFString
   if AXUIElementGetAttributeValueCount(element, attr, &count) == .success {
@@ -215,7 +215,60 @@ private func axFirstChild(_ element: AX) -> AX? {
   return element.children.first
 }
 
-private func resolveComposerPanel(in right: AX) -> (panel: AX, box: AX)? {
+func axOutlineRowCount(_ outline: AX) -> Int {
+  var count = 0
+  if AXUIElementGetAttributeValueCount(outline, kAXRowsAttribute as CFString, &count) == .success {
+    return count
+  }
+  if AXUIElementGetAttributeValueCount(outline, kAXChildrenAttribute as CFString, &count) == .success {
+    return count
+  }
+  return 0
+}
+
+func resolveSidebarSelection(
+  newChatSelected: Bool,
+  selectedRowIDs: [String],
+  visibleSelectedIDs: [String]
+) -> String? {
+  var ids: [String] = []
+  func appendUnique(_ id: String) {
+    if !ids.contains(id) { ids.append(id) }
+  }
+  if newChatSelected { appendUnique("new") }
+  for id in selectedRowIDs { appendUnique(id) }
+  if ids.isEmpty {
+    for id in visibleSelectedIDs { appendUnique(id) }
+  }
+  return ids.count == 1 ? ids[0] : nil
+}
+
+struct SidebarRowButton {
+  let element: AX
+  let id: String
+  let selected: Bool
+  let description: String?
+}
+
+func sidebarConversationButton(fromRow row: AX, includeDescription: Bool = false) -> SidebarRowButton? {
+  guard let cell = axFirstChild(row), let btn = axFirstChild(cell) else { return nil }
+  let attrs: [String] = includeDescription
+    ? [kAXRoleAttribute, kAXIdentifierAttribute, kAXSelectedAttribute, kAXDescriptionAttribute]
+    : [kAXRoleAttribute, kAXIdentifierAttribute, kAXSelectedAttribute]
+  var result: CFArray?
+  let status = AXUIElementCopyMultipleAttributeValues(btn, attrs as CFArray, [], &result)
+  guard status == .success, let values = result as? [AnyObject], values.count == attrs.count else {
+    return nil
+  }
+  let role = values[0] as? String ?? ""
+  let id = values[1] as? String ?? ""
+  guard role == kAXButtonRole, id.hasPrefix("sidebar.conversation.") else { return nil }
+  let selected = (values[2] as? Bool) == true
+  let description = includeDescription ? (values[3] as? String) : nil
+  return SidebarRowButton(element: btn, id: id, selected: selected, description: description)
+}
+
+func resolveComposerPanel(in right: AX) -> (panel: AX, box: AX)? {
   let rightChildren = right.children
   var directMatches: [AX] = []
   for child in rightChildren where child.role == "AXScrollArea" {
@@ -251,7 +304,11 @@ private func resolveComposerPanel(in right: AX) -> (panel: AX, box: AX)? {
 
 struct Screen {
   let pane: AX, composer: AX, box: AX
-  let buttons: [String: AX], current: String
+  let outline: AX
+  let newChatButton: AX?
+  let current: String
+  private let knownButtons: [String: AX]
+
   init(_ app: AX) throws {
     let windows = geminiMainWindows(app)
     try require(windows.count == 1, "need_one_gemini_window")
@@ -272,27 +329,131 @@ struct Screen {
       controls.filter { $0.role == "AXScrollArea" }.flatMap { $0.children }.first {
         $0.role == "AXOutline"
       }, "open_sidebar")
-    var b: [String: AX] = [:]
-    b["new"] = controls.first {
+    let newChat = controls.first {
       $0.role == "AXButton" && isNewChatButtonLabel($0.label)
     } ?? controls.first {
       $0.role == "AXButton" && $0.id != "sidebar_toggle" && !$0.id.hasPrefix("sidebar.conversation.")
     }
-    for row in outline.children {
-      if let btn = row.children.first?.children.first, btn.id.hasPrefix("sidebar.conversation.") {
-        b[btn.id] = btn
+    var cached: [String: AX] = [:]
+    if let newChat { cached["new"] = newChat }
+
+    // Resolve current selection via AXSelectedRows (O(1)) without materializing off-screen rows.
+    let newChatSelected = newChat?.selected == true
+    var selectedRowIDs: [String] = []
+    if let selectedRows = ax(outline, kAXSelectedRowsAttribute) as? [AX] {
+      for row in selectedRows {
+        if let btn = sidebarConversationButton(fromRow: row) {
+          cached[btn.id] = btn.element
+          if btn.selected { selectedRowIDs.append(btn.id) }
+        }
       }
     }
-    let selected = b.filter { $0.value.selected }
-    try require(selected.count == 1, "ambiguous_selection")
-    current = selected.first!.key
-    buttons = b
+
+    var visibleSelectedIDs: [String] = []
+    if !newChatSelected && selectedRowIDs.isEmpty,
+      let visibleRows = ax(outline, kAXVisibleRowsAttribute) as? [AX]
+    {
+      for row in visibleRows {
+        if let btn = sidebarConversationButton(fromRow: row) {
+          cached[btn.id] = btn.element
+          if btn.selected { visibleSelectedIDs.append(btn.id) }
+        }
+      }
+    }
+
+    let resolvedCurrent = try need(
+      resolveSidebarSelection(
+        newChatSelected: newChatSelected,
+        selectedRowIDs: selectedRowIDs,
+        visibleSelectedIDs: visibleSelectedIDs
+      ), "ambiguous_selection")
+
     guard let resolved = resolveComposerPanel(in: right) else {
       throw Problem("composer_not_ready")
     }
+    self.outline = outline
+    self.newChatButton = newChat
+    self.knownButtons = cached
+    self.current = resolvedCurrent
     box = resolved.box
     composer = resolved.panel
     pane = right
+  }
+
+  var sidebarRowCount: Int { axOutlineRowCount(outline) }
+
+  func visibleConversationButtons() -> [String: AX] {
+    var result = knownButtons
+    if let visibleRows = ax(outline, kAXVisibleRowsAttribute) as? [AX] {
+      for row in visibleRows {
+        if let btn = sidebarConversationButton(fromRow: row), result[btn.id] == nil {
+          result[btn.id] = btn.element
+        }
+      }
+    }
+    return result
+  }
+
+  var visibleConversationCount: Int {
+    let all = visibleConversationButtons()
+    return all.keys.filter { $0 != "new" }.count
+  }
+
+  func visibleConversationIDs() -> Set<String> {
+    Set(visibleConversationButtons().keys)
+  }
+
+  func sidebarButton(for target: String, allowOffscreenScan: Bool = true) -> AX? {
+    if target == "new" { return newChatButton }
+    if let cached = knownButtons[target] { return cached }
+
+    // Check currently materialized visible rows first to avoid off-screen SwiftUI row churn.
+    var visitedRowIndices = Set<Int>()
+    if let visibleRows = ax(outline, kAXVisibleRowsAttribute) as? [AX] {
+      for row in visibleRows {
+        if let idx = ax(row, kAXIndexAttribute) as? Int {
+          visitedRowIndices.insert(idx)
+        }
+        if let btn = sidebarConversationButton(fromRow: row), btn.id == target {
+          return btn.element
+        }
+      }
+    }
+    guard allowOffscreenScan else { return nil }
+
+    // On-demand fallback for explicit navigation to an older off-screen conversation:
+    // scan in small chunks and stop immediately on first match.
+    var totalRows = 0
+    if AXUIElementGetAttributeValueCount(outline, kAXRowsAttribute as CFString, &totalRows)
+      == .success, totalRows > 0
+    {
+      let batchSize = 16
+      var offset = 0
+      while offset < totalRows {
+        let len = min(batchSize, totalRows - offset)
+        var cfRows: CFArray?
+        guard
+          AXUIElementCopyAttributeValues(
+            outline, kAXRowsAttribute as CFString, offset, len, &cfRows) == .success,
+          let rows = cfRows as? [AX], !rows.isEmpty
+        else { break }
+        for (i, row) in rows.enumerated() {
+          if visitedRowIndices.contains(offset + i) { continue }
+          if let btn = sidebarConversationButton(fromRow: row), btn.id == target {
+            return btn.element
+          }
+        }
+        offset += rows.count
+      }
+      return nil
+    }
+
+    for row in outline.children {
+      if let btn = sidebarConversationButton(fromRow: row), btn.id == target {
+        return btn.element
+      }
+    }
+    return nil
   }
   var controls: [AX] { composer.children }
   func button(_ id: String) -> AX? { controls.first { $0.id == id } }
@@ -506,7 +667,7 @@ func select(_ app: AX, _ target: String, from s: Screen, leavingRunning: Bool = 
       try live.idle(leavingRunning: leavingRunning)
       try require(canDrive(app), "user_interacting")
     }
-    try need(live.buttons[target], "conversation_not_in_sidebar").press()
+    try need(live.sidebarButton(for: target), "conversation_not_in_sidebar").press()
     nap(0.32)
     if let after = try? until(attempt == 0 ? 4.0 : 5.0, "switch_failed", {
       guard let cur = try? Screen(app), cur.current == target else { return nil as Screen? }
@@ -790,7 +951,7 @@ func dispatchTurn(
   let dest = r.conversation ?? "new"
   var s = try select(app, dest, from: readyStart, leavingRunning: leavingRunning)
   s = try ensureIdleScreen(app, s, recentWorkerPrompts: recentWorkerPrompts)
-  let existing = Set(s.buttons.keys)
+  let existing: Set<String> = dest == "new" ? s.visibleConversationIDs() : []
   if dest == "new" {
     try require(!containsSelection(s), "existing_attachment")
     if s.mode != mode {
@@ -1279,7 +1440,7 @@ func isUsageReloadButton(help: String, description: String, title: String) -> Bo
   return labels.contains(where: { ["重新加载", "重新載入", "Reload", "Refresh", "刷新", "再読み込み"].contains($0) })
 }
 
-private func isGeminiSettingsWindow(_ w: AX) -> Bool {
+func isGeminiSettingsWindow(_ w: AX) -> Bool {
   let id = w.id
   guard id != "open-panel" else { return false }
   let title = ax(w, "AXTitle") as? String ?? ""

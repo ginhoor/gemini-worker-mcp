@@ -1064,4 +1064,70 @@ final class GeminiWorkerTests: XCTestCase {
       request: "POST \(path) HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer \(tokFull.token)\r\nMcp-Session-Id: \(sid)\r\nContent-Type: application/json\r\nContent-Length: \(pingBody.utf8.count)\r\n\r\n\(pingBody)")
     XCTAssertEqual(rAfterDel.status, 404)
   }
+
+  func testSidebarSelectionSweepCooldownAndIdleProbeInterval() {
+    // 1. O(1) sidebar selection via newChat + AXSelectedRows with AXVisibleRows fallback.
+    XCTAssertEqual(
+      resolveSidebarSelection(newChatSelected: true, selectedRowIDs: [], visibleSelectedIDs: []),
+      "new")
+    XCTAssertEqual(
+      resolveSidebarSelection(
+        newChatSelected: false,
+        selectedRowIDs: ["sidebar.conversation.c_offscreen"],
+        visibleSelectedIDs: []),
+      "sidebar.conversation.c_offscreen")
+    XCTAssertEqual(
+      resolveSidebarSelection(
+        newChatSelected: false,
+        selectedRowIDs: ["sidebar.conversation.c_dup", "sidebar.conversation.c_dup"],
+        visibleSelectedIDs: []),
+      "sidebar.conversation.c_dup")
+    XCTAssertEqual(
+      resolveSidebarSelection(
+        newChatSelected: false,
+        selectedRowIDs: [],
+        visibleSelectedIDs: ["sidebar.conversation.c_visible"]),
+      "sidebar.conversation.c_visible")
+    // Ambiguous selection (both newChat and conversation, or multiple rows, or none) -> nil.
+    XCTAssertNil(
+      resolveSidebarSelection(
+        newChatSelected: true,
+        selectedRowIDs: ["sidebar.conversation.c_1"],
+        visibleSelectedIDs: []))
+    XCTAssertNil(
+      resolveSidebarSelection(
+        newChatSelected: false,
+        selectedRowIDs: ["sidebar.conversation.c_1", "sidebar.conversation.c_2"],
+        visibleSelectedIDs: []))
+    XCTAssertNil(
+      resolveSidebarSelection(
+        newChatSelected: false,
+        selectedRowIDs: [],
+        visibleSelectedIDs: []))
+
+    // 2. Sidebar sweep gating prevents overlapping/back-to-back storms.
+    XCTAssertFalse(
+      shouldTriggerSidebarSweep(
+        backgroundEnabled: false, scanInProgress: false, now: 100, lastSweepCompleted: 0,
+        minInterval: 12))
+    XCTAssertFalse(
+      shouldTriggerSidebarSweep(
+        backgroundEnabled: true, scanInProgress: true, now: 100, lastSweepCompleted: 0,
+        minInterval: 12))
+    XCTAssertFalse(
+      shouldTriggerSidebarSweep(
+        backgroundEnabled: true, scanInProgress: false, now: 111.9, lastSweepCompleted: 100,
+        minInterval: 12))
+    XCTAssertTrue(
+      shouldTriggerSidebarSweep(
+        backgroundEnabled: true, scanInProgress: false, now: 112.0, lastSweepCompleted: 100,
+        minInterval: 12))
+
+    // 3. Steady-state idle probe uses 15s interval; blocker/recovery states keep 5s responsiveness.
+    XCTAssertEqual(idleProbeIntervalSeconds(state: "ready"), 15.0)
+    XCTAssertEqual(idleProbeIntervalSeconds(state: "paused"), 15.0)
+    XCTAssertEqual(idleProbeIntervalSeconds(state: "draft_present"), 5.0)
+    XCTAssertEqual(idleProbeIntervalSeconds(state: "open_gemini"), 5.0)
+    XCTAssertEqual(idleProbeIntervalSeconds(state: "starting"), 5.0)
+  }
 }
