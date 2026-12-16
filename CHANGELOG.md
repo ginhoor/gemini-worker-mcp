@@ -2,6 +2,14 @@
 
 All notable changes to **Gemini Worker MCP** are documented in this file.
 
+## [3.3.2] - 2026-12-16
+
+### Fixed
+- **Fail fast on Gemini Task session-ended crash cards (`App/Desktop.swift`, `App/Queue.swift`, `App/WorkerClient.swift`)**:
+  - Added multi-signal detection (`isGeminiSessionEndedCard`) for Gemini's fatal session-ended card (e.g., `"出了点问题 / 会话异常结束。请重试，可从之前的消息重新开始对话。"` with `Back` / `Retry` buttons), which lacks both `chat.failedTurnErr` identifiers and `copy-button` / `stop_button`.
+  - Checked in both conversation tail rows and non-composer pane overlays (strictly guarded against `copy-button` and approval buttons to prevent false positives).
+  - Immediately transitions affected jobs to `state: "error"`, `error: "gemini_session_ended"`, `client_action: "inspect_workspace_before_retry"` (waking `watch` and releasing `project_overlap` locks within seconds instead of waiting until `stall_timeout`).
+
 ## [3.3.1] - 2026-12-16
 
 ### Fixed

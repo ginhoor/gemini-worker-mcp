@@ -609,6 +609,10 @@ struct WorkerClient {
       return
         "Do NOT resend submit. Call read-only recover_answer(job_id) once; if still unresolved, ask the user to inspect Gemini.app."
     }
+    if state == "error" && error == "gemini_session_ended" {
+      return
+        "Gemini session ended unexpectedly (error card in Gemini.app). Inspect local workspace state for any partial edits before resubmitting with a new request_id."
+    }
     guard Self.busyStates.contains(state) else { return nil }
     let watchRef = watchCommand ?? "gemini-worker watch <job_id>"
     if cancelRequested {
@@ -646,7 +650,7 @@ struct WorkerClient {
       return "stopped_no_rollback"
     case "error":
       switch error {
-      case "stalled_timeout":
+      case "stalled_timeout", "gemini_session_ended":
         return "inspect_workspace_before_retry"
       case "gemini_server_error":
         return "retry_with_new_request_id_after_inspect"

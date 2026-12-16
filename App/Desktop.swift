@@ -805,6 +805,14 @@ private func findCompletedAnswerRow(_ s: Screen, _ prompt: String, allowFollowin
   if tail.joined().contains(where: { ["tab_stop_允许", "tab_stop_Allow"].contains($0.id) }) {
     return nil
   }
+  if s.button("stop_button") == nil {
+    let tailAnswerNodes = tail.joined().map {
+      AnswerNode(role: $0.role, id: $0.id, label: $0.label, text: $0.text)
+    }
+    if isGeminiSessionEndedCard(nodes: tailAnswerNodes) {
+      throw Problem("gemini_session_ended")
+    }
+  }
   guard s.button("stop_button") == nil,
     let row = tail.last(where: { $0.contains(where: { isResponseCopyButton(id: $0.id, label: $0.label) }) })
   else { return nil }
@@ -1113,6 +1121,109 @@ func isGeminiServerErrorReply(_ text: String) -> Bool {
     "an error occurred. please try again.",
   ]
   return exact.contains(normalized)
+}
+
+/// Detect Gemini's fatal session-ended error card (e.g., "出了点问题 / 会话异常结束。请重试，可从之前的消息重新开始对话。" + "返回 / 重试")
+/// which has neither a `chat.failedTurnErr` identifier nor a `copy-button` nor a `stop_button`.
+func isGeminiSessionEndedCard(nodes: [AnswerNode]) -> Bool {
+  if nodes.contains(where: { isResponseCopyButton(id: $0.id, label: $0.label) }) {
+    return false
+  }
+  if nodes.contains(where: {
+    ["tab_stop_允许", "tab_stop_允許", "tab_stop_Allow", "tab_stop_許可"].contains($0.id)
+  }) {
+    return false
+  }
+
+  let exactTitles: Set<String> = [
+    "出了点问题", "出了点问题。",
+    "出了點問題", "出了點問題。",
+    "something went wrong", "something went wrong.",
+    "发生错误", "发生错误。",
+    "發生錯誤", "發生錯誤。",
+    "an error occurred", "an error occurred.",
+    "問題が発生しました", "問題が発生しました。",
+  ]
+  let bodyMarkers: [String] = [
+    "会话异常结束",
+    "會話異常結束",
+    "从之前的消息重新开始对话",
+    "從之前的訊息重新開始對話",
+    "session ended unexpectedly",
+    "conversation ended unexpectedly",
+    "ended unexpectedly",
+    "restart the conversation",
+    "start the conversation again",
+    "resume from the previous message",
+    "セッションが予期せず終了",
+  ]
+  let retryLabels: Set<String> = [
+    "重试", "重試", "retry", "try again", "再試行",
+  ]
+  let backLabels: Set<String> = [
+    "返回", "back", "go back", "戻る",
+  ]
+
+  var hasExactTitle = false
+  var hasBodyMarker = false
+  var hasRetryButton = false
+  var hasBackButton = false
+
+  for node in nodes {
+    let rawTexts = [node.label, node.text]
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { !$0.isEmpty }
+    let lowerID = node.id.lowercased()
+
+    if node.role == "AXButton" {
+      if rawTexts.contains(where: { retryLabels.contains($0.lowercased()) })
+        || lowerID.contains("retry") || lowerID.contains("重试") || lowerID.contains("重試")
+      {
+        hasRetryButton = true
+      }
+      if rawTexts.contains(where: { backLabels.contains($0.lowercased()) })
+        || lowerID.hasSuffix("_back") || lowerID.contains("返回")
+      {
+        hasBackButton = true
+      }
+      continue
+    }
+
+    for raw in rawTexts {
+      let lower = raw.lowercased()
+      if raw.count <= 60 && exactTitles.contains(lower) {
+        hasExactTitle = true
+      } else if raw.count <= 220 {
+        let firstLine =
+          raw.split(whereSeparator: \.isNewline).first
+          .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? ""
+        if exactTitles.contains(firstLine) {
+          hasExactTitle = true
+        }
+      }
+      if raw.count <= 260 && bodyMarkers.contains(where: { lower.contains($0) }) {
+        hasBodyMarker = true
+      }
+    }
+  }
+
+  return (hasExactTitle && hasBodyMarker)
+    || (hasExactTitle && hasRetryButton)
+    || (hasBodyMarker && hasRetryButton)
+    || (hasRetryButton && hasBackButton && (hasExactTitle || hasBodyMarker))
+}
+
+private func paneOverlayAnswerNodes(_ s: Screen) -> [AnswerNode] {
+  var result: [AnswerNode] = []
+  for child in s.pane.children {
+    if CFEqual(child, s.composer) || child.role == "AXScrollArea" || child.role == "AXOutline" {
+      continue
+    }
+    for n in child.walk(8, limit: 160) {
+      result.append(AnswerNode(role: n.role, id: n.id, label: n.label, text: n.text))
+    }
+  }
+  return result
 }
 
 func shouldAutoClearReturnedDraft(composerText: String, jobPrompt: String) -> Bool {
@@ -1714,7 +1825,13 @@ func inspectTurn(
     }
     return .waiting(fingerprint: fp, hasStop: true)
   }
+  if isGeminiSessionEndedCard(nodes: tailNodes) {
+    throw Problem("gemini_session_ended")
+  }
   guard try findCompletedAnswerRow(live, prompt, allowFollowingTurns: allowFollowingTurns) != nil else {
+    if isGeminiSessionEndedCard(nodes: paneOverlayAnswerNodes(live)) {
+      throw Problem("gemini_session_ended")
+    }
     switch inspectIdleTurnDisposition(
       currentOnly: currentOnly,
       isCanceled: canceled(r),

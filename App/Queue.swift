@@ -585,7 +585,7 @@ final class DesktopQueue {
         }
       }
     } catch let e as Problem {
-      if e.message == "gemini_server_error" {
+      if e.message == "gemini_server_error" || e.message == "gemini_session_ended" {
         lastActivity.removeValue(forKey: id)
         lastActivityWall.removeValue(forKey: id)
         lastFingerprint.removeValue(forKey: id)

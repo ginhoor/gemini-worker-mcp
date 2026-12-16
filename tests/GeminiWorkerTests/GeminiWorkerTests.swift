@@ -1295,5 +1295,69 @@ final class GeminiWorkerTests: XCTestCase {
     let html = MCPAppUI.renderHTML(version: workerAppVersion)
     XCTAssertTrue(html.contains("force: true"))
     XCTAssertTrue(html.contains("Confirm Force Cancel"))
+
+    // 4. Gemini Task session-ended error card detection (zh-Hans, en, merged text, and zero false positives).
+    let zhCrashCard = [
+      AnswerNode(role: "AXStaticText", id: "", label: "出了点问题", text: "出了点问题"),
+      AnswerNode(
+        role: "AXStaticText", id: "",
+        label: "会话异常结束。请重试，可从之前的消息重新开始对话。",
+        text: "会话异常结束。请重试，可从之前的消息重新开始对话。"),
+      AnswerNode(role: "AXButton", id: "", label: "返回", text: ""),
+      AnswerNode(role: "AXButton", id: "", label: "重试", text: ""),
+    ]
+    XCTAssertTrue(isGeminiSessionEndedCard(nodes: zhCrashCard))
+
+    let enCrashCard = [
+      AnswerNode(role: "AXHeading", id: "", label: "Something went wrong", text: ""),
+      AnswerNode(
+        role: "AXStaticText", id: "",
+        label: "The session ended unexpectedly. Please try again to restart the conversation.",
+        text: ""),
+      AnswerNode(role: "AXButton", id: "", label: "Back", text: ""),
+      AnswerNode(role: "AXButton", id: "", label: "Retry", text: ""),
+    ]
+    XCTAssertTrue(isGeminiSessionEndedCard(nodes: enCrashCard))
+
+    let mergedTextCrashCard = [
+      AnswerNode(
+        role: "AXStaticText", id: "",
+        label: "出了点问题\n会话异常结束。请重试，可从之前的消息重新开始对话。",
+        text: "")
+    ]
+    XCTAssertTrue(isGeminiSessionEndedCard(nodes: mergedTextCrashCard))
+
+    // Normal completed reply discussing error strings must NEVER trigger false positive.
+    let normalReplyDiscussingErrors = [
+      AnswerNode(role: "AXStaticText", id: "", label: "出了点问题", text: "出了点问题"),
+      AnswerNode(role: "AXStaticText", id: "", label: "会话异常结束", text: "会话异常结束"),
+      AnswerNode(role: "AXButton", id: "copy-button", label: "复制回答", text: ""),
+    ]
+    XCTAssertFalse(isGeminiSessionEndedCard(nodes: normalReplyDiscussingErrors))
+
+    // Long prose/code snippet mentioning the strings without an exact title or retry button must NEVER trigger.
+    let longCodeMention = [
+      AnswerNode(
+        role: "AXStaticText", id: "",
+        label: String(repeating: "// context ", count: 30) + "出了点问题 会话异常结束",
+        text: "")
+    ]
+    XCTAssertFalse(isGeminiSessionEndedCard(nodes: longCodeMention))
+
+    // Approval card must NEVER trigger session-ended detection.
+    let approvalCard = [
+      AnswerNode(role: "AXStaticText", id: "", label: "运行命令", text: ""),
+      AnswerNode(role: "AXButton", id: "tab_stop_Allow", label: "Allow", text: ""),
+    ]
+    XCTAssertFalse(isGeminiSessionEndedCard(nodes: approvalCard))
+
+    XCTAssertEqual(
+      WorkerClient.recommendedClientAction(
+        state: "error", error: "gemini_session_ended", waitReason: nil, hasBlocker: false),
+      "inspect_workspace_before_retry")
+    XCTAssertTrue(
+      (WorkerClient.nextStepHint(
+        state: "error", error: "gemini_session_ended", waitReason: nil, hasBlocker: false,
+        watchCommand: nil) ?? "").contains("Inspect local workspace"))
   }
 }
