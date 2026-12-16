@@ -5,11 +5,49 @@ import os
 let axLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? defaultBundleID, category: "Accessibility")
 
 let geminiBundleID = "com.google.GeminiMacOS"
-private let allowButtonIDs: Set<String> = ["tab_stop_允许", "tab_stop_允許", "tab_stop_Allow", "tab_stop_許可"]
-private let denyButtonIDs: Set<String> = ["tab_stop_拒绝", "tab_stop_拒絕", "tab_stop_Deny", "tab_stop_拒否"]
-private let commandTitles: Set<String> = ["运行命令", "執行命令", "Run command", "コマンドを実行"]
+let allowButtonIDs: Set<String> = ["tab_stop_允许", "tab_stop_允許", "tab_stop_Allow", "tab_stop_許可"]
+let allowButtonLabels: Set<String> = ["允许", "允許", "allow", "許可"]
+private let commandDenyButtonIDs: Set<String> = ["tab_stop_拒绝", "tab_stop_拒絕", "tab_stop_Deny", "tab_stop_拒否"]
+private let commandDenyButtonLabels: Set<String> = ["拒绝", "拒絕", "deny", "拒否"]
+let negativeButtonIDs: Set<String> = [
+    "tab_stop_拒绝", "tab_stop_拒絕", "tab_stop_Deny", "tab_stop_拒否",
+    "tab_stop_不允许", "tab_stop_不允許", "tab_stop_取消", "tab_stop_Cancel",
+    "tab_stop_Don't allow", "tab_stop_Don’t allow", "tab_stop_Do not allow",
+    "tab_stop_Disallow", "tab_stop_Decline", "tab_stop_キャンセル", "tab_stop_許可しない",
+]
+let negativeButtonLabels: Set<String> = [
+    "拒绝", "拒絕", "deny", "拒否",
+    "不允许", "不允許", "don't allow", "don’t allow", "do not allow", "disallow", "decline",
+    "取消", "cancel", "キャンセル", "許可しない",
+]
+let commandTitles: Set<String> = ["运行命令", "執行命令", "Run command", "コマンドを実行"]
 private let inlineCommandLabels: Set<String> = ["命令", "Command", "コマンド"]
+private let ignoredPermissionCardTexts: Set<String> = [
+    "了解详情", "瞭解詳情", "learn more", "开源许可", "開源許可", "open source licenses",
+    "正在等待输入", "正在等待輸入", "waiting for input",
+]
 private let recentConversationRowCount = 8
+
+func isGeminiAllowButton(role: String, identifier: String, label: String) -> Bool {
+    guard role == kAXButtonRole else { return false }
+    if allowButtonIDs.contains(identifier) { return true }
+    let normalized = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return !normalized.isEmpty && allowButtonLabels.contains(normalized)
+}
+
+func isGeminiNegativeButton(role: String, identifier: String, label: String) -> Bool {
+    guard role == kAXButtonRole else { return false }
+    if negativeButtonIDs.contains(identifier) { return true }
+    let normalized = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return !normalized.isEmpty && negativeButtonLabels.contains(normalized)
+}
+
+func isGeminiCommandDenyButton(role: String, identifier: String, label: String) -> Bool {
+    guard role == kAXButtonRole else { return false }
+    if commandDenyButtonIDs.contains(identifier) { return true }
+    let normalized = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return !normalized.isEmpty && commandDenyButtonLabels.contains(normalized)
+}
 let readOnlyCommands = ["/usr/bin/true", "/bin/pwd", "/usr/bin/uname -m"]
 let defaultReadOnlyCommands = Set(readOnlyCommands)
 let defaultADBSDKRoots: Set<String> = ["Library/Android/sdk", "android-sdk"]
@@ -203,24 +241,218 @@ struct Node {
     }
 }
 
+enum GeminiPromptKind: String, Equatable {
+    case command
+    case permission
+}
+
+struct CardNodeSnapshot: Equatable {
+    let role: String
+    let identifier: String
+    let label: String
+    let value: String
+    let hasChildren: Bool
+    let index: Int
+}
+
+struct PromptCardMatch: Equatable {
+    let kind: GeminiPromptKind
+    let allowNodeIndex: Int
+    let denyNodeIndex: Int
+    let title: String?
+    let summary: String?
+}
+
+func matchGeminiPromptCard(nodes: [CardNodeSnapshot]) -> PromptCardMatch? {
+    guard !nodes.isEmpty else { return nil }
+    let excludedIDs: Set<String> = ["copy-button", "send_button", "stop_button", "tab_stop_model_selector"]
+    for node in nodes {
+        if node.role == kAXSheetRole || node.role == kAXTextAreaRole || node.role == kAXOutlineRole {
+            return nil
+        }
+        if excludedIDs.contains(node.identifier)
+            || node.identifier.hasPrefix("sidebar.conversation.")
+            || node.identifier.hasPrefix("chat.failedTurnErr")
+            || isResponseCopyButton(id: node.identifier, label: node.label)
+        {
+            return nil
+        }
+    }
+
+    let allowNodes = nodes.filter {
+        isGeminiAllowButton(role: $0.role, identifier: $0.identifier, label: $0.label)
+    }
+    let negativeNodes = nodes.filter {
+        isGeminiNegativeButton(role: $0.role, identifier: $0.identifier, label: $0.label)
+    }
+    guard allowNodes.count == 1, negativeNodes.count == 1,
+          allowNodes[0].index != negativeNodes[0].index
+    else { return nil }
+
+    let allowNode = allowNodes[0]
+    let negativeNode = negativeNodes[0]
+
+    // 1. Standard Gemini "Run command" card.
+    if isGeminiCommandDenyButton(role: negativeNode.role, identifier: negativeNode.identifier, label: negativeNode.label),
+       let titleNode = nodes.first(where: { node in
+           guard node.role == kAXHeadingRole || node.role == kAXStaticTextRole else { return false }
+           let candidate = (!node.value.isEmpty ? node.value : node.label)
+               .trimmingCharacters(in: .whitespacesAndNewlines)
+           return commandTitles.contains(candidate)
+       })
+    {
+        let title = (!titleNode.value.isEmpty ? titleNode.value : titleNode.label)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return PromptCardMatch(
+            kind: .command,
+            allowNodeIndex: allowNode.index,
+            denyNodeIndex: negativeNode.index,
+            title: title,
+            summary: nil
+        )
+    }
+
+    // 2. Inline Gemini permission/consent card (folder/app access, PyPI packages, etc.).
+    var headingTitle: String?
+    var snippets: [String] = []
+    for node in nodes where node.role == kAXHeadingRole || node.role == kAXStaticTextRole {
+        let raw = (!node.value.isEmpty ? node.value : node.label)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard raw.count >= 2, raw.count <= 600 else { continue }
+        let lower = raw.lowercased()
+        if allowButtonLabels.contains(lower) || negativeButtonLabels.contains(lower)
+            || ignoredPermissionCardTexts.contains(lower)
+        {
+            continue
+        }
+        if node.role == kAXHeadingRole, headingTitle == nil {
+            headingTitle = raw
+        }
+        if snippets.last != raw && !snippets.contains(raw) {
+            snippets.append(raw)
+        }
+    }
+    guard !snippets.isEmpty else { return nil }
+
+    let title = headingTitle ?? snippets.first(where: { $0.count >= 4 }) ?? snippets[0]
+    let joined = snippets.prefix(3).joined(separator: "\n")
+    let summary = joined.count > 480 ? String(joined.prefix(480)) + "…" : joined
+    return PromptCardMatch(
+        kind: .permission,
+        allowNodeIndex: allowNode.index,
+        denyNodeIndex: negativeNode.index,
+        title: title,
+        summary: summary
+    )
+}
+
 struct Prompt {
     let card: AXUIElement
     let allow: AXUIElement
+    let kind: GeminiPromptKind
+    let title: String?
     let command: String?
+    let summary: String?
+
+    var reviewText: String? {
+        switch kind {
+        case .command: return command
+        case .permission: return summary ?? title
+        }
+    }
+
+    private static let excludedCardContainerRoles: Set<String> = [
+        kAXWindowRole, kAXSplitGroupRole, kAXOutlineRole, kAXTableRole,
+        kAXListRole, kAXScrollAreaRole, kAXSheetRole,
+    ]
+
+    private static func snapshot(_ node: Node, index: Int) -> CardNodeSnapshot {
+        let value = axValue(node.element, kAXValueAttribute) as? String ?? ""
+        let label = node.label ?? ""
+        return CardNodeSnapshot(
+            role: node.role,
+            identifier: node.identifier,
+            label: label,
+            value: value,
+            hasChildren: !node.children.isEmpty,
+            index: index
+        )
+    }
+
+    private static func collectShallowSubtree(
+        from root: Node, maxDepth: Int = 3, limit: Int = 40
+    ) -> [Node]? {
+        var collected: [Node] = []
+        var stack: [(Node, Int)] = [(root, 0)]
+        while let (current, depth) = stack.popLast() {
+            collected.append(current)
+            if collected.count > limit { return nil }
+            guard depth < maxDepth, !current.children.isEmpty else { continue }
+            if current.role == kAXOutlineRole || current.role == kAXSheetRole { return nil }
+            let nextChildren = current.children.prefix(24).map(Node.init)
+            for child in nextChildren.reversed() {
+                stack.append((child, depth + 1))
+            }
+        }
+        return collected
+    }
 
     init?(card: AXUIElement, children: [Node]) {
-        let allow = children.filter { $0.role == kAXButtonRole && allowButtonIDs.contains($0.identifier) }
-        let deny = children.filter { $0.role == kAXButtonRole && denyButtonIDs.contains($0.identifier) }
-        guard allow.count == 1, deny.count == 1,
-              children.contains(where: { node in
-                  guard node.role == kAXHeadingRole || node.role == kAXStaticTextRole,
-                        let label = node.label else { return false }
-                  return commandTitles.contains(label)
-              }) else { return nil }
+        // Fast path: match direct children (flat command or permission cards).
+        let directSnapshots = children.enumerated().map { Self.snapshot($0.element, index: $0.offset) }
+        if let directMatch = matchGeminiPromptCard(nodes: directSnapshots) {
+            self.card = card
+            self.allow = children[directMatch.allowNodeIndex].element
+            self.kind = directMatch.kind
+            self.title = directMatch.title
+            if directMatch.kind == .command {
+                self.command = Self.readCommand(from: children)
+                self.summary = nil
+            } else {
+                self.command = nil
+                self.summary = directMatch.summary
+            }
+            return
+        }
 
+        // Shallow nested-card fallback: handle SwiftUI VStack(text) + HStack(buttons) cards,
+        // while skipping parent containers whenever a single direct child already forms a tighter card.
+        let cardRole = axValue(card, kAXRoleAttribute) as? String ?? ""
+        guard !Self.excludedCardContainerRoles.contains(cardRole),
+              children.count >= 2, children.count <= 24
+        else { return nil }
+
+        var flattenedNodes: [Node] = []
+        var flattenedSnapshots: [CardNodeSnapshot] = []
+        for child in children {
+            guard let subtree = Self.collectShallowSubtree(from: child, maxDepth: 3, limit: 40) else {
+                return nil
+            }
+            let childSnapshots = subtree.enumerated().map { Self.snapshot($0.element, index: $0.offset) }
+            if matchGeminiPromptCard(nodes: childSnapshots) != nil {
+                // A tighter single direct child already matches; let traversal descend to it.
+                return nil
+            }
+            for node in subtree {
+                let idx = flattenedNodes.count
+                flattenedNodes.append(node)
+                flattenedSnapshots.append(Self.snapshot(node, index: idx))
+                if flattenedNodes.count > 40 { return nil }
+            }
+        }
+
+        guard let nestedMatch = matchGeminiPromptCard(nodes: flattenedSnapshots) else { return nil }
         self.card = card
-        self.allow = allow[0].element
-        command = Self.readCommand(from: children)
+        self.allow = flattenedNodes[nestedMatch.allowNodeIndex].element
+        self.kind = nestedMatch.kind
+        self.title = nestedMatch.title
+        if nestedMatch.kind == .command {
+            self.command = Self.readCommand(from: children) ?? Self.readCommand(from: flattenedNodes)
+            self.summary = nil
+        } else {
+            self.command = nil
+            self.summary = nestedMatch.summary
+        }
     }
 
     private static func readCommand(from children: [Node]) -> String? {
@@ -243,13 +475,18 @@ struct Prompt {
         return value
     }
 
-    func recheck(command: String) -> Prompt? {
+    func recheck(text: String) -> Prompt? {
         let children = Node(card).children.map(Node.init)
         guard let current = Prompt(card: card, children: children),
+              current.kind == kind,
               CFEqual(current.allow, allow),
-              let currentCommand = current.command,
-              command.utf8.elementsEqual(currentCommand.utf8) else { return nil }
+              let currentText = current.reviewText,
+              text.utf8.elementsEqual(currentText.utf8) else { return nil }
         return current
+    }
+
+    func recheck(command: String) -> Prompt? {
+        recheck(text: command)
     }
 }
 
@@ -275,6 +512,16 @@ struct CommandReview {
     var isLocalScript: Bool {
         if case .localScript = target { return true }
         return false
+    }
+
+    var isPermissionCard: Bool {
+        if case .geminiCard(let prompt) = target { return prompt.kind == .permission }
+        return false
+    }
+
+    var promptTitle: String? {
+        if case .geminiCard(let prompt) = target { return prompt.title }
+        return nil
     }
 
     var localScript: MarkedLocalScript? {
@@ -483,6 +730,49 @@ func axReconnectRetryDelay(attempt: Int) -> TimeInterval? {
     }
 }
 
+func shouldRetryAXObserverRegistration(registeredCount: Int, expectedCount: Int) -> Bool {
+    registeredCount < expectedCount
+}
+
+func findFirstGeminiPrompt(in rows: [AXUIElement], maxBudgetPerRow: Int = 72) -> Prompt? {
+    let branches: Set<String> = [kAXRowRole, kAXCellRole, kAXGroupRole, kAXScrollAreaRole, kAXListRole]
+    let deadline = ProcessInfo.processInfo.systemUptime + 0.8
+    for rowElement in rows.reversed() {
+        var stack = [Node(rowElement)]
+        for _ in 0..<maxBudgetPerRow {
+            guard ProcessInfo.processInfo.systemUptime < deadline, let node = stack.popLast() else { break }
+            guard !node.children.isEmpty else { continue }
+            let children = node.children.suffix(24).map(Node.init)
+            if let prompt = Prompt(card: node.element, children: children) {
+                return prompt
+            }
+            stack.append(contentsOf: children.filter { child in
+                branches.contains(child.role) && !child.children.isEmpty
+            })
+        }
+    }
+    return nil
+}
+
+@discardableResult
+func pressAndConfirmInlinePrompt(_ prompt: Prompt, expectedText: String) -> Bool {
+    guard let confirmed = prompt.recheck(text: expectedText),
+          (axValue(confirmed.allow, kAXEnabledAttribute) as? Bool) == true
+    else { return false }
+    AXUIElementSetMessagingTimeout(confirmed.allow, 2)
+    let result = AXUIElementPerformAction(confirmed.allow, kAXPressAction as CFString)
+    guard result == .success || result == .cannotComplete else { return false }
+    for _ in 0..<6 {
+        var roleRef: CFTypeRef?
+        let allowState = AXUIElementCopyAttributeValue(confirmed.allow, kAXRoleAttribute as CFString, &roleRef)
+        if allowState == .invalidUIElement || confirmed.recheck(text: expectedText) == nil {
+            return true
+        }
+        Thread.sleep(forTimeInterval: 0.12)
+    }
+    return false
+}
+
 final class Monitor {
     static var backgroundEnabled: Bool {
         get { !UserDefaults.standard.bool(forKey: "disableBackgroundVisits") }
@@ -530,6 +820,12 @@ final class Monitor {
 
     private var context: UnsafeMutableRawPointer { Unmanaged.passUnretained(self).toOpaque() }
 
+    static let appNotifications = [
+        kAXWindowCreatedNotification, kAXFocusedWindowChangedNotification,
+        kAXFocusedUIElementChangedNotification, kAXLayoutChangedNotification, kAXCreatedNotification,
+    ]
+    static var expectedAppNotificationCount: Int { appNotifications.count }
+
     func observe(pid: pid_t) -> Bool {
         var result: AXObserver?
         let status = AXObserverCreate(pid, { _, _, _, context in
@@ -545,27 +841,30 @@ final class Monitor {
             let timer = Timer(timeInterval: minSweepInterval, repeats: true) { [weak self] _ in
                 guard let self else { return }
                 let now = ProcessInfo.processInfo.systemUptime
-                guard shouldTriggerSidebarSweep(
+                if shouldTriggerSidebarSweep(
                     backgroundEnabled: Self.backgroundEnabled,
                     scanInProgress: self.scanScheduled,
                     now: now,
                     lastSweepCompleted: self.lastSweepCompletedUptime,
                     minInterval: self.minSweepInterval
-                ) else { return }
-                self.sweepRequested = true
-                self.scheduleScan()
+                ) {
+                    self.sweepRequested = true
+                    self.scheduleScan()
+                } else if !self.scanScheduled, (now - self.lastScanUptime) >= self.minSweepInterval {
+                    // Fallback foreground poll in case Gemini drops an AX layout notification.
+                    self.scheduleScan()
+                }
             }
             timer.tolerance = 2.0
             RunLoop.main.add(timer, forMode: .common)
             sidebarTimer = timer
         }
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(result), .commonModes)
-        let supported = [kAXWindowCreatedNotification, kAXFocusedWindowChangedNotification,
-                         kAXFocusedUIElementChangedNotification, kAXLayoutChangedNotification, kAXCreatedNotification].filter {
+        let supported = Self.appNotifications.filter {
             AXObserverAddNotification(result, application, $0 as CFString, context) == .success
         }
         registeredAppNotificationCount = supported.count
-        log("已连接 Gemini（PID \(pid)），应用级 AX 通知 \(supported.count) 项。")
+        log("已连接 Gemini（PID \(pid)），应用级 AX 通知 \(supported.count)/\(Self.expectedAppNotificationCount) 项。")
         return true
     }
 
@@ -707,7 +1006,7 @@ final class Monitor {
             let watchRow = offset < 5
             var remainingWatches = 6
             var stack = [row]
-            let budget = watchRow ? 48 : 24
+            let budget = watchRow ? 72 : 24
             var markedReplyText: String?
             var copyResponseButton: AXUIElement?
             for _ in 0..<budget {
@@ -829,7 +1128,7 @@ final class Monitor {
     func scan() {
         let (windowCount, containers, prompts, scripts) = findPrompts()
         if initial {
-            log("已扫描 \(windowCount) 个 Gemini 窗口，找到 \(prompts.count) 张命令确认卡片。")
+            log("已扫描 \(windowCount) 个 Gemini 窗口，找到 \(prompts.count) 张确认卡片。")
             initial = false
         }
         handled = handled.filter { button in prompts.contains { CFEqual($0.allow, button) } }
@@ -837,7 +1136,7 @@ final class Monitor {
         var cardCount = 0
         for prompt in prompts {
             let wasHandled = handled.contains { CFEqual($0, prompt.allow) }
-            if !wasHandled, autoAllowReadOnly, let command = prompt.command,
+            if !wasHandled, prompt.kind == .command, autoAllowReadOnly, let command = prompt.command,
                allowsReadOnlyCommand(command), let current = prompt.recheck(command: command),
                (axValue(current.allow, kAXEnabledAttribute) as? Bool) == true {
                 handled.append(current.allow)
@@ -849,12 +1148,14 @@ final class Monitor {
                 log("AXPress 返回 \(result.rawValue)，请在 Gemini 中核对状态。")
             } else if !wasHandled {
                 handled.append(prompt.allow)
-                log("Gemini 有一条运行命令等待人工审核。")
+                log(prompt.kind == .permission
+                    ? "Gemini 有一条内嵌权限确认请求等待处理。"
+                    : "Gemini 有一条运行命令等待处理。")
             }
 
             cardCount += 1
-            if let command = prompt.command {
-                reviews.append(CommandReview(prompt: prompt, command: command))
+            if let reviewText = prompt.reviewText {
+                reviews.append(CommandReview(prompt: prompt, command: reviewText))
             }
         }
         for script in scripts {
@@ -925,14 +1226,18 @@ final class Monitor {
             }
             var ignored: [AXUIElement] = []
             guard let prompt = findRecentItems(in: conversation, watching: &ignored, readScripts: false).prompt,
-                  let command = prompt.command else { continue }
-            guard Self.backgroundEnabled, let rules = try? ApprovalRules.loadOrMigrate(), rules.autoApprovesUnderYolo(command),
+                  let reviewText = prompt.reviewText else { continue }
+            guard Self.backgroundEnabled, let rules = try? ApprovalRules.loadOrMigrate(),
+                  rules.autoApprovesUnderYolo(reviewText, isLocalScript: false),
                   canSwitch(window), Sidebar.selectedID(in: window) == id,
-                  let confirmed = prompt.recheck(command: command) else { return }
-            let result = pressReviewedPrompt(CommandReview(prompt: confirmed, command: command))
+                  let confirmed = prompt.recheck(text: reviewText) else { return }
+            let result = pressReviewedPrompt(CommandReview(prompt: confirmed, command: reviewText))
             if case .pressed(_, dismissed: true) = result {
                 sidebarQueue.deferVisit(id, until: now + 6)
-                axLog.notice("Background command card dismissed")
+                axLog.notice("Background approval card dismissed")
+                log(confirmed.kind == .permission
+                    ? "已自动放行后台会话中的 Gemini 权限确认卡片。"
+                    : "已自动放行后台会话中的 Gemini 命令确认卡片。")
             }
             return
         }
@@ -987,10 +1292,9 @@ final class Monitor {
         }
         pressed = Array(pressed.suffix(63)) + [attempt]
         for _ in 0..<6 {
-            var children: CFTypeRef?
-            let state = AXUIElementCopyAttributeValue(current.card, kAXChildrenAttribute as CFString, &children)
-            if state == .invalidUIElement ||
-                (state == .success && (children as? [AXUIElement])?.contains(where: { CFEqual($0, current.allow) }) == false) {
+            var roleRef: CFTypeRef?
+            let allowState = AXUIElementCopyAttributeValue(current.allow, kAXRoleAttribute as CFString, &roleRef)
+            if allowState == .invalidUIElement || current.recheck(text: review.command) == nil {
                 axLog.notice("Approved card dismissed")
                 return .pressed(result, dismissed: true)
             }

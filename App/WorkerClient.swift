@@ -479,6 +479,12 @@ struct WorkerClient {
       } else if let last = entry["last_activity_at"] as? Int {
         out["last_activity_at"] = Double(last)
       }
+      if (entry["awaiting_approval"] as? Bool) == true {
+        out["awaiting_approval"] = true
+        if let prompt = entry["approval_prompt"] as? String, !prompt.isEmpty {
+          out["approval_prompt"] = prompt
+        }
+      }
     }
     return out
   }
@@ -603,7 +609,9 @@ struct WorkerClient {
     waitReason: String?,
     hasBlocker: Bool,
     watchCommand: String?,
-    cancelRequested: Bool = false
+    cancelRequested: Bool = false,
+    awaitingApproval: Bool = false,
+    approvalPrompt: String? = nil
   ) -> String? {
     if state == "unconfirmed" {
       return
@@ -627,6 +635,11 @@ struct WorkerClient {
       return
         "Stop waiting and report job_id + blocked_reason to the user. Call clear_blocker(confirm_clear=true) ONLY after explicit user confirmation."
     }
+    if awaitingApproval {
+      let detail = approvalPrompt.map { " (\($0))" } ?? ""
+      return
+        "Gemini is waiting for approval on an inline card\(detail). Ask the user to approve or deny it in Gemini.app (or enable Auto-allow in Gemini Worker Settings), then continue watching with `\(watchRef)`."
+    }
     if waitReason == "project_overlap" {
       return
         "Serialized behind an overlapping directory job. Immediately arm a background wakeup by running `\(watchRef)` right now — BEFORE doing other local work or ending your turn (0 tokens, wakes on finish/block even if this turn stops early); pass disjoint subdirectories for future parallel jobs."
@@ -639,7 +652,8 @@ struct WorkerClient {
     state: String,
     error: String?,
     waitReason: String?,
-    hasBlocker: Bool
+    hasBlocker: Bool,
+    awaitingApproval: Bool = false
   ) -> String {
     switch state {
     case "done":
@@ -676,6 +690,9 @@ struct WorkerClient {
     case "running", "starting", "sending":
       if hasBlocker {
         return "ask_user_before_clear_blocker"
+      }
+      if awaitingApproval {
+        return "ask_user_to_approve_in_gemini"
       }
       return "watch_or_wait"
     default:
@@ -741,11 +758,14 @@ struct WorkerClient {
     if cancelRequested {
       out["cancel_requested"] = true
     }
+    let awaitingApproval = (out["awaiting_approval"] as? Bool) == true
+    let approvalPrompt = out["approval_prompt"] as? String
     let action = Self.recommendedClientAction(
       state: row.state,
       error: row.error,
       waitReason: waitReason,
-      hasBlocker: hasBlocker
+      hasBlocker: hasBlocker,
+      awaitingApproval: awaitingApproval
     )
     out["client_action"] = action
     let watchCmd = Self.busyStates.contains(row.state) ? Self.watchCommand(for: [row.id]) : nil
@@ -758,7 +778,9 @@ struct WorkerClient {
       waitReason: waitReason,
       hasBlocker: hasBlocker,
       watchCommand: watchCmd,
-      cancelRequested: cancelRequested
+      cancelRequested: cancelRequested,
+      awaitingApproval: awaitingApproval,
+      approvalPrompt: approvalPrompt
     ) {
       out["next_step"] = nextStep
     }
@@ -956,12 +978,14 @@ struct WorkerClient {
     let end = ProcessInfo.processInfo.systemUptime + clampedWait
     let waiter = clampedWait > 0 ? QueueWakeupWaiter() : nil
     var blockedSince: Double? = nil
+    var approvalSince: Double? = nil
     while true {
       if isCancelled() { throw Problem("request_cancelled") }
       let row = try db.getJob(jobID)
       let mono = ProcessInfo.processInfo.systemUptime
       if row.state == "queued" || row.state == "running" {
-        let blk = blockerInfo(runnerSnapshot(), ignorePaused: row.state == "running")
+        let snap = runnerSnapshot()
+        let blk = blockerInfo(snap, ignorePaused: row.state == "running")
         if !blk.isEmpty {
           if blockedSince == nil {
             blockedSince = mono
@@ -975,6 +999,24 @@ struct WorkerClient {
           }
         } else {
           blockedSince = nil
+        }
+        if row.state == "running",
+          let activeMap = snap?["active_jobs"] as? [String: Any],
+          let entry = activeMap[row.id] as? [String: Any],
+          (entry["awaiting_approval"] as? Bool) == true
+        {
+          if approvalSince == nil {
+            approvalSince = mono
+          } else if mono - (approvalSince ?? mono) >= 4.0 {
+            var out = try summarize(row, includeAnswer: includeAnswer, db: db)
+            if !isOnline() {
+              out["error"] = "runner_offline"
+              out["client_action"] = "restart_or_check_worker_app"
+            }
+            return out
+          }
+        } else {
+          approvalSince = nil
         }
       }
       if !Self.busyStates.contains(row.state) || mono >= end {
@@ -1054,6 +1096,7 @@ struct WorkerClient {
     let started = ProcessInfo.processInfo.systemUptime
     let waiter = QueueWakeupWaiter()
     var blockedSince: Double? = nil
+    var approvalSince: Double? = nil
     var offlineSince: Double? = nil
 
     func compactJobs(_ rows: [JobRow], _ snap: [String: Any]?, _ nowTS: Double) -> [[String: Any]] {
@@ -1143,6 +1186,41 @@ struct WorkerClient {
         }
       } else {
         blockedSince = nil
+      }
+
+      let approvalJobs = jobsView.filter {
+        ($0["state"] as? String) == "running" && ($0["awaiting_approval"] as? Bool) == true
+      }
+      if !approvalJobs.isEmpty {
+        if approvalSince == nil {
+          approvalSince = nowMono
+        } else if nowMono - (approvalSince ?? nowMono) >= blockerGrace {
+          let triggeredIDs = approvalJobs.compactMap { $0["job_id"] as? String }
+          var approvalPrompts: [String: String] = [:]
+          for item in approvalJobs {
+            if let jid = item["job_id"] as? String,
+              let prompt = item["approval_prompt"] as? String, !prompt.isEmpty
+            {
+              approvalPrompts[jid] = prompt
+            }
+          }
+          let watchRef = Self.watchCommand(for: ordered)
+          var out: [String: Any] = [
+            "event": "approval_required",
+            "triggered_ids": triggeredIDs,
+            "jobs": jobsView,
+            "usage_summary": usageSummary,
+            "client_action": "ask_user_to_approve_in_gemini",
+            "next_step":
+              "Gemini is waiting for manual approval on an inline command/permission card. Ask the user to approve or deny it in Gemini.app (or enable Auto-allow in Gemini Worker Settings), then re-arm watch with `\(watchRef)`.",
+          ]
+          if !approvalPrompts.isEmpty {
+            out["approval_prompts"] = approvalPrompts
+          }
+          return out
+        }
+      } else {
+        approvalSince = nil
       }
 
       if !isOnline() {

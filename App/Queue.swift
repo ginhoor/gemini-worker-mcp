@@ -238,6 +238,8 @@ final class DesktopQueue {
   private var lastActivity = [String: Double]()
   private var lastActivityWall = [String: Double]()
   private var lastFingerprint = [String: UInt64]()
+  private var awaitingApproval = [String: String]()
+  private var lastAwaitingApproval = [String: String]()
   private var lastProbe = -100.0
   private var lastUsageRefresh = -1e9
   private var lastUsageAttempt = -1e9
@@ -437,10 +439,11 @@ final class DesktopQueue {
   ) {
     let stateChanged =
       snap.state != snapshot.state || snap.running != snapshot.running
-      || snap.waiting != snapshot.waiting
+      || snap.waiting != snapshot.waiting || awaitingApproval != lastAwaitingApproval
     var info = baseInfo
     snapshot = snap
     lastStatus = info
+    lastAwaitingApproval = awaitingApproval
     info["state"] = snap.state
     info["running"] = snap.running
     info["queued"] = snap.waiting
@@ -448,19 +451,29 @@ final class DesktopQueue {
     info["pid"] = ProcessInfo.processInfo.processIdentifier
     info["version"] = resolvedAppVersion
     var activeTelemetry = [String: [String: Any]]()
+    var awaitingIDs: [String] = []
     for job in active {
       guard let id = job["id"] else { continue }
       let activityUptime = lastActivity[id] ?? now
       let idleSec = max(0, Int(now - activityUptime))
       let wallTs =
         lastActivityWall[id] ?? (Double(job["changed"] ?? "") ?? Date().timeIntervalSince1970)
-      activeTelemetry[id] = [
+      var entry: [String: Any] = [
         "idle_s": idleSec,
         "last_activity_at": wallTs,
       ]
+      if let approvalPrompt = awaitingApproval[id] {
+        entry["awaiting_approval"] = true
+        entry["approval_prompt"] = approvalPrompt
+        awaitingIDs.append(id)
+      }
+      activeTelemetry[id] = entry
     }
     if !activeTelemetry.isEmpty {
       info["active_jobs"] = activeTelemetry
+    }
+    if !awaitingIDs.isEmpty {
+      info["awaiting_approval_jobs"] = awaitingIDs.sorted()
     }
     if let rssMB = geminiResidentMemoryMB() {
       info["gemini_rss_mb"] = rssMB
@@ -514,6 +527,7 @@ final class DesktopQueue {
     lastActivity = lastActivity.filter { activeIDs.contains($0.key) }
     lastActivityWall = lastActivityWall.filter { activeIDs.contains($0.key) }
     lastFingerprint = lastFingerprint.filter { activeIDs.contains($0.key) }
+    awaitingApproval = awaitingApproval.filter { activeIDs.contains($0.key) }
     let running = try active.map { try request($0) }
     let managedRunning = Set(active.compactMap { $0["conversation"] })
     let hasStop = screen.button("stop_button") != nil
@@ -560,24 +574,33 @@ final class DesktopQueue {
         cid,
         managedRunningConversations: managedRunning,
         previousFingerprint: lastFingerprint[id],
-        stopIfStalled: stallCandidate
+        stopIfStalled: stallCandidate,
+        allowAutoApprove: true
       ) {
       case .complete(let text):
         lastActivity.removeValue(forKey: id)
         lastActivityWall.removeValue(forKey: id)
         lastFingerprint.removeValue(forKey: id)
+        awaitingApproval.removeValue(forKey: id)
         try jobs.finish(id, "done", answer: text, onlyFromStates: ["running"])
       case .canceled:
         lastActivity.removeValue(forKey: id)
         lastActivityWall.removeValue(forKey: id)
         lastFingerprint.removeValue(forKey: id)
+        awaitingApproval.removeValue(forKey: id)
         try jobs.finish(id, "canceled", onlyFromStates: ["running"])
       case .stalledStopped:
         lastActivity.removeValue(forKey: id)
         lastActivityWall.removeValue(forKey: id)
         lastFingerprint.removeValue(forKey: id)
+        awaitingApproval.removeValue(forKey: id)
         try jobs.finish(id, "error", error: "stalled_timeout", onlyFromStates: ["running"])
-      case .waiting(let fp, _):
+      case .waiting(let fp, _, let pendingApproval):
+        if let pendingApproval {
+          awaitingApproval[id] = pendingApproval
+        } else {
+          awaitingApproval.removeValue(forKey: id)
+        }
         if let fp, lastFingerprint[id] != fp {
           lastFingerprint[id] = fp
           lastActivity[id] = now
@@ -589,6 +612,7 @@ final class DesktopQueue {
         lastActivity.removeValue(forKey: id)
         lastActivityWall.removeValue(forKey: id)
         lastFingerprint.removeValue(forKey: id)
+        awaitingApproval.removeValue(forKey: id)
         try jobs.finish(id, "error", error: e.message, onlyFromStates: ["running"])
       } else if [
         "conversation_modified",
@@ -601,6 +625,7 @@ final class DesktopQueue {
         lastActivity.removeValue(forKey: id)
         lastActivityWall.removeValue(forKey: id)
         lastFingerprint.removeValue(forKey: id)
+        awaitingApproval.removeValue(forKey: id)
         try jobs.finish(id, "unconfirmed", error: e.message, onlyFromStates: ["running"])
       } else {
         throw e
