@@ -34,7 +34,7 @@ public func runGeminiWorkerMain() -> Never {
         GeminiWorker result <job_id> [--wait N]
         GeminiWorker watch [job_ids...] [--all-active] [--poll SEC] [--max-wait SEC] [--idle-alert SEC]
         GeminiWorker recover <job_id> [--current-only]
-        GeminiWorker cancel <job_id>
+        GeminiWorker cancel <job_id> [--force]
         GeminiWorker clear-blocker --confirm [--keep-draft] [--cancel-queued]
         GeminiWorker usage [--refresh]
         GeminiWorker check-update [--cached]       Check GitHub Releases for newer versions (read-only)

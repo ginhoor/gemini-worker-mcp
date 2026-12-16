@@ -1601,6 +1601,24 @@ func readUsageLimits(_ app: AX, mode: String, intervalSeconds: Int) throws -> Us
   return try parseUsageSnapshot(texts: texts, mode: mode, intervalSeconds: intervalSeconds)
 }
 
+enum IdleTurnDisposition: Equatable {
+  case waiting
+  case canceled
+  case stalledStopped
+}
+
+func inspectIdleTurnDisposition(
+  currentOnly: Bool,
+  isCanceled: Bool,
+  stopIfStalled: Bool,
+  progressed: Bool
+) -> IdleTurnDisposition {
+  guard !currentOnly else { return .waiting }
+  if isCanceled { return .canceled }
+  if stopIfStalled && !progressed { return .stalledStopped }
+  return .waiting
+}
+
 // A visit never sends a prompt. Only a verified ID + exact matching turn can be stopped or collected.
 func inspectTurn(
   _ app: AX, _ r: Request, _ cid: String, currentOnly: Bool = false,
@@ -1628,6 +1646,9 @@ func inspectTurn(
   }
   guard let i = promptIndex else {
     let hasStop = live.button("stop_button") != nil
+    if !currentOnly && !hasStop && canceled(r) {
+      return .canceled
+    }
     if !currentOnly && stopIfStalled {
       throw Problem(hasStop ? "stalled_timeout_stop_unconfirmed" : "stalled_timeout_check_gemini")
     }
@@ -1694,10 +1715,19 @@ func inspectTurn(
     return .waiting(fingerprint: fp, hasStop: true)
   }
   guard try findCompletedAnswerRow(live, prompt, allowFollowingTurns: allowFollowingTurns) != nil else {
-    if !currentOnly && stopIfStalled && !progressed {
+    switch inspectIdleTurnDisposition(
+      currentOnly: currentOnly,
+      isCanceled: canceled(r),
+      stopIfStalled: stopIfStalled,
+      progressed: progressed
+    ) {
+    case .canceled:
+      return .canceled
+    case .stalledStopped:
       return .stalledStopped
+    case .waiting:
+      return .waiting(fingerprint: fp, hasStop: false)
     }
-    return .waiting(fingerprint: fp, hasStop: false)
   }
   nap(0.45)
   let final = try Screen(app)

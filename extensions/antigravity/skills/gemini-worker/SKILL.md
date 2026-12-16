@@ -72,4 +72,4 @@ description: >-
 ## 4. 异常处理铁律
 
 - **严禁重发 `unconfirmed` 任务**：任务变为 `unconfirmed` 时绝不重发 `submit`。先尝试只读调用 `recover_answer(job_id=...)`（默认 `allow_switch=True`，侧边栏可见时自动切过去只读复制并切回，绝不发送）；若仍未完成或不可见，再请用户人工核实。
-- **取消任务 `cancel_job`**：仅在用户明确要求或任务确认失控时调用；排队中取消立即生效，运行中取消会标记 `cancel_requested: true` 并在下次可触达会话时尝试点击停止（若当时 Gemini 处于阻塞态无法切入会话、或 Gemini 在点停前已生成完成，最终状态仍可能变为 `done`，且无法回滚已做的文件改动）。
+- **取消任务 `cancel_job`**：仅在用户明确要求或任务确认失控时调用；排队中取消立即生效，运行中取消会标记 `cancel_requested: true` 并在下次可触达会话时尝试点击停止（若 Gemini 实际已停止且无完整回复会自动收敛为 `canceled`；若无法触达会话且已人工确认 Gemini 不再运行，可传 `force=True` 或运行 `GeminiWorker cancel <job_id> --force` 强制清理僵尸记录并释放目录锁；取消均无法回滚已做的文件改动）。

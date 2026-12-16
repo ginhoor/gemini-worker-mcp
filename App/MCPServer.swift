@@ -391,7 +391,8 @@ final class MCPServer {
 
     case "cancel_job":
       let jobID = try reqString(args, "job_id")
-      return try client.cancel(jobID: jobID)
+      let force = try optBool(args, "force", default: false)
+      return try client.cancel(jobID: jobID, force: force)
 
     case "clear_blocker":
       let confirmClear = try reqBool(args, "confirm_clear")
@@ -569,14 +570,21 @@ final class MCPServer {
       "name": "cancel_job",
       "description":
         "Cancel queued work immediately, or request Gemini to stop a matching running turn. "
-        + "Running cancellation is best-effort (requires reaching the conversation in Gemini.app and does not undo changes; "
-        + "while blocked, cancel_requested stays true and the job may still finish as done once Gemini becomes reachable).",
+        + "Running cancellation is best-effort (presses Stop when generating or marks canceled immediately if Gemini is already idle; does not undo file changes). "
+        + "Pass force=true ONLY after confirming Gemini is no longer running (or user explicitly approves force-clearing a zombie job) to immediately mark an in-flight job canceled and release project locks.",
       "annotations": annotations(
         title: "Cancel Job", readOnly: false, destructive: true, idempotent: true,
         openWorld: false),
       "inputSchema": [
         "type": "object",
-        "properties": ["job_id": ["type": "string"]],
+        "properties": [
+          "job_id": ["type": "string"],
+          "force": [
+            "type": "boolean",
+            "default": false,
+            "description": "Immediately transition a stuck/zombie running job to canceled in queue.sqlite without waiting for Gemini UI Stop (use only after confirming Gemini is not actively running).",
+          ],
+        ],
         "required": ["job_id"],
       ],
     ],

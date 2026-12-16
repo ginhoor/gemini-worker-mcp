@@ -576,6 +576,9 @@ struct WorkerClient {
         }
         priorQueued.append(r)
       }
+      if Self.busyStates.contains(r.state) && isCancelRequested(r.id) {
+        item["cancel_requested"] = true
+      }
       preview.append(item)
     }
     return preview
@@ -611,10 +614,10 @@ struct WorkerClient {
     if cancelRequested {
       if hasBlocker || waitReason == "worker_blocked" {
         return
-          "Cancel requested, but Worker cannot reach the Gemini conversation to press Stop while blocked. Report job_id + blocked_reason to the user (call clear_blocker(confirm_clear=true) ONLY after explicit user confirmation); the job may continue running or finish as 'done' once Gemini is reachable."
+          "Cancel requested, but Worker cannot reach the Gemini conversation to press Stop while blocked. Report job_id + blocked_reason to the user (call clear_blocker(confirm_clear=true) ONLY after explicit user confirmation); if Gemini is already confirmed idle/stopped, pass force=true (`GeminiWorker cancel <job_id> --force`) to immediately release the queue slot."
       }
       return
-        "Cancel requested; Worker will press Stop on the next poll (or finish as 'done' if Gemini already completed). Run `\(watchRef)` in a background shell or check status to confirm final state (local file changes are not rolled back)."
+        "Cancel requested; Worker will press Stop (or mark canceled if Gemini is already idle) on the next poll. Run `\(watchRef)` in a background shell or check status to confirm final state; if stuck with an unreachable conversation, pass force=true (`GeminiWorker cancel <job_id> --force`) after confirming Gemini is idle (local file changes are not rolled back)."
     }
     if hasBlocker || waitReason == "worker_blocked" {
       return
@@ -1182,7 +1185,7 @@ struct WorkerClient {
     }
   }
 
-  func cancel(jobID: String) throws -> [String: Any] {
+  func cancel(jobID: String, force: Bool = false) throws -> [String: Any] {
     let db = try openStore()
     try db.exec("BEGIN IMMEDIATE")
     var committed = false
@@ -1190,19 +1193,35 @@ struct WorkerClient {
       if !committed { try? db.exec("ROLLBACK") }
     }
     let row = try db.getJob(jobID)
+    var forceApplied = false
     if row.state == "queued" {
       try db.exec(
         "UPDATE jobs SET state='canceled',changed=?,parent=NULL WHERE id=?",
         [.double(Date().timeIntervalSince1970), .text(jobID)]
       )
     } else if Self.busyStates.contains(row.state) {
-      touchFile(dataDir.appendingPathComponent(jobID + ".cancel"))
+      if force {
+        try db.exec(
+          """
+          UPDATE jobs SET state='canceled',changed=?,error='force_canceled',parent=NULL
+          WHERE id=? AND state IN ('queued','starting','sending','running')
+          """,
+          [.double(Date().timeIntervalSince1970), .text(jobID)]
+        )
+        try? FileManager.default.removeItem(
+          at: dataDir.appendingPathComponent(jobID + ".cancel"))
+        forceApplied = true
+      } else {
+        touchFile(dataDir.appendingPathComponent(jobID + ".cancel"))
+      }
     }
     try db.exec("COMMIT")
     committed = true
     QueueNotify.postQueueChanged()
-    var job = try result(jobID: jobID, waitSeconds: 1, includeAnswer: true)
-    if let state = job["state"] as? String, Self.busyStates.contains(state) {
+    var job = try result(jobID: jobID, waitSeconds: forceApplied ? 0 : 1, includeAnswer: true)
+    if forceApplied {
+      job["force_canceled"] = true
+    } else if let state = job["state"] as? String, Self.busyStates.contains(state) {
       job["cancel_requested"] = true
     }
     return job
@@ -1893,10 +1912,23 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
     try printResult(try client.result(jobID: jobID, waitSeconds: 0, includeAnswer: false))
     return 0
   case "cancel":
-    guard let jobID = rest.first, rest.count == 1 else {
-      throw Problem("Usage: GeminiWorker cancel <job_id>")
+    var jobID: String?
+    var force = false
+    for a in rest {
+      if a == "--force" {
+        force = true
+      } else if a.hasPrefix("--") {
+        throw Problem("Unknown option: \(a)")
+      } else if jobID == nil {
+        jobID = a
+      } else {
+        throw Problem("Unexpected argument: \(a)")
+      }
     }
-    try printResult(try client.cancel(jobID: jobID))
+    guard let jobID else {
+      throw Problem("Usage: GeminiWorker cancel <job_id> [--force]")
+    }
+    try printResult(try client.cancel(jobID: jobID, force: force))
     return 0
   case "result":
     var jobID: String?
