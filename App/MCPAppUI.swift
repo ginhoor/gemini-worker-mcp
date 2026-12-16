@@ -734,6 +734,25 @@ enum MCPAppUI {
       root.appendChild(el('div', { class: 'banner ' + (state.banner.kind || 'info') }, String(state.banner.text || '')));
     }
 
+    if (h.mcp_restart_recommended) {
+      root.appendChild(
+        el('div', { class: 'banner warn' },
+          el('div', { style: 'font-weight:600;' }, t('检测到本机已升级，建议重启宿主客户端', 'App Upgraded — Restart MCP Host Recommended')),
+          el('div', {}, String(h.client_version_notice || t('本机 Gemini Worker.app 版本高于当前 MCP 子进程，重启宿主客户端即可加载新工具与指令。', 'Installed Gemini Worker.app is newer than this MCP subprocess. Restart your MCP host to load updated tools and instructions.'))),
+        )
+      );
+    }
+
+    if (h.update && h.update.update_available && h.update.latest_version) {
+      root.appendChild(
+        el('div', { class: 'banner info' },
+          el('div', { style: 'font-weight:600;' }, t('发现新版本 v', 'Update Available: v') + String(h.update.latest_version)),
+          el('div', {}, String(h.update.notice || '')),
+          h.update.release_url ? el('div', { class: 'mono faint' }, String(h.update.release_url)) : null,
+        )
+      );
+    }
+
     if (h.blocked_reason) {
       const clearBtns = state.confirmClearBlocker
         ? [

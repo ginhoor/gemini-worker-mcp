@@ -38,6 +38,7 @@ struct WorkerPaths {
   static var probe: URL { data.appendingPathComponent("probe") }
   static var ready: URL { data.appendingPathComponent("ready.json") }
   static var usage: URL { data.appendingPathComponent("usage.json") }
+  static var update: URL { data.appendingPathComponent("update.json") }
   static func cancel(_ id: String) -> URL { data.appendingPathComponent(id + ".cancel") }
 
   static let defaultInstalledAppPath = "/Applications/Gemini Worker.app"
@@ -87,6 +88,7 @@ struct WorkerPaths {
       "retention_days": Preferences.defaultRetentionDays,
       "retention_max_jobs": Preferences.defaultRetentionMaxJobs,
       "queue_expire_seconds": Preferences.defaultQueueExpireSeconds,
+      "check_for_updates": Preferences.defaultCheckForUpdates,
       "custom_models": [String](),
       "folders": [String: String](),
     ]

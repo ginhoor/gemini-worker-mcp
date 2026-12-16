@@ -205,7 +205,20 @@ enum WorkerDoctor {
       "target": cliTarget ?? NSNull(),
     ]
 
-    return [
+    let cachedUpdate = UpdateChecker.loadCached(inDataDir: client.dataDir)?.dictionary(
+      currentVersion: client.clientVersion, source: "cache", lang: configuredLang)
+    if let upd = cachedUpdate, (upd["update_available"] as? Bool) == true,
+      let latest = upd["latest_version"] as? String
+    {
+      addCheck(
+        "update", "info",
+        L(
+          "发现新版本 v\(latest)（当前 v\(client.clientVersion)）",
+          "Update available: v\(latest) (current v\(client.clientVersion))",
+          lang: configuredLang))
+    }
+
+    var report: [String: Any] = [
       "app_version": client.clientVersion,
       "macos_version": osVer,
       "arch": arch,
@@ -225,7 +238,18 @@ enum WorkerDoctor {
       "queue_db": queueInfo,
       "gemini_app": geminiInfo,
       "cli_symlink": cliInfo,
+      "update": cachedUpdate ?? NSNull(),
       "checks": checks,
     ]
+    if let ready = client.runnerSnapshot(),
+      let drift = UpdateChecker.detectLocalVersionDrift(
+        clientVersion: client.clientVersion,
+        daemonVersion: ready["version"] as? String,
+        lang: configuredLang
+      )
+    {
+      for (k, v) in drift { report[k] = v }
+    }
+    return report
   }
 }

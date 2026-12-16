@@ -21,11 +21,17 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
       "Gemini Worker v\(resolvedAppVersion) · 正在启动",
       "Gemini Worker v\(resolvedAppVersion) · Starting"),
     action: nil, keyEquivalent: "")
+  private let updateNotice = NSMenuItem(
+    title: "", action: #selector(openReleasePage), keyEquivalent: "")
   private let counts = NSMenuItem(title: "", action: nil, keyEquivalent: "")
   private let usageLine = NSMenuItem(
     title: L("额度 · 尚未读取", "Usage · Not Loaded"), action: nil, keyEquivalent: "")
   private let pause = NSMenuItem(
     title: L("暂停派单", "Pause Dispatch"), action: #selector(toggleDispatch), keyEquivalent: "")
+  private let checkUpdatesItem = NSMenuItem(
+    title: L("检查更新…", "Check for Updates…"),
+    action: #selector(checkForUpdatesManually), keyEquivalent: "")
+  private var updateTimer: Timer?
   private var currentSymbol = ""
 
   private let status = NSMenuItem(
@@ -68,10 +74,14 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
       title: L("设置…", "Settings…"), action: #selector(openSettings), keyEquivalent: ",")
     settings.target = self
     pause.target = self
+    updateNotice.target = self
+    updateNotice.isHidden = true
+    checkUpdatesItem.target = self
     headline.isEnabled = false
     counts.isEnabled = false
     usageLine.isEnabled = false
     menu.addItem(headline)
+    menu.addItem(updateNotice)
     menu.addItem(counts)
     menu.addItem(usageLine)
     menu.addItem(status)
@@ -80,6 +90,7 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     menu.addItem(review)
     menu.addItem(.separator())
     menu.addItem(settings)
+    menu.addItem(checkUpdatesItem)
     let quit = NSMenuItem(
       title: L("退出 Gemini Worker", "Quit Gemini Worker"),
       action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -87,6 +98,11 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     menu.addItem(quit)
     statusItem.menu = menu
     statusItem.autosaveName = "GeminiWorkerMenu"
+
+    if let cachedUpdate = UpdateChecker.loadCached() {
+      state.update = cachedUpdate
+    }
+    scheduleAutomaticUpdateChecks()
 
     worker.onStatus = { [weak self] value in
       guard let self else { return }
@@ -122,6 +138,7 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   deinit {
     NSWorkspace.shared.notificationCenter.removeObserver(self)
+    updateTimer?.invalidate()
     jevRequest?.task.cancel()
     unreadableNoticeWork?.cancel()
     stabilityCheckWork?.cancel()
@@ -301,6 +318,23 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     pause.title = paused ? L("继续派单", "Resume Dispatch") : L("暂停派单", "Pause Dispatch")
     let subtitle = paused ? L("已暂停派单", "Dispatch Paused") : value.description
     headline.title = "Gemini Worker v\(resolvedAppVersion) · " + subtitle
+    if let upd = state.update, upd.isUpdateAvailable(for: resolvedAppVersion) {
+      updateNotice.title = L(
+        "✨ 发现新版本 v\(upd.latest_version)（点击查看）",
+        "✨ Update Available: v\(upd.latest_version)")
+      updateNotice.toolTip = L(
+        "当前版本 v\(resolvedAppVersion)，点击打开 GitHub Release 页面。",
+        "Current v\(resolvedAppVersion). Click to open GitHub Releases.")
+      updateNotice.isHidden = false
+      updateNotice.isEnabled = true
+    } else {
+      updateNotice.isHidden = true
+    }
+    checkUpdatesItem.isEnabled = !state.isCheckingUpdate
+    checkUpdatesItem.title =
+      state.isCheckingUpdate
+      ? L("正在检查更新…", "Checking for Updates…")
+      : L("检查更新…", "Check for Updates…")
     counts.title = L(
       "运行中 \(value.running) / \(value.limit)    排队 \(value.waiting)",
       "Running \(value.running) / \(value.limit)    Queued \(value.waiting)")
@@ -346,6 +380,9 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
       currentSymbol = symbol
     }
     var tooltipParts = [headline.title, counts.title]
+    if let upd = state.update, upd.isUpdateAvailable(for: resolvedAppVersion) {
+      tooltipParts.append(L("有新版本 v\(upd.latest_version)", "Update v\(upd.latest_version)"))
+    }
     if let usage = state.usage { tooltipParts.append(L("额度 ", "Usage ") + usage.summary) }
     tooltipParts.append(status.title)
     let tooltip = tooltipParts.joined(separator: " · ")
@@ -365,6 +402,111 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
       refreshIcon()
     } catch {
       NSAlert(error: error).runModal()
+    }
+  }
+
+  @objc private func openReleasePage() {
+    let raw = state.update?.release_url
+    guard let url = URL(string: UpdateChecker.validatedReleaseURL(raw)) else { return }
+    NSWorkspace.shared.open(url)
+  }
+
+  private func scheduleAutomaticUpdateChecks() {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 10.0) { [weak self] in
+      self?.runBackgroundUpdateCheckIfDue()
+    }
+    updateTimer?.invalidate()
+    updateTimer = Timer.scheduledTimer(
+      withTimeInterval: UpdateChecker.autoCheckInterval, repeats: true
+    ) { [weak self] _ in
+      self?.runBackgroundUpdateCheckIfDue()
+    }
+  }
+
+  private func runBackgroundUpdateCheckIfDue() {
+    guard !state.isCheckingUpdate else { return }
+    let enabled = (try? Preferences.load().checkForUpdates) ?? Preferences.defaultCheckForUpdates
+    let cached = state.update ?? UpdateChecker.loadCached()
+    guard UpdateChecker.isAutoCheckDue(cached: cached, enabled: enabled) else { return }
+    DispatchQueue.global(qos: .utility).async { [weak self] in
+      guard let (snap, _) = try? UpdateChecker.checkNow(
+        dataDir: WorkerPaths.data, currentVersion: resolvedAppVersion, force: false)
+      else { return }
+      DispatchQueue.main.async { [weak self] in
+        guard let self else { return }
+        self.state.update = snap
+        self.refreshIcon()
+      }
+    }
+  }
+
+  @objc private func checkForUpdatesManually() {
+    guard !state.isCheckingUpdate else { return }
+    state.isCheckingUpdate = true
+    refreshIcon()
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      do {
+        let (snap, _) = try UpdateChecker.checkNow(
+          dataDir: WorkerPaths.data, currentVersion: resolvedAppVersion, force: true)
+        DispatchQueue.main.async { [weak self] in
+          guard let self else { return }
+          self.state.isCheckingUpdate = false
+          self.state.update = snap
+          self.refreshIcon()
+          NSApp.activate(ignoringOtherApps: true)
+          let alert = NSAlert()
+          if snap.isUpdateAvailable(for: resolvedAppVersion) {
+            alert.messageText = L(
+              "发现新版本 v\(snap.latest_version)",
+              "Update Available: v\(snap.latest_version)")
+            alert.informativeText = L(
+              "当前已安装 v\(resolvedAppVersion)。为保护本地签名与辅助功能授权，Gemini Worker 不会静默替换程序；请前往 GitHub Release 下载，或通过 Homebrew / 源码升级。",
+              "You are running v\(resolvedAppVersion). To preserve your local code signature and Accessibility trust, Gemini Worker never silently self-replaces; open GitHub Releases or upgrade via Homebrew / source.")
+            alert.addButton(withTitle: L("打开下载页", "Open Release Page"))
+            alert.addButton(withTitle: L("复制升级命令", "Copy Upgrade Command"))
+            alert.addButton(withTitle: L("稍后", "Later"))
+            let response = alert.runModal()
+            if response == .alertFirstButtonReturn {
+              if let url = URL(string: UpdateChecker.validatedReleaseURL(snap.release_url)) {
+                NSWorkspace.shared.open(url)
+              }
+            } else if response == .alertSecondButtonReturn {
+              let pb = NSPasteboard.general
+              pb.clearContents()
+              pb.setString(UpdateChecker.defaultUpgradeCommand, forType: .string)
+            }
+          } else {
+            alert.messageText = L(
+              "当前已是最新版本",
+              "You Are Up to Date")
+            alert.informativeText = L(
+              "Gemini Worker v\(resolvedAppVersion) 已是当前最新正式版本。",
+              "Gemini Worker v\(resolvedAppVersion) is already the latest stable release.")
+            alert.addButton(withTitle: L("好", "OK"))
+            alert.runModal()
+          }
+        }
+      } catch {
+        DispatchQueue.main.async { [weak self] in
+          guard let self else { return }
+          self.state.isCheckingUpdate = false
+          self.refreshIcon()
+          NSApp.activate(ignoringOtherApps: true)
+          let msg = (error as? Problem)?.message ?? error.localizedDescription
+          let alert = NSAlert()
+          alert.messageText = L("无法检查更新", "Unable to Check for Updates")
+          alert.informativeText = L(
+            "查询 GitHub Releases 失败（\(msg)）。请稍后重试，或直接访问 \(UpdateChecker.releasesPageURL)。",
+            "Failed to query GitHub Releases (\(msg)). Please try again later or visit \(UpdateChecker.releasesPageURL).")
+          alert.addButton(withTitle: L("好", "OK"))
+          alert.addButton(withTitle: L("打开 Releases 页面", "Open Releases Page"))
+          if alert.runModal() == .alertSecondButtonReturn,
+            let url = URL(string: UpdateChecker.releasesPageURL)
+          {
+            NSWorkspace.shared.open(url)
+          }
+        }
+      }
     }
   }
 
@@ -399,7 +541,8 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.refreshApprovalStatus()
             self.monitor?.scheduleScan()
           },
-          onOpenAccessibility: { [weak self] in self?.openAccessibilitySettings() }
+          onOpenAccessibility: { [weak self] in self?.openAccessibilitySettings() },
+          onUpdateChanged: { [weak self] in self?.refreshIcon() }
         ) { [weak window] in window?.close() })
       window.center()
       window.makeKeyAndOrderFront(nil)

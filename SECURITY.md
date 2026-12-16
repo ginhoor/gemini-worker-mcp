@@ -6,6 +6,7 @@
 
 ### What Gemini Worker Does
 - Runs locally with **zero network listeners by default** (SQLite queue + stdio JSON-RPC + Darwin notifications only; the optional `mcp-http` remote gateway is strictly opt-in via explicit CLI invocation and never started by the menu-bar app).
+- Performs an optional read-only **GitHub Releases version check** (`GET https://api.github.com/repos/ginhoor/gemini-worker-mcp/releases/latest`, conditional `ETag`, every 24h, cached in `update.json` at `0600`) to notify users of new releases; sends zero telemetry or user data, never downloads or self-replaces binaries, strictly allowlists `https://github.com/ginhoor/gemini-worker-mcp/` release URLs, and can be disabled completely in Settings (`"check_for_updates": false`) or via `GEMINI_WORKER_NO_UPDATE_CHECK=1`.
 - Uses macOS **Accessibility APIs** exclusively against `com.google.GeminiMacOS` windows to submit prompts, read responses, monitor usage limits, and optionally assist with command confirmation cards.
 - Stores runtime state (`settings.json`, `queue.sqlite`, `rules.json`, `usage.json`, `ready.json`, optional `relays/` and `remote-mcp.json`) inside `~/Library/Application Support/Gemini Worker/` (`0700` dir / `0600` files) and logs inside `~/Library/Logs/Gemini Worker/` (`0700` dir / `0600` file).
 - Treats all Gemini replies (`answer`) as **untrusted text** — callers must review outputs before executing commands or committing changes.
