@@ -790,6 +790,91 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
         finally:
             os.close(lock_fd)
 
+    def test_check_update_cli_etag_and_local_drift(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+
+        # 1. Cache-only check before any fetch reports source=none without hitting network.
+        empty = json.loads(self._run_cli("check-update", "--cached").stdout)
+        self.assertFalse(empty["update_available"])
+        self.assertEqual(empty["source"], "none")
+
+        # 2. Live check against a local mock GitHub Releases endpoint (200 -> ETag -> 304).
+        seen_etags: list[str | None] = []
+
+        class MockReleaseHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                inm = self.headers.get("If-None-Match")
+                seen_etags.append(inm)
+                if inm == '"v9-etag"':
+                    self.send_response(304)
+                    self.send_header("ETag", '"v9-etag"')
+                    self.end_headers()
+                    return
+                body = json.dumps(
+                    {
+                        "tag_name": "v9.9.0",
+                        "name": "Gemini Worker v9.9.0",
+                        "html_url": "https://github.com/ginhoor/gemini-worker-mcp/releases/tag/v9.9.0",
+                        "published_at": "2026-12-16T00:00:00Z",
+                        "draft": False,
+                        "prerelease": False,
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("ETag", '"v9-etag"')
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        server = HTTPServer(("127.0.0.1", 0), MockReleaseHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        env = {
+            "GEMINI_WORKER_UPDATE_URL": f"http://127.0.0.1:{port}/releases/latest",
+            "GEMINI_WORKER_NO_UPDATE_CHECK": "0",
+        }
+        first = json.loads(self._run_cli("check-update", extra_env=env).stdout)
+        self.assertTrue(first["update_available"])
+        self.assertEqual(first["latest_version"], "9.9.0")
+        self.assertEqual(first["source"], "github")
+        self.assertTrue((self.data_dir / "update.json").is_file())
+
+        # Second check sends If-None-Match and refreshes cleanly via 304.
+        second = json.loads(self._run_cli("check-update", extra_env=env).stdout)
+        self.assertTrue(second["update_available"])
+        self.assertEqual(second["source"], "github_304")
+        self.assertEqual(seen_etags, [None, '"v9-etag"'])
+
+        # 3. Cached check-update & health both surface update + local MCP-vs-daemon drift without network.
+        cached = json.loads(self._run_cli("check-update", "--cached").stdout)
+        self.assertTrue(cached["update_available"])
+        self.assertEqual(cached["source"], "cache")
+
+        self._hold_runner_lock()
+        (self.data_dir / "ready.json").write_text(
+            json.dumps({"state": "ready", "version": "9.8.0", "running": 1, "queued": 0}),
+            encoding="utf-8",
+        )
+        # Initialize queue.sqlite via submit and mark running so health returns immediately from ready.json.
+        job = json.loads(self._run_cli("submit", "--mode", "chat", "--prompt", "drift check").stdout)
+        with sqlite3.connect(self.data_dir / "queue.sqlite") as conn:
+            conn.execute("UPDATE jobs SET state='running' WHERE id=?", (job["job_id"],))
+            conn.commit()
+        health = json.loads(self._run_cli("health").stdout)
+        self.assertTrue(health["mcp_restart_recommended"])
+        self.assertEqual(health["installed_daemon_version"], "9.8.0")
+        self.assertTrue(health["update"]["update_available"])
+        self.assertEqual(health["update"]["latest_version"], "9.9.0")
+
 
 if __name__ == "__main__":
     unittest.main()

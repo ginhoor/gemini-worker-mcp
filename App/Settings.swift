@@ -14,6 +14,7 @@ struct Preferences: Equatable {
   static let retentionMaxJobsRange = 10...100000
   static let defaultQueueExpireSeconds = 3600
   static let queueExpireRange = 300...86400
+  static let defaultCheckForUpdates = true
   static let models = ["hydrogen", "neon", "carbon"]
 
   var language: AppLanguage = .auto
@@ -26,6 +27,7 @@ struct Preferences: Equatable {
   var retentionDays = Preferences.defaultRetentionDays
   var retentionMaxJobs = Preferences.defaultRetentionMaxJobs
   var queueExpireSeconds = Preferences.defaultQueueExpireSeconds
+  var checkForUpdates = Preferences.defaultCheckForUpdates
   var customModels: [String] = []
   var fixedHome = false
   var folders = [String: String]()
@@ -101,6 +103,7 @@ struct Preferences: Equatable {
     let retentionDays = json["retention_days"] as? Int ?? Self.defaultRetentionDays
     let retentionMaxJobs = json["retention_max_jobs"] as? Int ?? Self.defaultRetentionMaxJobs
     let queueExpireSeconds = json["queue_expire_seconds"] as? Int ?? Self.defaultQueueExpireSeconds
+    let checkForUpdates = json["check_for_updates"] as? Bool ?? Self.defaultCheckForUpdates
     let language = AppLanguage.parse(json["language"] as? String)
     try require(
       Self.maxRunningRange.contains(limit)
@@ -121,6 +124,7 @@ struct Preferences: Equatable {
       retentionDays: retentionDays,
       retentionMaxJobs: retentionMaxJobs,
       queueExpireSeconds: queueExpireSeconds,
+      checkForUpdates: checkForUpdates,
       customModels: customModels,
       fixedHome: t["fixed_home"] as? Bool ?? false,
       folders: json["folders"] as? [String: String] ?? [:]
@@ -184,6 +188,7 @@ struct Preferences: Equatable {
     json["retention_days"] = retentionDays
     json["retention_max_jobs"] = retentionMaxJobs
     json["queue_expire_seconds"] = queueExpireSeconds
+    json["check_for_updates"] = checkForUpdates
     json["custom_models"] = Self.parseCustomModels(customModels)
     let data = try JSONSerialization.data(
       withJSONObject: json, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
@@ -239,6 +244,8 @@ struct ApprovalPreferences: Equatable {
 final class MenuState: ObservableObject {
   @Published var snapshot = WorkerStatus()
   @Published var usage: UsageSnapshot?
+  @Published var update: UpdateSnapshot?
+  @Published var isCheckingUpdate = false
   @Published var login = SMAppService.mainApp.status
   @Published var accessibilityTrusted = AXIsProcessTrusted()
 }
@@ -252,6 +259,7 @@ struct SettingsView: View {
   let originalRules: ApprovalRules?
   let onRulesChanged: () -> Void
   let onOpenAccessibility: () -> Void
+  let onUpdateChanged: () -> Void
   let close: () -> Void
 
   @State private var page = 0
@@ -269,6 +277,7 @@ struct SettingsView: View {
   @State private var dbSummaryText = ""
   @State private var pruneNotice = ""
   @State private var isPruningNow = false
+  @State private var updateStatusNotice = ""
   @State private var integrationNotice = ""
   @State private var showAdvancedApprovals = false
 
@@ -283,6 +292,7 @@ struct SettingsView: View {
     backgroundVisits: Bool,
     onRulesChanged: @escaping () -> Void,
     onOpenAccessibility: @escaping () -> Void,
+    onUpdateChanged: @escaping () -> Void = {},
     close: @escaping () -> Void
   ) {
     self.state = state
@@ -292,6 +302,7 @@ struct SettingsView: View {
     self.originalApproval = initialApproval
     self.onRulesChanged = onRulesChanged
     self.onOpenAccessibility = onOpenAccessibility
+    self.onUpdateChanged = onUpdateChanged
     self.close = close
     _config = State(initialValue: saved)
     _approval = State(initialValue: initialApproval)
@@ -319,6 +330,25 @@ struct SettingsView: View {
               .padding(.vertical, 2)
               .background(Color.secondary.opacity(0.14), in: Capsule())
               .help(appBuildTooltip)
+            if let upd = state.update, upd.isUpdateAvailable(for: resolvedAppVersion) {
+              Button {
+                if let url = URL(string: UpdateChecker.validatedReleaseURL(upd.release_url)) {
+                  NSWorkspace.shared.open(url)
+                }
+              } label: {
+                Text(t("✨ 新版本 v\(upd.latest_version)", "✨ v\(upd.latest_version) available"))
+                  .font(.caption.weight(.medium))
+                  .foregroundStyle(Color.accentColor)
+                  .padding(.horizontal, 8)
+                  .padding(.vertical, 2)
+                  .background(Color.accentColor.opacity(0.14), in: Capsule())
+              }
+              .buttonStyle(.plain)
+              .help(
+                t(
+                  "点击打开 GitHub Release 页面下载新版本",
+                  "Click to open GitHub Releases page"))
+            }
           }
           Text(
             state.snapshot.description
@@ -737,6 +767,38 @@ struct SettingsView: View {
               Button(t("打开系统设置…", "Open System Settings…")) { onOpenAccessibility() }
             }
           }
+        }
+        Toggle(
+          t("自动检查新版本（每 24 小时）", "Automatically check for updates (every 24h)"),
+          isOn: $config.checkForUpdates
+        )
+        LabeledContent(t("软件更新", "Software Updates")) {
+          HStack(spacing: 8) {
+            if let upd = state.update, upd.isUpdateAvailable(for: resolvedAppVersion) {
+              Text(t("发现新版本 v\(upd.latest_version)", "v\(upd.latest_version) available"))
+                .foregroundStyle(Color.accentColor)
+              Button(t("打开下载页", "Open Release")) {
+                if let url = URL(string: UpdateChecker.validatedReleaseURL(upd.release_url)) {
+                  NSWorkspace.shared.open(url)
+                }
+              }
+            } else if let upd = state.update {
+              Text(t("已是最新 (v\(upd.latest_version))", "Up to date (v\(upd.latest_version))"))
+                .foregroundStyle(.secondary)
+            } else {
+              Text(t("v\(resolvedAppVersion) · 尚未检查", "v\(resolvedAppVersion) · Not checked yet"))
+                .foregroundStyle(.secondary)
+            }
+            Button(state.isCheckingUpdate ? t("检查中…", "Checking…") : t("检查更新", "Check Now")) {
+              checkForUpdatesFromSettings()
+            }
+            .disabled(state.isCheckingUpdate)
+          }
+        }
+        if !updateStatusNotice.isEmpty {
+          Text(updateStatusNotice)
+            .font(.callout)
+            .foregroundStyle(.secondary)
         }
       }
       Section(t("调度", "Scheduling")) {
@@ -1184,6 +1246,51 @@ struct SettingsView: View {
         ))
     }
     return (parsedDays, parsedMax)
+  }
+
+  private func checkForUpdatesFromSettings() {
+    guard !state.isCheckingUpdate else { return }
+    state.isCheckingUpdate = true
+    updateStatusNotice = ""
+    let lang = config.language
+    DispatchQueue.global(qos: .userInitiated).async {
+      do {
+        let (snap, _) = try UpdateChecker.checkNow(
+          dataDir: WorkerPaths.data, currentVersion: resolvedAppVersion, force: true)
+        DispatchQueue.main.async {
+          state.isCheckingUpdate = false
+          state.update = snap
+          onUpdateChanged()
+          if snap.isUpdateAvailable(for: resolvedAppVersion) {
+            updateStatusNotice = L(
+              "发现新版本 v\(snap.latest_version)（当前 v\(resolvedAppVersion)）。不会自动下载安装，请点击「打开下载页」或运行 \(UpdateChecker.defaultUpgradeCommand)。",
+              "v\(snap.latest_version) is available (current v\(resolvedAppVersion)). Updates are never auto-installed; click Open Release or run \(UpdateChecker.defaultUpgradeCommand).",
+              lang: lang)
+          } else {
+            updateStatusNotice = L(
+              "当前已是最新版本 v\(resolvedAppVersion)。",
+              "You are already on the latest version v\(resolvedAppVersion).",
+              lang: lang)
+          }
+        }
+      } catch let e as Problem {
+        DispatchQueue.main.async {
+          state.isCheckingUpdate = false
+          updateStatusNotice = L(
+            "检查更新失败：\(e.message)（仅只读查询 GitHub Releases，不影响本地调度）",
+            "Update check failed: \(e.message) (read-only GitHub Releases lookup; local scheduling is unaffected).",
+            lang: lang)
+        }
+      } catch {
+        DispatchQueue.main.async {
+          state.isCheckingUpdate = false
+          updateStatusNotice = L(
+            "检查更新失败：\(error.localizedDescription)",
+            "Update check failed: \(error.localizedDescription)",
+            lang: lang)
+        }
+      }
+    }
   }
 
   private func refreshDBSummary() {

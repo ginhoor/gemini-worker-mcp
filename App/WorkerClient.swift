@@ -137,7 +137,7 @@ struct WorkerClient {
     return AppLanguage.current
   }
 
-  private func runnerSnapshot() -> [String: Any]? {
+  func runnerSnapshot() -> [String: Any]? {
     let url = dataDir.appendingPathComponent("ready.json")
     guard let data = try? Data(contentsOf: url),
       let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -803,6 +803,17 @@ struct WorkerClient {
           "Some queued jobs are serialized due to identical or overlapping project directories. Pass disjoint existing subdirectories to run in parallel.",
           lang: lang)
       }
+      if let drift = UpdateChecker.detectLocalVersionDrift(
+        clientVersion: clientVersion,
+        daemonVersion: out["version"] as? String,
+        lang: lang
+      ) {
+        for (k, v) in drift { out[k] = v }
+      }
+      if let cachedUpdate = UpdateChecker.loadCached(inDataDir: dataDir) {
+        out["update"] = cachedUpdate.dictionary(
+          currentVersion: clientVersion, source: "cache", lang: lang)
+      }
       return out
     }
 
@@ -1246,6 +1257,29 @@ struct WorkerClient {
     }
     fresh["source"] = "live"
     return fresh
+  }
+
+  func checkUpdate(cachedOnly: Bool = false) throws -> [String: Any] {
+    let lang = (try? configuredLanguage(from: loadSettings())) ?? .auto
+    if cachedOnly {
+      if let cached = UpdateChecker.loadCached(inDataDir: dataDir) {
+        return cached.dictionary(currentVersion: clientVersion, source: "cache", lang: lang)
+      }
+      return [
+        "current_version": clientVersion,
+        "latest_version": NSNull(),
+        "update_available": false,
+        "release_url": UpdateChecker.releasesPageURL,
+        "source": "none",
+        "notice": L(
+          "尚无更新检查缓存；运行 `GeminiWorker check-update` 可立即检查新版本。",
+          "No cached update check yet; run `GeminiWorker check-update` to check now.",
+          lang: lang),
+      ]
+    }
+    let (snap, source) = try UpdateChecker.checkNow(
+      dataDir: dataDir, currentVersion: clientVersion, force: true)
+    return snap.dictionary(currentVersion: clientVersion, source: source, lang: lang)
   }
 
   func clearBlocker(
@@ -1908,6 +1942,13 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
       if a == "--refresh" { refresh = true } else { throw Problem("Unknown option: \(a)") }
     }
     try printResult(try client.usageLimits(refresh: refresh))
+    return 0
+  case "check-update":
+    var cachedOnly = false
+    for a in rest {
+      if a == "--cached" { cachedOnly = true } else { throw Problem("Unknown option: \(a)") }
+    }
+    try printResult(try client.checkUpdate(cachedOnly: cachedOnly))
     return 0
   case "history":
     var limit = 20

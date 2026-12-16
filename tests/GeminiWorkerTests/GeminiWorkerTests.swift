@@ -1130,4 +1130,96 @@ final class GeminiWorkerTests: XCTestCase {
     XCTAssertEqual(idleProbeIntervalSeconds(state: "open_gemini"), 5.0)
     XCTAssertEqual(idleProbeIntervalSeconds(state: "starting"), 5.0)
   }
+
+  // MARK: - Version Update Detection & Local MCP Drift
+
+  func testUpdateCheckerSemVerCacheValidationAndLocalDrift() throws {
+    // 1. SemVer parsing & ordering.
+    XCTAssertTrue(SemanticVersion.isNewer("3.3.0", than: "3.2.3"))
+    XCTAssertTrue(SemanticVersion.isNewer("v3.10.0", than: "3.2.9"))
+    XCTAssertTrue(SemanticVersion.isNewer("3.3.0", than: "3.3.0-rc.1"))
+    XCTAssertFalse(SemanticVersion.isNewer("3.3.0-rc.1", than: "3.3.0"))
+    XCTAssertFalse(SemanticVersion.isNewer("v3.3.0", than: "3.3.0"))
+    XCTAssertFalse(SemanticVersion.isNewer("3.2.9", than: "3.3.0"))
+    XCTAssertFalse(SemanticVersion.isNewer("not-a-version", than: "3.3.0"))
+
+    // 2. Strict GitHub release URL allowlist.
+    XCTAssertEqual(
+      UpdateChecker.validatedReleaseURL(
+        "https://github.com/ginhoor/gemini-worker-mcp/releases/tag/v3.4.0"),
+      "https://github.com/ginhoor/gemini-worker-mcp/releases/tag/v3.4.0")
+    XCTAssertEqual(
+      UpdateChecker.validatedReleaseURL("https://evil.example.com/ginhoor/gemini-worker-mcp/v3.4.0"),
+      UpdateChecker.releasesPageURL)
+    XCTAssertEqual(
+      UpdateChecker.validatedReleaseURL("http://github.com/ginhoor/gemini-worker-mcp/releases"),
+      UpdateChecker.releasesPageURL)
+    XCTAssertEqual(
+      UpdateChecker.validatedReleaseURL("javascript:alert(1)"),
+      UpdateChecker.releasesPageURL)
+
+    // 3. GitHub release payload parsing rejects drafts/prereleases and sanitizes URLs.
+    let draftJSON = Data(#"{"tag_name":"v9.0.0","draft":true,"prerelease":false}"#.utf8)
+    XCTAssertThrowsError(try UpdateChecker.parseGitHubReleaseJSON(draftJSON, etag: nil))
+    let preJSON = Data(#"{"tag_name":"v9.0.0-beta.1","draft":false,"prerelease":true}"#.utf8)
+    XCTAssertThrowsError(try UpdateChecker.parseGitHubReleaseJSON(preJSON, etag: nil))
+    let validJSON = Data(
+      #"{"tag_name":"v9.9.9","name":"Gemini Worker v9.9.9","html_url":"https://github.com/ginhoor/gemini-worker-mcp/releases/tag/v9.9.9","published_at":"2026-12-16T00:00:00Z","draft":false,"prerelease":false}"#
+        .utf8)
+    let parsed = try UpdateChecker.parseGitHubReleaseJSON(validJSON, etag: "\"etag-1\"", checkedAt: 1000)
+    XCTAssertEqual(parsed.latest_version, "9.9.9")
+    XCTAssertEqual(parsed.etag, "\"etag-1\"")
+    XCTAssertTrue(parsed.isUpdateAvailable(for: "3.3.0"))
+    XCTAssertFalse(parsed.isUpdateAvailable(for: "9.9.9"))
+    XCTAssertFalse(parsed.isUpdateAvailable(for: "10.0.0"))
+
+    // 4. Auto-check due gating (24h interval + preference toggle).
+    XCTAssertTrue(UpdateChecker.isAutoCheckDue(cached: nil, enabled: true, nowTS: 2000))
+    XCTAssertFalse(UpdateChecker.isAutoCheckDue(cached: nil, enabled: false, nowTS: 2000))
+    XCTAssertFalse(UpdateChecker.isAutoCheckDue(cached: parsed, enabled: true, nowTS: 1000 + 3600))
+    XCTAssertTrue(
+      UpdateChecker.isAutoCheckDue(
+        cached: parsed, enabled: true, nowTS: 1000 + UpdateChecker.autoCheckInterval))
+
+    // 5. Cache persistence (0600) + Preferences.checkForUpdates roundtrip + Doctor/Health surfacing.
+    let dir = try makeTempDir("update-checker")
+    let cfg = dir.appendingPathComponent("settings.json")
+    WorkerPaths.ensureDefaultSettingsIfNeeded(at: cfg)
+    var prefs = try Preferences.load(cfg)
+    XCTAssertTrue(prefs.checkForUpdates)
+    let origPrefs = prefs
+    prefs.checkForUpdates = false
+    try prefs.save(origPrefs, file: cfg)
+    XCTAssertFalse(try Preferences.load(cfg).checkForUpdates)
+
+    UpdateChecker.saveCached(parsed, inDataDir: dir)
+    let loaded = try XCTUnwrap(UpdateChecker.loadCached(inDataDir: dir))
+    XCTAssertEqual(loaded, parsed)
+
+    // 6. Local MCP-vs-daemon version drift detection (zero network).
+    XCTAssertNil(
+      UpdateChecker.detectLocalVersionDrift(clientVersion: "3.3.0", daemonVersion: "3.3.0"))
+    XCTAssertNil(
+      UpdateChecker.detectLocalVersionDrift(clientVersion: "3.3.0", daemonVersion: "3.2.3"))
+    let drift = try XCTUnwrap(
+      UpdateChecker.detectLocalVersionDrift(clientVersion: "3.2.1", daemonVersion: "3.3.0"))
+    XCTAssertEqual(drift["mcp_restart_recommended"] as? Bool, true)
+    XCTAssertEqual(drift["client_version_outdated"] as? Bool, true)
+    XCTAssertEqual(drift["installed_daemon_version"] as? String, "3.3.0")
+
+    // Doctor surfaces both cached update and local drift when ready.json has a newer daemon version.
+    try Data(#"{"state":"ready","version":"9.8.0","running":0,"queued":0}"#.utf8)
+      .write(to: dir.appendingPathComponent("ready.json"))
+    let client = WorkerClient(dataDir: dir, configURL: cfg, allowLaunch: false)
+    let doctor = WorkerDoctor.run(client: client, includeAX: false)
+    XCTAssertEqual(doctor["mcp_restart_recommended"] as? Bool, true)
+    let docUpdate = doctor["update"] as? [String: Any]
+    XCTAssertEqual(docUpdate?["latest_version"] as? String, "9.9.9")
+    XCTAssertEqual(docUpdate?["update_available"] as? Bool, true)
+
+    // MCP App HTML contains both update and restart-recommended banners.
+    let html = MCPAppUI.renderHTML(version: workerAppVersion)
+    XCTAssertTrue(html.contains("mcp_restart_recommended"))
+    XCTAssertTrue(html.contains("update_available"))
+  }
 }

@@ -100,7 +100,7 @@ Every `status`, `result_by_id`, `submit`, `followup`, and `cancel` response incl
 
 ### 4.1 Local-Only Default Invariant
 - The menu-bar app (`Gemini Worker.app`) and stdio `GeminiWorker mcp` open **zero listening sockets**.
-- All runtime files live in `~/Library/Application Support/Gemini Worker/` (`0700` dir / `0600` files).
+- All runtime files live in `~/Library/Application Support/Gemini Worker/` (`0700` dir / `0600` files), including optional read-only `update.json` (24h cached GitHub Releases metadata via conditional `ETag`, never auto-downloads or executes binaries; disable via `"check_for_updates": false` or `GEMINI_WORKER_NO_UPDATE_CHECK=1`). Local MCP-vs-daemon version drift (`mcp_restart_recommended`) is computed purely offline from `ready.json`.
 - Marked local scripts (`# gemini-worker:run`) are **disabled by default** (`autoRunMarkedScripts = false`), decoupled from `autoAllowAllCommands`, and run in an isolated POSIX process group (`POSIX_SPAWN_SETPGROUP`) with bounded output and full process-group termination on timeout.
 - Clipboard contents are snapshotted via `PasteboardSnapshot` and restored unless the user copied new content in the interim (`changeCount` guard).
 
