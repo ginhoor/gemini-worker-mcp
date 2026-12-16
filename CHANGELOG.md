@@ -2,6 +2,17 @@
 
 All notable changes to **Gemini Worker MCP** are documented in this file.
 
+## [3.2.2] - 2026-12-16
+
+### Improved
+- **Immediate post-dispatch `watch` guidance (eliminates the pre-watch vulnerable window)**: Strengthened MCP `initialize.result.instructions`, `submit`/`followup` tool descriptions, inline `next_step` hints, `SKILL.md`, and `docs/CONTRACTS_AND_LIMITS.md` to instruct clients to arm background `GeminiWorker watch <job_id>` **immediately on the step right after `submit`/`followup`, before starting local investigation** — ensuring background wakeups self-heal even if an upstream LLM stops or truncates mid-turn.
+
+### Fixed
+- **Consistent `cancel_requested` visibility & blocked-cancel semantics for running jobs**:
+  - `status`, `result_by_id`, `cancel_job`, and `watch` now consistently expose `cancel_requested: true` (and `cancel_requested_ids` on `worker_blocked` events) whenever a running/in-flight job has a pending `.cancel` request.
+  - Tailored `next_step` explains honestly that running cancellation is best-effort and cannot press Stop while `Gemini.app` is UI-blocked (so the job may keep running or finish as `done` once Gemini becomes reachable).
+  - Fixed `QueueStore.finish` to remove `<job_id>.cancel` from the store's own data directory instead of the hardcoded default `WorkerPaths.data`.
+
 ## [3.2.1] - 2026-12-15
 
 ### Fixed

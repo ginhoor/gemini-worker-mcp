@@ -661,14 +661,17 @@ final class GeminiWorkerTests: XCTestCase {
     XCTAssertNotNil(caps?["resources"] as? [String: Any])
     let instructions = initResult?["instructions"] as? String ?? ""
     XCTAssertTrue(instructions.contains("watch_command"))
+    XCTAssertTrue(instructions.contains("IMMEDIATELY"))
     XCTAssertTrue(instructions.contains("clear_blocker"))
 
-    // Busy job includes watch_command & next_step; unconfirmed includes anti-resend next_step.
+    // Busy job includes watch_command & immediate-watch next_step; unconfirmed includes anti-resend next_step.
     let submitted = try client.enqueue(
       request: try client.plan(prompt: "long work"), requestID: "watch-hint-1")
     let subJobID = try XCTUnwrap(submitted["job_id"] as? String)
     XCTAssertTrue((submitted["watch_command"] as? String ?? "").contains("watch \(subJobID)"))
-    XCTAssertTrue((submitted["next_step"] as? String ?? "").contains("background"))
+    let subNextStep = submitted["next_step"] as? String ?? ""
+    XCTAssertTrue(subNextStep.contains("background"))
+    XCTAssertTrue(subNextStep.contains("IMMEDIATELY"))
 
     let unconfHint = WorkerClient.nextStepHint(
       state: "unconfirmed", error: "runner_interrupted_check_gemini", waitReason: nil,
@@ -776,6 +779,43 @@ final class GeminiWorkerTests: XCTestCase {
     let pausedRunning = try client.result(jobID: subJobID, waitSeconds: 0, includeAnswer: false)
     XCTAssertNil(pausedRunning["blocked_reason"])
     XCTAssertEqual(pausedRunning["client_action"] as? String, "watch_or_wait")
+
+    // Running cancel persists cancel_requested across status/result_by_id/watch and explains blocked Stop semantics.
+    let cancelPending = try client.cancel(jobID: subJobID)
+    XCTAssertEqual(cancelPending["state"] as? String, "running")
+    XCTAssertEqual(cancelPending["cancel_requested"] as? Bool, true)
+    XCTAssertTrue((cancelPending["next_step"] as? String ?? "").contains("Stop"))
+
+    let statusWhileCancelPending = try client.result(
+      jobID: subJobID, waitSeconds: 0, includeAnswer: false)
+    XCTAssertEqual(statusWhileCancelPending["cancel_requested"] as? Bool, true)
+
+    try Data(#"{"state":"switch_failed","running":1,"queued":0}"#.utf8)
+      .write(to: dir.appendingPathComponent("ready.json"))
+    let blockedCancelStatus = try client.result(
+      jobID: subJobID, waitSeconds: 0, includeAnswer: false)
+    XCTAssertEqual(blockedCancelStatus["cancel_requested"] as? Bool, true)
+    XCTAssertEqual(blockedCancelStatus["client_action"] as? String, "ask_user_before_clear_blocker")
+    let blockedCancelHint = blockedCancelStatus["next_step"] as? String ?? ""
+    XCTAssertTrue(blockedCancelHint.contains("Cancel requested"))
+    XCTAssertTrue(blockedCancelHint.contains("done"))
+
+    let blockedWatch = try client.watch(
+      jobIDs: [subJobID], pollSeconds: 0.1, maxWait: 2.0, blockerGrace: 0.1)
+    XCTAssertEqual(blockedWatch["event"] as? String, "worker_blocked")
+    XCTAssertEqual(blockedWatch["cancel_requested_ids"] as? [String], [subJobID])
+    XCTAssertTrue((blockedWatch["next_step"] as? String ?? "").contains("Cancel requested"))
+    let watchJobs = blockedWatch["jobs"] as? [[String: Any]] ?? []
+    XCTAssertEqual(watchJobs.first?["cancel_requested"] as? Bool, true)
+
+    // Finishing the job cleans up the custom dataDir's .cancel marker and clears cancel_requested.
+    try db.finish(subJobID, "done", answer: "completed before stop")
+    XCTAssertFalse(
+      FileManager.default.fileExists(atPath: dir.appendingPathComponent(subJobID + ".cancel").path))
+    let doneAfterFinish = try client.result(
+      jobID: subJobID, waitSeconds: 0, includeAnswer: false)
+    XCTAssertEqual(doneAfterFinish["state"] as? String, "done")
+    XCTAssertNil(doneAfterFinish["cancel_requested"])
   }
 
   // MARK: - Quota-Saving Relay Store, Hook, Connect & Plugin Installer
