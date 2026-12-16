@@ -615,10 +615,12 @@ enum MCPAppUI {
         else if (typeof job.elapsed_s === 'number') details.push(formatDuration(job.elapsed_s));
         else if (typeof job.age_s === 'number') details.push(formatDuration(job.age_s));
         if (job.wait_reason) details.push('wait: ' + job.wait_reason);
+        if (job.cancel_requested) details.push(t('已请求取消', 'cancel requested'));
         if (job.error) details.push('err: ' + job.error);
 
         const actions = [];
         if (isBusy) {
+          const isForce = !!job.cancel_requested;
           if (confirming) {
             actions.push(
               el('button', {
@@ -627,10 +629,10 @@ enum MCPAppUI {
                 disabled: state.busy,
                 onclick: async () => {
                   state.confirmCancelJobId = null;
-                  await callTool('cancel_job', { job_id: jid });
+                  await callTool('cancel_job', isForce ? { job_id: jid, force: true } : { job_id: jid });
                   await refreshAll({ silent: true });
                 },
-              }, t('确认取消', 'Confirm Cancel')),
+              }, isForce ? t('确认强制结束', 'Confirm Force Cancel') : t('确认取消', 'Confirm Cancel')),
               el('button', {
                 type: 'button',
                 class: 'sm',
@@ -642,10 +644,10 @@ enum MCPAppUI {
             actions.push(
               el('button', {
                 type: 'button',
-                class: 'sm',
+                class: isForce ? 'sm danger' : 'sm',
                 disabled: state.busy,
                 onclick: () => { state.confirmCancelJobId = jid; render(); },
-              }, t('取消', 'Cancel')),
+              }, isForce ? t('强制结束', 'Force Cancel') : t('取消', 'Cancel')),
             );
           }
         }

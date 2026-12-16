@@ -786,7 +786,14 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
 
             st = json.loads(self._run_cli("status", job["job_id"]).stdout)
             self.assertTrue(st["cancel_requested"])
-            self.assertIn("done", st["next_step"])
+            self.assertIn("force", st["next_step"])
+
+            # 5. cancel --force immediately clears a stuck running job and removes its .cancel marker.
+            forced = json.loads(self._run_cli("cancel", job["job_id"], "--force").stdout)
+            self.assertEqual(forced["state"], "canceled")
+            self.assertEqual(forced["error"], "force_canceled")
+            self.assertTrue(forced["force_canceled"])
+            self.assertFalse((self.data_dir / f"{job['job_id']}.cancel").exists())
         finally:
             os.close(lock_fd)
 

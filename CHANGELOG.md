@@ -2,6 +2,16 @@
 
 All notable changes to **Gemini Worker MCP** are documented in this file.
 
+## [3.3.1] - 2026-12-16
+
+### Fixed
+- **Prevent zombie `running` jobs when Gemini stops without an answer after `cancel_job` (`App/Desktop.swift`)**: `inspectTurn` previously checked `canceled(r)` only while `stop_button` was visible; if Gemini had already stopped with no completed answer row (or prompt missing from tail rows), `.cancel` markers were ignored until `stall_timeout` expired, blocking subsequent overlapping-project jobs. `inspectTurn` now immediately converges such idle canceled turns to `canceled`.
+- **Auto-reconnect approval AX observers after `Gemini.app` auto-restart (`App/GeminiAX.swift`, `App/GeminiMenu.swift`)**: When `Gemini.app` restarts (e.g., idle high-memory auto-restart) and `Monitor.observe(pid:)` attaches before Gemini's AX server finishes initializing (`0` app-level AX notifications), `GeminiMenu` now retries with exponential backoff (`1s → 2s → 4s → 8s`) and re-attaches automatically once the scheduler observes a ready/busy window.
+- **Guard `QueueStore.finish` against overwriting force-canceled jobs (`App/QueueStore.swift`, `App/Queue.swift`)**: `DesktopQueue.schedule` now constrains state transitions with `onlyFromStates: ["running"]` so an in-flight poll cannot overwrite a job force-canceled mid-poll.
+
+### Added
+- **Explicit operator force-cancel escape hatch (`GeminiWorker cancel <job_id> --force`, MCP `cancel_job(force: true)`, SEP-1865 Panel Force Cancel)**: Allows operators to immediately transition a confirmed-idle or unreachable zombie `running` job to `canceled` (`error: "force_canceled"`) and release `project_overlap` locks without touching SQLite manually.
+
 ## [3.3.0] - 2026-12-16
 
 ### Added

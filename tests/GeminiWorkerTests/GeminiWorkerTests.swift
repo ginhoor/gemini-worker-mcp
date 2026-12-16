@@ -798,7 +798,7 @@ final class GeminiWorkerTests: XCTestCase {
     XCTAssertEqual(blockedCancelStatus["client_action"] as? String, "ask_user_before_clear_blocker")
     let blockedCancelHint = blockedCancelStatus["next_step"] as? String ?? ""
     XCTAssertTrue(blockedCancelHint.contains("Cancel requested"))
-    XCTAssertTrue(blockedCancelHint.contains("done"))
+    XCTAssertTrue(blockedCancelHint.contains("force=true"))
 
     let blockedWatch = try client.watch(
       jobIDs: [subJobID], pollSeconds: 0.1, maxWait: 2.0, blockerGrace: 0.1)
@@ -1221,5 +1221,79 @@ final class GeminiWorkerTests: XCTestCase {
     let html = MCPAppUI.renderHTML(version: workerAppVersion)
     XCTAssertTrue(html.contains("mcp_restart_recommended"))
     XCTAssertTrue(html.contains("update_available"))
+  }
+
+  // MARK: - Idle Turn Cancellation, Force Cancel & AX Reconnect Retry
+
+  func testIdleTurnCancelDispositionForceCancelAndAXReconnectRetry() throws {
+    // 1. inspectIdleTurnDisposition immediately honors cancel when Gemini has no Stop button and no answer.
+    XCTAssertEqual(
+      inspectIdleTurnDisposition(
+        currentOnly: false, isCanceled: true, stopIfStalled: false, progressed: true),
+      .canceled)
+    XCTAssertEqual(
+      inspectIdleTurnDisposition(
+        currentOnly: true, isCanceled: true, stopIfStalled: true, progressed: false),
+      .waiting)
+    XCTAssertEqual(
+      inspectIdleTurnDisposition(
+        currentOnly: false, isCanceled: false, stopIfStalled: true, progressed: false),
+      .stalledStopped)
+    XCTAssertEqual(
+      inspectIdleTurnDisposition(
+        currentOnly: false, isCanceled: false, stopIfStalled: false, progressed: false),
+      .waiting)
+
+    // 2. AX observer reconnect retry schedule after Gemini.app cold/auto restart.
+    XCTAssertEqual(axReconnectRetryDelay(attempt: 0), 1.0)
+    XCTAssertEqual(axReconnectRetryDelay(attempt: 1), 2.0)
+    XCTAssertEqual(axReconnectRetryDelay(attempt: 2), 4.0)
+    XCTAssertEqual(axReconnectRetryDelay(attempt: 3), 8.0)
+    XCTAssertNil(axReconnectRetryDelay(attempt: 4))
+
+    // 3. Force cancel transitions a stuck running job to canceled, clears .cancel, and prevents stale finish overwrite.
+    let dir = try makeTempDir("force-cancel")
+    let cfg = dir.appendingPathComponent("settings.json")
+    WorkerPaths.ensureDefaultSettingsIfNeeded(at: cfg)
+    let client = WorkerClient(dataDir: dir, configURL: cfg, allowLaunch: false)
+    let server = MCPServer(client: client)
+
+    let submitted = try client.enqueue(
+      request: try client.plan(prompt: "zombie test"), requestID: "force-cancel-1")
+    let jobID = try XCTUnwrap(submitted["job_id"] as? String)
+    let db = try QueueStore(inDataDir: dir)
+    try db.exec("UPDATE jobs SET state='running' WHERE id=?", [.text(jobID)])
+
+    // Normal cancel creates .cancel and keeps running with cancel_requested=true.
+    let soft = try client.cancel(jobID: jobID, force: false)
+    XCTAssertEqual(soft["state"] as? String, "running")
+    XCTAssertEqual(soft["cancel_requested"] as? Bool, true)
+    XCTAssertTrue(
+      FileManager.default.fileExists(atPath: dir.appendingPathComponent(jobID + ".cancel").path))
+
+    // Strict JSON type validation rejects numeric 1 for force boolean in MCP cancel_job.
+    let badForceData = Data(
+      #"{"name":"cancel_job","arguments":{"job_id":"\#(jobID)","force":1}}"#.utf8)
+    let badForceParams = try JSONSerialization.jsonObject(with: badForceData) as! [String: Any]
+    let badForceResp = server.handleRequest(id: 1, method: "tools/call", params: badForceParams)
+    XCTAssertEqual((badForceResp["result"] as? [String: Any])?["isError"] as? Bool, true)
+
+    // Force cancel immediately marks canceled, clears .cancel, and blocks stale schedule finish overwrite.
+    let forced = try client.cancel(jobID: jobID, force: true)
+    XCTAssertEqual(forced["state"] as? String, "canceled")
+    XCTAssertEqual(forced["error"] as? String, "force_canceled")
+    XCTAssertEqual(forced["force_canceled"] as? Bool, true)
+    XCTAssertFalse(
+      FileManager.default.fileExists(atPath: dir.appendingPathComponent(jobID + ".cancel").path))
+
+    try db.finish(jobID, "done", answer: "late stale result", onlyFromStates: ["running"])
+    let afterStaleFinish = try db.getJob(jobID)
+    XCTAssertEqual(afterStaleFinish.state, "canceled")
+    XCTAssertEqual(afterStaleFinish.error, "force_canceled")
+
+    // MCP App panel includes force-cancel UI hooks.
+    let html = MCPAppUI.renderHTML(version: workerAppVersion)
+    XCTAssertTrue(html.contains("force: true"))
+    XCTAssertTrue(html.contains("Confirm Force Cancel"))
   }
 }

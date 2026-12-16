@@ -566,17 +566,17 @@ final class DesktopQueue {
         lastActivity.removeValue(forKey: id)
         lastActivityWall.removeValue(forKey: id)
         lastFingerprint.removeValue(forKey: id)
-        try jobs.finish(id, "done", answer: text)
+        try jobs.finish(id, "done", answer: text, onlyFromStates: ["running"])
       case .canceled:
         lastActivity.removeValue(forKey: id)
         lastActivityWall.removeValue(forKey: id)
         lastFingerprint.removeValue(forKey: id)
-        try jobs.finish(id, "canceled")
+        try jobs.finish(id, "canceled", onlyFromStates: ["running"])
       case .stalledStopped:
         lastActivity.removeValue(forKey: id)
         lastActivityWall.removeValue(forKey: id)
         lastFingerprint.removeValue(forKey: id)
-        try jobs.finish(id, "error", error: "stalled_timeout")
+        try jobs.finish(id, "error", error: "stalled_timeout", onlyFromStates: ["running"])
       case .waiting(let fp, _):
         if let fp, lastFingerprint[id] != fp {
           lastFingerprint[id] = fp
@@ -589,7 +589,7 @@ final class DesktopQueue {
         lastActivity.removeValue(forKey: id)
         lastActivityWall.removeValue(forKey: id)
         lastFingerprint.removeValue(forKey: id)
-        try jobs.finish(id, "error", error: e.message)
+        try jobs.finish(id, "error", error: e.message, onlyFromStates: ["running"])
       } else if [
         "conversation_modified",
         "gemini_failed_turn",
@@ -601,7 +601,7 @@ final class DesktopQueue {
         lastActivity.removeValue(forKey: id)
         lastActivityWall.removeValue(forKey: id)
         lastFingerprint.removeValue(forKey: id)
-        try jobs.finish(id, "unconfirmed", error: e.message)
+        try jobs.finish(id, "unconfirmed", error: e.message, onlyFromStates: ["running"])
       } else {
         throw e
       }

@@ -428,20 +428,33 @@ final class QueueStore {
     return ok
   }
 
-  func finish(_ id: String, _ state: String, error: String? = nil, answer: String? = nil) throws {
-    try exec(
-      """
+  func finish(
+    _ id: String,
+    _ state: String,
+    error: String? = nil,
+    answer: String? = nil,
+    onlyFromStates: [String]? = nil
+  ) throws {
+    var sql = """
       UPDATE jobs SET state=?, changed=?, answer=?, error=?, parent=CASE
-      WHEN state='starting' AND ? IN ('error','canceled') THEN NULL ELSE parent END WHERE id=?
-      """,
-      [
-        .text(state),
-        .double(Date().timeIntervalSince1970),
-        answer.map(SQLValue.text) ?? .null,
-        error.map(SQLValue.text) ?? .null,
-        .text(state),
-        .text(id),
-      ])
+      WHEN (state='starting' AND ? IN ('error','canceled')) OR ?='canceled' THEN NULL ELSE parent END
+      WHERE id=?
+      """
+    var values: [SQLValue] = [
+      .text(state),
+      .double(Date().timeIntervalSince1970),
+      answer.map(SQLValue.text) ?? .null,
+      error.map(SQLValue.text) ?? .null,
+      .text(state),
+      .text(state),
+      .text(id),
+    ]
+    if let onlyFromStates, !onlyFromStates.isEmpty {
+      let placeholders = Array(repeating: "?", count: onlyFromStates.count).joined(separator: ",")
+      sql += " AND state IN (\(placeholders))"
+      values.append(contentsOf: onlyFromStates.map(SQLValue.text))
+    }
+    try exec(sql, values)
     try? FileManager.default.removeItem(
       at: url.deletingLastPathComponent().appendingPathComponent(id + ".cancel"))
     QueueNotify.postQueueChanged()
