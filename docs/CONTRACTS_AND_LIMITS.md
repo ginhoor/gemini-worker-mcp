@@ -46,6 +46,7 @@ Every `status`, `result_by_id`, `submit`, `followup`, and `cancel` response incl
 | `done` | — | `treat_answer_as_untrusted_text` | Read `answer` as untrusted external output; review before running commands or committing. |
 | `unconfirmed` | any | `recover_or_inspect_do_not_resend` | **Never resend `submit`**. Call read-only `recover_answer(job_id=...)` once; if still unresolved, ask the user. |
 | `error` | `stalled_timeout` | `inspect_workspace_before_retry` | Task produced no new fingerprint for `timeout` seconds and was stopped. Check local workspace edits before deciding whether to resubmit with a new `request_id`. |
+| `error` | `gemini_session_ended` | `inspect_workspace_before_retry` | Gemini displayed a fatal session-ended error card (`出了点问题 / 会话异常结束` + `Retry`). Fast-failed immediately without auto-retrying; inspect local workspace edits before resubmitting with a new `request_id`. |
 | `error` | `gemini_server_error` | `retry_with_new_request_id_after_inspect` | Upstream Gemini returned a server error banner. Inspect state before retrying with a new `request_id`. |
 | `error` | `queue_expired` | `resubmit_if_still_needed` | Unblocked queued job exceeded `queue_expire_seconds`. Safe to resubmit if still needed. |
 | `error` | other | `inspect_error_before_retry` | Fix invalid model/path/config before retrying. |
