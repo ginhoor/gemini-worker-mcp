@@ -2477,6 +2477,291 @@ func geminiMainWindows(_ app: AX) -> [AX] {
   return selectGeminiMainWindowIndices(descriptors).map { ws[$0] }
 }
 
+// MARK: - Non-Destructive Window & View Self-Healing (Minimized / Hidden / Mini Mode / Collapsed Sidebar)
+
+let autoRecoverableWindowErrors: Set<String> = [
+  "dialog_or_minimized",
+  "open_full_window",
+  "open_sidebar",
+  "need_one_gemini_window",
+  "ambiguous_selection",
+]
+
+func isAutoRecoverableWindowError(_ code: String) -> Bool {
+  autoRecoverableWindowErrors.contains(code)
+}
+
+func isMiniWindowExpandButton(role: String, identifier: String, label: String, help: String) -> Bool {
+  guard role == kAXButtonRole else { return false }
+  let lowerID = identifier.lowercased()
+  if lowerID.contains("close") || lowerID.contains("minimize") || lowerID.contains("zoom")
+    || lowerID.contains("fullscreen") || lowerID.contains("full_screen")
+  {
+    return false
+  }
+  if lowerID.contains("expand") || lowerID.contains("full_window") || lowerID.contains("fullwindow")
+    || lowerID.contains("exit_mini") || lowerID.contains("exitmini")
+    || lowerID.contains("open_main") || lowerID.contains("openmain")
+  {
+    return true
+  }
+  let combined = [label, help]
+    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+    .filter { !$0.isEmpty }
+  let exactLabels: Set<String> = [
+    "展开", "展開", "展开窗口", "展開視窗", "完整窗口", "完整視窗",
+    "返回主窗口", "返回完整窗口", "退出最小化", "退出最小化模式", "退出迷你模式",
+    "恢复窗口", "恢復視窗", "打开主窗口", "打開主視窗", "显示主窗口", "顯示主視窗",
+    "expand", "expand window", "full window", "open full window", "main window",
+    "open main window", "show main window", "exit mini mode", "exit compact mode",
+    "restore window", "return to main window",
+  ]
+  for text in combined {
+    if exactLabels.contains(text) { return true }
+    if text.contains("展开主窗口") || text.contains("完整窗口") || text.contains("退出最小化")
+      || text.contains("退出迷你") || text.contains("open full window")
+      || text.contains("open main window") || text.contains("exit mini")
+    {
+      return true
+    }
+  }
+  return false
+}
+
+func isRestoreMainWindowMenuItemTitle(_ rawTitle: String, inWindowMenu: Bool) -> Bool {
+  let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard !trimmed.isEmpty else { return false }
+  let lower = trimmed.lowercased()
+  let forbidden = [
+    "最小化", "minimize", "迷你", "mini mode", "compact", "设置", "設定", "settings",
+    "偏好", "preferences", "关闭", "關閉", "close", "隐藏", "隱藏", "hide", "退出 gemini", "quit",
+    "缩放", "zoom", "全屏", "full screen", "进入全屏幕",
+  ]
+  if forbidden.contains(where: { lower.contains($0) }) { return false }
+  let explicitMatches: Set<String> = [
+    "展开主窗口", "展開主視窗", "打开主窗口", "打開主視窗", "显示主窗口", "顯示主視窗",
+    "完整窗口", "完整視窗", "主窗口", "主視窗", "退出最小化模式", "退出迷你模式",
+    "main window", "open main window", "show main window", "full window",
+    "open full window", "exit mini mode", "exit compact mode",
+  ]
+  if explicitMatches.contains(lower) { return true }
+  if inWindowMenu && (trimmed == "Gemini" || lower == "gemini") {
+    return true
+  }
+  return false
+}
+
+private func canRecoverWindow(_ app: AX) -> Bool {
+  if ax(app, "AXFrontmost") as? Bool != true { return true }
+  return [.keyDown, .leftMouseDown, .rightMouseDown].allSatisfy {
+    CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) > 1.5
+  }
+}
+
+private func pressGeminiMenuItem(
+  _ app: AX, menuTitles: Set<String>, matcher: (String, Bool) -> Bool
+) -> Bool {
+  guard let mb = asAXElement(ax(app, "AXMenuBar")) else { return false }
+  for top in mb.children {
+    let topTitle = (ax(top, "AXTitle") as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let isWindowMenu = ["窗口", "視窗", "Window"].contains(topTitle)
+    if !menuTitles.isEmpty && !menuTitles.contains(topTitle) { continue }
+    for menu in top.children {
+      for mi in menu.children {
+        let title = ax(mi, "AXTitle") as? String ?? ""
+        if matcher(title, isWindowMenu), (ax(mi, kAXEnabledAttribute) as? Bool) != false {
+          mi.press(1.0)
+          return true
+        }
+      }
+    }
+  }
+  return false
+}
+
+private func tryRestoreSidebarSelectionIfEmpty(_ app: AX) -> Bool {
+  let windows = geminiMainWindows(app)
+  guard windows.count == 1 else { return false }
+  let w = windows[0]
+  guard w.id != "open-panel", !w.children.contains(where: { $0.role == kAXSheetRole }),
+    (ax(w, kAXMinimizedAttribute) as? Bool) != true
+  else { return false }
+  guard
+    let split = w.children.filter({ $0.role == kAXGroupRole })
+      .flatMap({ $0.children })
+      .first(where: { $0.role == kAXSplitGroupRole }),
+    split.children.count == 3
+  else { return false }
+  let left = split.children[0]
+  let right = split.children[2]
+  // Never switch away if the user has an unsent draft in the composer.
+  if let resolved = resolveComposerPanel(in: right), !resolved.box.text.isEmpty {
+    return false
+  }
+  let controls = left.children
+  let newChat = controls.first {
+    $0.role == kAXButtonRole && isNewChatButtonLabel($0.label)
+  } ?? controls.first {
+    $0.role == kAXButtonRole && $0.id != "sidebar_toggle" && !$0.id.hasPrefix("sidebar.conversation.")
+  }
+  guard let target = newChat else { return false }
+  target.press(1.0)
+  let restored: Bool =
+    (try? until(2.0, "restore_selection_timeout") {
+      (try? Screen(app)) != nil ? true : nil
+    }) ?? false
+  return restored
+}
+
+/// Non-destructively attempt to restore Gemini.app from accidental window minimization,
+/// app hiding (`⌘H`), mini/compact mode, collapsed sidebar, or unselected sidebar state.
+/// Never touches drafts, Send buttons, `open-panel` dialogs, or `AXSheet` dialogs.
+@discardableResult
+func tryAutoRecoverGeminiWindowState(_ app: AX, reason: String) -> Bool {
+  guard isAutoRecoverableWindowError(reason), canRecoverWindow(app) else { return false }
+  var didAct = false
+
+  // 1. Unhide app if hidden with ⌘H.
+  if let running = NSRunningApplication.runningApplications(withBundleIdentifier: geminiBundleID).first,
+    running.isHidden
+  {
+    running.unhide()
+    _ = AXUIElementSetAttributeValue(app, kAXHiddenAttribute as CFString, kCFBooleanFalse)
+    nap(0.35)
+    didAct = true
+    log("检测到 Gemini 处于隐藏状态，已自动取消隐藏恢复窗口。")
+  }
+
+  // 2. Unminimize minimized main window (only when no AXSheet or open-panel is present).
+  let mainAfterUnhide = geminiMainWindows(app)
+  if mainAfterUnhide.count == 1 {
+    let w = mainAfterUnhide[0]
+    if w.id != "open-panel", !w.children.contains(where: { $0.role == kAXSheetRole }),
+      (ax(w, kAXMinimizedAttribute) as? Bool) == true
+    {
+      if AXUIElementSetAttributeValue(w, kAXMinimizedAttribute as CFString, kCFBooleanFalse) == .success {
+        _ = try? until(2.5, "unminimize_timeout") {
+          let ws = geminiMainWindows(app)
+          guard ws.count == 1, (ax(ws[0], kAXMinimizedAttribute) as? Bool) != true else {
+            return nil as Bool?
+          }
+          return true
+        }
+        didAct = true
+        log("检测到 Gemini 主窗口被最小化，已自动还原展开。")
+      }
+    }
+  }
+
+  // 3. Exit Gemini mini/compact/floating mode or reopen closed main window.
+  let needsFullWindow: Bool = {
+    let ws = geminiMainWindows(app)
+    if ws.isEmpty { return true }
+    if ws.count == 1 {
+      let w = ws[0]
+      if w.id == "open-panel" || w.children.contains(where: { $0.role == kAXSheetRole }) {
+        return false
+      }
+      let hasSplit = w.children.filter { $0.role == kAXGroupRole }
+        .flatMap { $0.children }
+        .contains { $0.role == kAXSplitGroupRole }
+      return !hasSplit
+    }
+    return false
+  }()
+
+  if needsFullWindow {
+    var expanded = false
+    let allWindows = ax(app, "AXWindows") as? [AX] ?? []
+    for w in allWindows where !isGeminiSettingsWindow(w) && w.id != "open-panel" {
+      if w.children.contains(where: { $0.role == kAXSheetRole }) { continue }
+      for node in w.walk(8, limit: 160) where node.role == kAXButtonRole {
+        let help = ax(node, "AXHelp") as? String ?? ""
+        if isMiniWindowExpandButton(role: node.role, identifier: node.id, label: node.label, help: help),
+          (ax(node, kAXEnabledAttribute) as? Bool) != false
+        {
+          node.press(1.0)
+          expanded = true
+          break
+        }
+      }
+      if expanded { break }
+    }
+    if !expanded {
+      expanded = pressGeminiMenuItem(
+        app, menuTitles: ["窗口", "視窗", "Window", "显示", "顯示", "View"],
+        matcher: isRestoreMainWindowMenuItemTitle)
+    }
+    if !expanded && geminiMainWindows(app).isEmpty {
+      expanded = pressGeminiMenuItem(
+        app, menuTitles: ["文件", "檔案", "File"],
+        matcher: { title, _ in
+          ["新建窗口", "新增視窗", "New Window", "打开主窗口", "Open Main Window"].contains(
+            title.trimmingCharacters(in: .whitespacesAndNewlines))
+        })
+    }
+    if expanded {
+      didAct = true
+      _ = try? until(2.5, "expand_full_window_timeout") {
+        let ws = geminiMainWindows(app)
+        guard ws.count == 1,
+          (ax(ws[0], kAXMinimizedAttribute) as? Bool) != true,
+          ws[0].children.filter({ $0.role == kAXGroupRole })
+            .flatMap({ $0.children })
+            .contains(where: { $0.role == kAXSplitGroupRole })
+        else { return nil as Bool? }
+        return true
+      }
+      log("检测到 Gemini 处于最小化/迷你模式，已自动尝试恢复完整主窗口。")
+    }
+  }
+
+  // 4. Re-expand collapsed left sidebar if needed.
+  let mainForSidebar = geminiMainWindows(app)
+  if mainForSidebar.count == 1 {
+    let w = mainForSidebar[0]
+    if w.id != "open-panel", !w.children.contains(where: { $0.role == kAXSheetRole }),
+      (ax(w, kAXMinimizedAttribute) as? Bool) != true,
+      let split = w.children.filter({ $0.role == kAXGroupRole })
+        .flatMap({ $0.children })
+        .first(where: { $0.role == kAXSplitGroupRole }),
+      split.children.count != 3
+    {
+      if let toggle = w.walk(8, limit: 160).first(where: {
+        $0.role == kAXButtonRole
+          && ($0.id == "sidebar_toggle"
+            || ["显示边栏", "顯示側邊欄", "展开边栏", "Show Sidebar", "Toggle Sidebar"].contains(
+              $0.label.trimmingCharacters(in: .whitespacesAndNewlines)))
+      }) {
+        toggle.press(1.0)
+        didAct = true
+        _ = try? until(2.0, "expand_sidebar_timeout") {
+          let ws = geminiMainWindows(app)
+          guard ws.count == 1,
+            let s = ws[0].children.filter({ $0.role == kAXGroupRole })
+              .flatMap({ $0.children })
+              .first(where: { $0.role == kAXSplitGroupRole }),
+            s.children.count == 3
+          else { return nil as Bool? }
+          return true
+        }
+        log("检测到 Gemini 左侧边栏被收起，已自动重新展开。")
+      }
+    }
+  }
+
+  // 5. Restore sidebar selection if lost (e.g. returned from mini mode or viewing Library/Images tab)
+  // without touching any unsent draft.
+  if (try? Screen(app)) == nil {
+    if tryRestoreSidebarSelectionIfEmpty(app) {
+      didAct = true
+      log("检测到 Gemini 侧栏未选中具体对话，已自动切回「发起新对话」恢复正常调度。")
+    }
+  }
+
+  return didAct && (try? Screen(app)) != nil
+}
+
 private func findGeminiSettingsWindow(_ app: AX, excluding knownMain: [AX] = []) -> AX? {
   let ws = ax(app, "AXWindows") as? [AX] ?? []
   for w in ws {

@@ -322,6 +322,7 @@ final class DesktopQueue {
   private var lastProbe = -100.0
   private var lastUsageRefresh = -1e9
   private var lastUsageAttempt = -1e9
+  private var lastWindowAutoRecover = -1e9
   private var lastGeminiAutoRestart = -1e9
   private var lastAutoPrune = -1e9
   private var lastAutoPrunePolicy: (Int, Int)?
@@ -436,7 +437,19 @@ final class DesktopQueue {
           jobs, app, maint, active: active, waiting: waiting, paused: paused, limit: limit,
           extraModels: extraModels)
       }
-      let screen = try Screen(app)
+      let screen: Screen
+      do {
+        screen = try Screen(app)
+      } catch let e as Problem where isAutoRecoverableWindowError(e.message) {
+        if now - lastWindowAutoRecover >= 4.0,
+          tryAutoRecoverGeminiWindowState(app, reason: e.message)
+        {
+          lastWindowAutoRecover = now
+          screen = try Screen(app)
+        } else {
+          throw e
+        }
+      }
       info["model"] = modelName(screen.selector?.label ?? "", extraModels: extraModels) ?? "unknown"
       info["mode"] = screen.mode ?? "conversation"
       snap.state = paused ? "paused" : (active.isEmpty ? "ready" : "busy")

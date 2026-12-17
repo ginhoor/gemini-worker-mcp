@@ -2,6 +2,18 @@
 
 All notable changes to **Gemini Worker MCP** are documented in this file.
 
+## [3.5.3] - 2026-12-17
+
+### Added
+- **Non-destructive automatic window self-healing before reporting UI blockers (`App/Desktop.swift`, `App/Queue.swift`)**:
+  - When `Screen(app)` encounters an accidental minimized window (`dialog_or_minimized`), hidden app (`⌘H`), Gemini mini/compact mode (`open_full_window` / `need_one_gemini_window`), collapsed sidebar (`open_sidebar`), or unselected sidebar state (`ambiguous_selection`), the scheduler now automatically attempts non-destructive recovery (`tryAutoRecoverGeminiWindowState`) before surfacing a blocker to callers:
+    1. Unhides `Gemini.app` if hidden (`⌘H`).
+    2. Unminimizes a minimized main window (`AXMinimized = false`), strictly skipping `open-panel` and `AXSheet` dialogs.
+    3. Clicks Gemini's mini-window expand control or `Window` / `File` restore-main-window menu item to return from mini/compact mode to the full main window.
+    4. Re-expands a collapsed left sidebar (`sidebar_toggle`).
+    5. Restores sidebar selection (`New Chat`) when no conversation is selected and no unsent draft exists.
+  - Rate-limited and user-activity aware (`> 1.5s` idle), never touches drafts, never clicks Send, and never touches macOS system sheets.
+
 ## [3.5.2] - 2026-12-17
 
 ### Improved

@@ -1,7 +1,7 @@
 import Foundation
 import os
 
-let workerAppVersion = "3.5.2"
+let workerAppVersion = "3.5.3"
 
 var resolvedAppVersion: String {
   if Bundle.main.bundleURL.pathExtension == "app",

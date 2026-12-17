@@ -2141,4 +2141,37 @@ final class GeminiWorkerTests: XCTestCase {
     XCTAssertEqual(fallbackPick.jobID, "job-a")
     XCTAssertFalse(fallbackPick.isAttentionPreemption)
   }
+
+  func testWindowAutoRecoveryMatchers() {
+    // 1. Auto-recoverable window error classification (never includes draft_present or open_gemini).
+    XCTAssertTrue(isAutoRecoverableWindowError("dialog_or_minimized"))
+    XCTAssertTrue(isAutoRecoverableWindowError("open_full_window"))
+    XCTAssertTrue(isAutoRecoverableWindowError("open_sidebar"))
+    XCTAssertTrue(isAutoRecoverableWindowError("need_one_gemini_window"))
+    XCTAssertTrue(isAutoRecoverableWindowError("ambiguous_selection"))
+    XCTAssertFalse(isAutoRecoverableWindowError("draft_present"))
+    XCTAssertFalse(isAutoRecoverableWindowError("open_gemini"))
+    XCTAssertFalse(isAutoRecoverableWindowError("accessibility_required"))
+
+    // 2. Mini-window expand button matcher recognizes zh/en expand controls while rejecting traffic lights.
+    XCTAssertTrue(isMiniWindowExpandButton(role: kAXButtonRole, identifier: "", label: "展开主窗口", help: ""))
+    XCTAssertTrue(isMiniWindowExpandButton(role: kAXButtonRole, identifier: "", label: "退出最小化模式", help: ""))
+    XCTAssertTrue(isMiniWindowExpandButton(role: kAXButtonRole, identifier: "", label: "Open full window", help: ""))
+    XCTAssertTrue(isMiniWindowExpandButton(role: kAXButtonRole, identifier: "expand_window_button", label: "", help: ""))
+    XCTAssertFalse(isMiniWindowExpandButton(role: kAXButtonRole, identifier: "AXFullScreenButton", label: "Full Screen", help: ""))
+    XCTAssertFalse(isMiniWindowExpandButton(role: kAXButtonRole, identifier: "AXMinimizeButton", label: "Minimize", help: ""))
+    XCTAssertFalse(isMiniWindowExpandButton(role: kAXButtonRole, identifier: "AXCloseButton", label: "Close", help: ""))
+    XCTAssertFalse(isMiniWindowExpandButton(role: kAXStaticTextRole, identifier: "", label: "展开主窗口", help: ""))
+
+    // 3. Menu item matcher accepts restore/main-window items and strictly rejects minimize/settings/close.
+    XCTAssertTrue(isRestoreMainWindowMenuItemTitle("展开主窗口", inWindowMenu: true))
+    XCTAssertTrue(isRestoreMainWindowMenuItemTitle("Main Window", inWindowMenu: true))
+    XCTAssertTrue(isRestoreMainWindowMenuItemTitle("Gemini", inWindowMenu: true))
+    XCTAssertFalse(isRestoreMainWindowMenuItemTitle("Gemini", inWindowMenu: false))
+    XCTAssertFalse(isRestoreMainWindowMenuItemTitle("最小化", inWindowMenu: true))
+    XCTAssertFalse(isRestoreMainWindowMenuItemTitle("最小化模式", inWindowMenu: true))
+    XCTAssertFalse(isRestoreMainWindowMenuItemTitle("Minimize", inWindowMenu: true))
+    XCTAssertFalse(isRestoreMainWindowMenuItemTitle("设置…", inWindowMenu: true))
+    XCTAssertFalse(isRestoreMainWindowMenuItemTitle("进入全屏幕", inWindowMenu: true))
+  }
 }
