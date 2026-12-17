@@ -437,7 +437,7 @@ final class RemoteMCPHTTPServer {
     }
     let loaded = try RemoteMCPConfigStore.loadOrInit(in: client.dataDir)
     self.client = client
-    self.mcp = MCPServer(client: client)
+    self.mcp = MCPServer(client: client, allowLocalExport: false)
     self.options = options
     self.cachedConfig = loaded.config
     self.concurrencyGate = DispatchSemaphore(value: max(1, options.maxConcurrentRequests))

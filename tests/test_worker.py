@@ -6,6 +6,8 @@ No real Gemini UI calls, no live queue DB, and no third-party Python dependencie
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import fcntl
 import json
 import os
@@ -22,6 +24,7 @@ REPO_VERSION = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
 EXPECTED_TOOLS = {
     "health_check",
     "submit",
+    "generate_image",
     "followup",
     "status",
     "result_by_id",
@@ -620,6 +623,46 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
         lj_payload = json.loads(listed_jobs["result"]["content"][0]["text"])
         self.assertEqual(lj_payload["total_jobs"], 1)
         self.assertEqual(listed_jobs["result"]["structuredContent"]["total_jobs"], 1)
+
+        def call_image(n: int, tool: str, **kwargs: object) -> dict:
+            return rpc({
+                "jsonrpc": "2.0", "id": n, "method": "tools/call",
+                "params": {"name": tool, "arguments": kwargs},
+            })["result"]
+
+        invalid = call_image(810, "generate_image", prompt="bowl", aspect_ratio="0:7")
+        self.assertTrue(invalid["isError"])
+        image_args = dict(prompt="blue bowl", aspect_ratio="1:1", request_id="image-1")
+        created = call_image(811, "generate_image", **image_args)
+        job = json.loads(created["content"][0]["text"])
+        self.assertEqual(job["mode"], "chat")
+        self.assertIn("watch_command", job)
+        jid = job["job_id"]
+        duplicate = call_image(812, "generate_image", **image_args)
+        self.assertEqual(json.loads(duplicate["content"][0]["text"])["job_id"], jid)
+        # Simulate a completed, image-only reply without a live Gemini window.
+        png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        )
+        digest = hashlib.sha256(png).hexdigest()
+        image_path = self.data_dir / "images" / jid / f"{digest}.png"
+        image_path.parent.mkdir(parents=True)
+        image_path.write_bytes(png)
+        manifest = {"entries": [{"digest": digest, "width": 1, "height": 1, "size": len(png)}]}
+        with sqlite3.connect(self.data_dir / "queue.sqlite") as db:
+            db.execute(
+                "UPDATE jobs SET state='done', answer='', image_manifest=? WHERE id=?",
+                (json.dumps(manifest), jid),
+            )
+        result = call_image(813, "result_by_id", job_id=jid)
+        self.assertEqual(len(result["content"]), 1)
+        metadata = json.loads(result["content"][0]["text"])
+        self.assertEqual(Path(metadata["images"][0]["path"]).resolve(), image_path.resolve())
+        inline = call_image(814, "result_by_id", job_id=jid, image_mode="inline")
+        self.assertEqual(inline["content"][1]["type"], "image")
+        self.assertEqual(inline["content"][1]["mimeType"], "image/png")
+        self.assertEqual(base64.b64decode(inline["content"][1]["data"]), png)
+        self.assertTrue(call_image(815, "result_by_id", job_id=jid, image_mode="bad")["isError"])
 
         # SEP-1865 MCP App live panel resource is listed and readable.
         res_list = rpc({"jsonrpc": "2.0", "id": 81, "method": "resources/list", "params": {}})

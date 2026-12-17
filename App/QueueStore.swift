@@ -87,6 +87,7 @@ struct JobRow {
   let request: String
   let conversation: String?
   let answer: String?
+  let imageManifest: String?
   let error: String?
   let parent: String?
   let restored: Bool
@@ -154,8 +155,17 @@ final class QueueStore {
       CREATE TABLE IF NOT EXISTS jobs (
         id TEXT PRIMARY KEY, created REAL, changed REAL, state TEXT, request TEXT,
         conversation TEXT, answer TEXT, error TEXT, parent TEXT UNIQUE, restored INTEGER,
-        dedup TEXT UNIQUE)
+        dedup TEXT UNIQUE, image_manifest TEXT)
       """)
+    // Older CLI/daemon processes may still share this queue during a rolling upgrade.
+    if !(try query("PRAGMA table_info(jobs)").contains { $0["name"] as? String == "image_manifest" }) {
+      do { try exec("ALTER TABLE jobs ADD COLUMN image_manifest TEXT") }
+      catch {
+        if !(try query("PRAGMA table_info(jobs)").contains { $0["name"] as? String == "image_manifest" }) {
+          throw error
+        }
+      }
+    }
     try exec("CREATE INDEX IF NOT EXISTS worker_state ON jobs(state)")
     try exec("CREATE INDEX IF NOT EXISTS worker_state_changed ON jobs(state, changed)")
     try exec(
@@ -306,6 +316,7 @@ final class QueueStore {
       request: raw["request"] as? String ?? "{}",
       conversation: raw["conversation"] as? String,
       answer: raw["answer"] as? String,
+      imageManifest: raw["image_manifest"] as? String,
       error: raw["error"] as? String,
       parent: raw["parent"] as? String,
       restored: Self.intValue(raw["restored"]) != 0,
@@ -428,6 +439,30 @@ final class QueueStore {
     return ok
   }
 
+  func finishReply(
+    _ id: String, _ reply: CollectedReply, exportTo: String? = nil, from states: [String]
+  ) throws {
+    if reply.images.isEmpty && reply.imageError == nil {
+      try finish(id, "done", answer: reply.text, onlyFromStates: states)
+      return
+    }
+    // Serialize the terminal transition with cancellation and prune. No AX work in this transaction.
+    try exec("BEGIN IMMEDIATE")
+    var committed = false
+    defer { if !committed { try? exec("ROLLBACK") } }
+    let job = try getJob(id)
+    guard states.contains(job.state) else { return }
+    let store = ReplyImageStore(dataDir: url.deletingLastPathComponent(), jobID: id)
+    let previous = try ImageManifest.decode(job.imageManifest)
+    let manifest = store.save(reply, previous: previous, exportTo: exportTo)
+    let json = String(decoding: try JSONEncoder().encode(manifest), as: UTF8.self)
+    try exec("UPDATE jobs SET image_manifest=? WHERE id=?", [.text(json), .text(id)])
+    try finish(id, "done", answer: reply.text, onlyFromStates: states)
+    try exec("COMMIT")
+    committed = true
+    QueueNotify.postQueueChanged()
+  }
+
   func finish(
     _ id: String,
     _ state: String,
@@ -506,12 +541,13 @@ final class QueueStore {
     let totalBefore = Self.intValue(try query("SELECT COUNT(*) AS c FROM jobs").first?["c"])
     let terminalRows = try query(
       """
-      SELECT id, COALESCE(changed, created, 0) AS ts FROM jobs
+      SELECT id, image_manifest IS NOT NULL AS has_images, COALESCE(changed, created, 0) AS ts FROM jobs
       WHERE state IN ('done','error','canceled')
       ORDER BY COALESCE(changed, created, 0) DESC, rowid DESC
       """)
 
     var jobIDsToDelete: [String] = []
+    var imageJobs = Set<String>()
     var maintIDsToDelete: [String] = []
     var recoveryIDsToDelete: [String] = []
 
@@ -536,6 +572,7 @@ final class QueueStore {
         let exceededByCount = maxTerminalJobs > 0 && keptJobs >= maxTerminalJobs
         if expiredByAge || exceededByCount {
           jobIDsToDelete.append(id)
+          if Self.intValue(row["has_images"]) != 0 { imageJobs.insert(id) }
         } else {
           keptJobs += 1
         }
@@ -605,6 +642,7 @@ final class QueueStore {
       let dataDir = url.deletingLastPathComponent()
       let fm = FileManager.default
       for id in jobIDsToDelete {
+        if imageJobs.contains(id) { ReplyImageStore(dataDir: dataDir, jobID: id).removeCache() }
         let cancelPath = dataDir.appendingPathComponent(id + ".cancel").path
         if fm.fileExists(atPath: cancelPath) {
           try? fm.removeItem(atPath: cancelPath)

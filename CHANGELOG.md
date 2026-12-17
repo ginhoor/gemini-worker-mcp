@@ -2,6 +2,13 @@
 
 All notable changes to **Gemini Worker MCP** are documented in this file.
 
+## [3.4.0] - 2026-12-17
+
+### Added
+- Generate images with the new `generate_image` MCP tool. It uses the existing Chat queue, request deduplication and watch workflow. Local stdio clients can export additional PNG copies to an existing directory.
+- Collect generated images alongside Markdown in Chat, Task, follow-ups and recovery. Image-only replies are supported. Capture errors are reported separately from the answer.
+- Retrieve local metadata, previews or full-resolution MCP image blocks with `image_mode`. Managed PNG files expire with job history. Existing jobs can be recovered without resending their prompts.
+
 ## [3.3.3] - 2026-12-16
 
 ### Added
