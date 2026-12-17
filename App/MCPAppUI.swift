@@ -615,7 +615,9 @@ enum MCPAppUI {
         else if (typeof job.elapsed_s === 'number') details.push(formatDuration(job.elapsed_s));
         else if (typeof job.age_s === 'number') details.push(formatDuration(job.age_s));
         if (job.wait_reason) details.push('wait: ' + job.wait_reason);
-        if (job.awaiting_approval) {
+        if (job.awaiting_question) {
+          details.push(t('等待回答', 'awaiting question') + (job.question ? ': ' + String(job.question) : (job.approval_prompt ? ': ' + String(job.approval_prompt) : '')));
+        } else if (job.awaiting_approval) {
           details.push(t('等待授权', 'awaiting approval') + (job.approval_prompt ? ': ' + String(job.approval_prompt) : ''));
         }
         if (job.cancel_requested) details.push(t('已请求取消', 'cancel requested'));

@@ -17,7 +17,9 @@ extension AXUIElement {
   var id: String { ax(self, "AXIdentifier") as? String ?? "" }
   var text: String { ax(self, "AXValue") as? String ?? "" }
   var label: String {
-    (ax(self, "AXDescription") as? String) ?? (ax(self, "AXTitle") as? String) ?? ""
+    if let desc = ax(self, "AXDescription") as? String, !desc.isEmpty { return desc }
+    if let title = ax(self, "AXTitle") as? String, !title.isEmpty { return title }
+    return ""
   }
   var selected: Bool { ax(self, "AXSelected") as? Bool == true }
   var children: [AX] { ax(self, "AXChildren") as? [AX] ?? [] }
@@ -305,7 +307,10 @@ func resolveComposerPanel(in right: AX) -> (panel: AX, box: AX)? {
 }
 
 struct Screen {
-  let pane: AX, composer: AX, box: AX
+  let pane: AX
+  let composer: AX?
+  let box: AX?
+  let hasQuestionPanel: Bool
   let outline: AX
   let newChatButton: AX?
   let current: String
@@ -370,6 +375,20 @@ struct Screen {
         visibleSelectedIDs: visibleSelectedIDs
       ), "ambiguous_selection")
 
+    // Check for an interactive multiple-choice question overlay BEFORE resolving the composer,
+    // so a conversation asking a clarifying question never triggers `composer_not_ready` or blocks other jobs.
+    if findInteractiveQuestionCard(in: right) != nil {
+      self.outline = outline
+      self.newChatButton = newChat
+      self.knownButtons = cached
+      self.current = resolvedCurrent
+      self.box = nil
+      self.composer = nil
+      self.hasQuestionPanel = true
+      self.pane = right
+      return
+    }
+
     guard let resolved = resolveComposerPanel(in: right) else {
       throw Problem("composer_not_ready")
     }
@@ -379,6 +398,7 @@ struct Screen {
     self.current = resolvedCurrent
     box = resolved.box
     composer = resolved.panel
+    hasQuestionPanel = false
     pane = right
   }
 
@@ -457,7 +477,12 @@ struct Screen {
     }
     return nil
   }
-  var controls: [AX] { composer.children }
+  var controls: [AX] { composer?.children ?? [] }
+  var boxText: String { box?.text ?? "" }
+  func requireBox() throws -> AX {
+    if let box { return box }
+    throw Problem(hasQuestionPanel ? "question_card_pending" : "composer_not_ready")
+  }
   func button(_ id: String) -> AX? { controls.first { $0.id == id } }
   var selector: AX? { button("tab_stop_model_selector") }
   var mode: String? {
@@ -469,7 +494,13 @@ struct Screen {
     }
   }
   func idle(leavingRunning: Bool = false) throws {
-    try require(ax(box, "AXValue") as? String == "", "draft_present")
+    if hasQuestionPanel {
+      // A bottom question card temporarily replaces the composer without any unsent user draft;
+      // leaving this conversation to poll or launch other jobs is safe.
+      return
+    }
+    let activeBox = try requireBox()
+    try require(ax(activeBox, "AXValue") as? String == "", "draft_present")
     try require(
       (leavingRunning || button("stop_button") == nil) && button("send_button") == nil,
       "busy_or_draft")
@@ -738,8 +769,20 @@ func isPromptBoundaryRow(_ nodes: [AnswerNode]) -> Bool {
   })
 }
 
+private func makeAnswerNode(_ node: AX) -> AnswerNode {
+  let role = node.role
+  var label = node.label
+  if label.isEmpty && role == kAXButtonRole {
+    let texts = collectAXButtonTexts(from: node.children)
+    if !texts.isEmpty {
+      label = texts.joined(separator: " ")
+    }
+  }
+  return AnswerNode(role: role, id: node.id, label: label, text: node.text)
+}
+
 private func isFollowingPromptRow(_ row: [AX]) -> Bool {
-  let nodes = row.map { AnswerNode(role: $0.role, id: $0.id, label: $0.label, text: $0.text) }
+  let nodes = row.map(makeAnswerNode)
   return isPromptBoundaryRow(nodes)
 }
 
@@ -804,9 +847,7 @@ private func findCompletedAnswerRow(_ s: Screen, _ prompt: String, allowFollowin
   if tail.joined().contains(where: { $0.id.hasPrefix("chat.failedTurnErr") }) {
     throw Problem("gemini_failed_turn")
   }
-  let tailAnswerNodes = tail.joined().map {
-    AnswerNode(role: $0.role, id: $0.id, label: $0.label, text: $0.text)
-  }
+  let tailAnswerNodes = tail.joined().map(makeAnswerNode)
   if detectPendingApprovalCard(in: tailAnswerNodes) != nil {
     return nil
   }
@@ -829,7 +870,7 @@ func answer(_ s: Screen, _ prompt: String, allowFollowingTurns: Bool = false) th
   guard let row = try findCompletedAnswerRow(s, prompt, allowFollowingTurns: allowFollowingTurns) else {
     return nil
   }
-  let answerNodes = row.map { AnswerNode(role: $0.role, id: $0.id, label: $0.label, text: $0.text) }
+  let answerNodes = row.map(makeAnswerNode)
   if !GeminiImageCapture.cards(in: row).isEmpty { return extractAnswerText(from: answerNodes) ?? "" }
   guard let value = extractAnswerText(from: answerNodes) else {
     throw Problem("response_not_text")
@@ -878,7 +919,7 @@ func collectAnswer(_ app: AX, _ s: Screen, _ prompt: String, allowFollowingTurns
   let cards = GeminiImageCapture.cards(in: row)
   let copy = row.last(where: { isResponseCopyButton(id: $0.id, label: $0.label) })
   func fallbackText() -> String? {
-    let nodes = row.map { AnswerNode(role: $0.role, id: $0.id, label: $0.label, text: $0.text) }
+    let nodes = row.map(makeAnswerNode)
     return extractAnswerText(from: nodes)
   }
   if cards.isEmpty {
@@ -925,7 +966,7 @@ func restore(_ app: AX, _ cid: String, _ original: String) -> Bool {
     if attempt > 0 { nap(0.35) }
     guard let live = try? Screen(app) else { continue }
     if live.current == original { return true }
-    guard live.current == cid, live.box.text.isEmpty else { return false }
+    guard live.current == cid, live.boxText.isEmpty else { return false }
     if let back = try? select(app, original, from: live, leavingRunning: true),
       back.current == original
     {
@@ -1032,6 +1073,7 @@ func dispatchTurn(
   }
   s = try Screen(app)
   s = try ensureIdleScreen(app, s, recentWorkerPrompts: recentWorkerPrompts)
+  let activeBox = try s.requireBox()
   try validate(s)
   let before = s.rows.count
   var wrotePrompt = false
@@ -1043,19 +1085,19 @@ func dispatchTurn(
     }
   }
   try require(
-    AXUIElementSetAttributeValue(s.box, "AXValue" as CFString, prompt as CFString) == .success,
+    AXUIElementSetAttributeValue(activeBox, "AXValue" as CFString, prompt as CFString) == .success,
     "input_failed")
   wrotePrompt = true
   nap()
   let ready: Screen = try until(3, "cannot_verify_input") {
-    guard let screen = try? Screen(app), screen.box.text == prompt,
+    guard let screen = try? Screen(app), screen.boxText == prompt,
       screen.button("send_button") != nil
     else { return nil }
     return screen
   }
   try validate(ready)
   let send = try need(ready.button("send_button"), "send_missing")
-  try require(ax(send, "AXEnabled") as? Bool == true && ready.box.text == prompt, "send_not_ready")
+  try require(ax(send, "AXEnabled") as? Bool == true && ready.boxText == prompt, "send_not_ready")
   try require(canDrive(app), "user_interacting")
   try sending()
   didPressSend = true
@@ -1064,7 +1106,7 @@ func dispatchTurn(
   let active: Screen = try until(16, "send_unconfirmed_do_not_resend") {
     guard let live = try? Screen(app), live.current != "new",
       dest == "new" ? !existing.contains(live.current) : live.current == dest,
-      live.box.text.isEmpty, live.rows.count > before || live.button("stop_button") != nil,
+      live.boxText.isEmpty, live.rows.count > before || live.button("stop_button") != nil,
       matchesPrompt(latest(live), prompt)
     else { return nil }
     return live
@@ -1072,49 +1114,622 @@ func dispatchTurn(
   return active.current
 }
 
+struct PendingUserInput: Equatable {
+  enum Kind: String, Equatable {
+    case approval
+    case question
+  }
+  let kind: Kind
+  let prompt: String
+  let question: String?
+  let options: [String]
+  let allowsCustomAnswer: Bool
+
+  static func approval(_ prompt: String) -> PendingUserInput {
+    PendingUserInput(
+      kind: .approval, prompt: prompt, question: nil, options: [], allowsCustomAnswer: false)
+  }
+
+  static func question(
+    _ question: String, options: [String], allowsCustomAnswer: Bool
+  ) -> PendingUserInput {
+    let lines = [question] + options
+    return PendingUserInput(
+      kind: .question,
+      prompt: lines.joined(separator: "\n"),
+      question: question,
+      options: options,
+      allowsCustomAnswer: allowsCustomAnswer
+    )
+  }
+}
+
 enum Inspection {
-  case waiting(fingerprint: UInt64?, hasStop: Bool, awaitingApproval: String? = nil)
+  case waiting(fingerprint: UInt64?, hasStop: Bool, pendingInput: PendingUserInput? = nil)
   case canceled
   case stalledStopped
   case complete(CollectedReply)
 }
 
-/// Detect a pending inline Gemini approval/permission card (e.g., "Run command",
-/// folder/app access consent, or Python package download consent) inside turn tail nodes.
-func detectPendingApprovalCard(in nodes: [AnswerNode]) -> String? {
-  guard
-    let allowIdx = nodes.lastIndex(where: {
-      isGeminiAllowButton(role: $0.role, identifier: $0.id, label: $0.label)
-    })
-  else { return nil }
-  // Never treat a turn that already emitted a completed response copy button after the button as pending.
-  if nodes[allowIdx...].contains(where: { isResponseCopyButton(id: $0.id, label: $0.label) }) {
+// MARK: - Interactive Question Card (bottom multiple-choice / custom-answer overlay)
+
+struct QuestionNodeSnapshot: Equatable {
+  let role: String
+  let identifier: String
+  let label: String
+  let value: String
+  let placeholder: String
+  let pressable: Bool
+  let index: Int
+}
+
+struct QuestionOptionInfo: Equatable {
+  let index: Int
+  let text: String
+  let nodeIndex: Int
+}
+
+struct InteractiveQuestionCardMatch: Equatable {
+  let question: String
+  let options: [QuestionOptionInfo]
+  let submitNodeIndex: Int
+  let customInputNodeIndex: Int?
+  let dismissNodeIndex: Int?
+
+  var formattedOptions: [String] {
+    options.map { "\($0.index). \($0.text)" }
+  }
+
+  var formattedPrompt: String {
+    ([question] + formattedOptions).joined(separator: "\n")
+  }
+}
+
+private let questionSubmitLabels: Set<String> = [
+  "提交", "submit", "送信", "제출", "send answer", "发送回答", "發送回答",
+]
+private let questionSubmitIDs: Set<String> = [
+  "tab_stop_提交", "tab_stop_Submit", "tab_stop_送信",
+]
+private let questionCustomInputMarkers: [String] = [
+  "添加其他回答", "新增其他回答", "其他回答", "add another answer", "another answer",
+  "other answer", "custom answer", "type your own", "その他の回答", "別の回答",
+]
+private let questionDismissLabels: Set<String> = [
+  "关闭", "關閉", "close", "dismiss", "cancel", "取消", "✕", "×", "x", "xmark",
+]
+private let numberedOptionPrefixPattern = try! NSRegularExpression(
+  pattern: #"^\s*(\d{1,2})(?:[\.\)、,:：\s]+)(.+?)\s*$"#,
+  options: [.dotMatchesLineSeparators]
+)
+
+private func isQuestionSubmitButton(_ node: QuestionNodeSnapshot) -> Bool {
+  guard node.role == kAXButtonRole else { return false }
+  if ["send_button", "stop_button", "copy-button", "tab_stop_model_selector"].contains(node.identifier)
+    || isResponseCopyButton(id: node.identifier, label: node.label)
+  {
+    return false
+  }
+  if questionSubmitIDs.contains(node.identifier) { return true }
+  let normalized = normalizeGeminiActionButtonLabel(node.label)
+  return !normalized.isEmpty && questionSubmitLabels.contains(normalized)
+}
+
+private func isQuestionDismissButton(_ node: QuestionNodeSnapshot) -> Bool {
+  guard node.role == kAXButtonRole else { return false }
+  let lowerID = node.identifier.lowercased()
+  if lowerID.contains("close") || lowerID.contains("dismiss") { return true }
+  let normalized = normalizeGeminiActionButtonLabel(node.label)
+  return !normalized.isEmpty && questionDismissLabels.contains(normalized)
+}
+
+private func isQuestionCustomInputNode(_ node: QuestionNodeSnapshot) -> Bool {
+  let combined = [node.label, node.placeholder, node.value]
+    .joined(separator: " ")
+    .trimmingCharacters(in: .whitespacesAndNewlines)
+    .lowercased()
+  if node.role == kAXTextFieldRole || node.role == kAXTextAreaRole {
+    return true
+  }
+  if (node.role == kAXButtonRole || node.pressable),
+    questionCustomInputMarkers.contains(where: { combined.contains($0) })
+  {
+    return true
+  }
+  return false
+}
+
+private func parseNumberedOptionText(_ raw: String) -> (Int, String)? {
+  let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard !trimmed.isEmpty else { return nil }
+  let range = NSRange(trimmed.startIndex..., in: trimmed)
+  guard let match = numberedOptionPrefixPattern.firstMatch(in: trimmed, options: [], range: range),
+    let numRange = Range(match.range(at: 1), in: trimmed),
+    let bodyRange = Range(match.range(at: 2), in: trimmed),
+    let number = Int(trimmed[numRange]), number >= 1, number <= 20
+  else {
     return nil
   }
-  let allowNode = nodes[allowIdx]
-  let low = max(0, allowIdx - 14)
-  let high = min(nodes.count - 1, allowIdx + 14)
-  let hasNearbyNegative = (low...high).contains { idx in
-    idx != allowIdx
-      && isGeminiNegativeButton(
-        role: nodes[idx].role, identifier: nodes[idx].id, label: nodes[idx].label)
-  }
-  guard hasNearbyNegative || allowButtonIDs.contains(allowNode.id) else { return nil }
+  let body = String(trimmed[bodyRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+  guard !body.isEmpty else { return nil }
+  return (number, body)
+}
 
-  let titleSearchLow = max(0, allowIdx - 18)
+func matchInteractiveQuestionCard(nodes: [QuestionNodeSnapshot]) -> InteractiveQuestionCardMatch? {
+  guard !nodes.isEmpty else { return nil }
+  let excludedIDs: Set<String> = [
+    "copy-button", "send_button", "stop_button", "tab_stop_model_selector",
+    "chat-input-mode-toggle",
+  ]
+  for node in nodes {
+    if node.role == kAXSheetRole || node.role == kAXOutlineRole { return nil }
+    if excludedIDs.contains(node.identifier)
+      || node.identifier.hasPrefix("sidebar.conversation.")
+      || node.identifier.hasPrefix("chat.failedTurnErr")
+      || isResponseCopyButton(id: node.identifier, label: node.label)
+    {
+      return nil
+    }
+  }
+
+  let submitNodes = nodes.filter(isQuestionSubmitButton)
+  guard submitNodes.count == 1 else { return nil }
+  let submitNode = submitNodes[0]
+
+  let dismissNode = nodes.first { $0.index != submitNode.index && isQuestionDismissButton($0) }
+  let customInputNode =
+    nodes.first(where: {
+      $0.index != submitNode.index && $0.index != dismissNode?.index
+        && ($0.role == kAXTextFieldRole || $0.role == kAXTextAreaRole)
+    })
+    ?? nodes.first(where: {
+      $0.index != submitNode.index && $0.index != dismissNode?.index
+        && isQuestionCustomInputNode($0)
+    })
+
+  let reservedIndices = Set(
+    [submitNode.index, dismissNode?.index, customInputNode?.index].compactMap { $0 })
+
+  // 1. Prefer interactive option buttons/radios/rows whose text carries explicit 1..N numbering,
+  // or whose immediately preceding static text is a standalone option index ("1", "2", ...).
+  let interactiveRoles: Set<String> = [
+    kAXButtonRole, kAXRadioButtonRole, kAXCheckBoxRole, kAXMenuItemRole,
+  ]
+  var options: [QuestionOptionInfo] = []
+  var usedOptionNumbers: Set<Int> = []
+  var optionIndices: Set<Int> = []
+
+  func textOf(_ node: QuestionNodeSnapshot) -> String {
+    let raw = !node.label.isEmpty ? node.label : node.value
+    return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  for (pos, node) in nodes.enumerated() where !reservedIndices.contains(node.index) {
+    let isInteractive = interactiveRoles.contains(node.role) || node.pressable
+    guard isInteractive else { continue }
+    let raw = textOf(node)
+    guard !raw.isEmpty else { continue }
+    if let (num, body) = parseNumberedOptionText(raw), !usedOptionNumbers.contains(num) {
+      usedOptionNumbers.insert(num)
+      optionIndices.insert(node.index)
+      options.append(QuestionOptionInfo(index: num, text: body, nodeIndex: node.index))
+      continue
+    }
+    if pos > 0 {
+      let prev = nodes[pos - 1]
+      if prev.role == kAXStaticTextRole,
+        let num = Int(textOf(prev)), num >= 1, num <= 20, !usedOptionNumbers.contains(num)
+      {
+        usedOptionNumbers.insert(num)
+        optionIndices.insert(node.index)
+        options.append(QuestionOptionInfo(index: num, text: raw, nodeIndex: node.index))
+      }
+    }
+  }
+
+  // 2. Fallback: unnumbered interactive option buttons (e.g. SwiftUI buttons between question and footer).
+  if options.isEmpty {
+    let candidates = nodes.filter { node in
+      guard !reservedIndices.contains(node.index),
+        interactiveRoles.contains(node.role),
+        node.index < submitNode.index
+      else { return false }
+      let raw = textOf(node)
+      guard raw.count >= 2, raw.count <= 400 else { return false }
+      let lower = raw.lowercased()
+      return !questionCustomInputMarkers.contains(where: { lower.contains($0) })
+        && !questionDismissLabels.contains(normalizeGeminiActionButtonLabel(raw))
+        && !questionSubmitLabels.contains(normalizeGeminiActionButtonLabel(raw))
+    }
+    if candidates.count >= 2 {
+      for (offset, candidate) in candidates.enumerated() {
+        optionIndices.insert(candidate.index)
+        options.append(
+          QuestionOptionInfo(index: offset + 1, text: textOf(candidate), nodeIndex: candidate.index))
+      }
+    }
+  }
+
+  // 3. Fallback for static numbered text rows (e.g. AXStaticText("1") + AXStaticText("Option A"))
+  // when SwiftUI exposes rows as static text inside clickable groups without AXPress on the text itself.
+  if options.isEmpty {
+    var idx = 0
+    while idx < nodes.count {
+      let node = nodes[idx]
+      guard !reservedIndices.contains(node.index), node.index < submitNode.index else {
+        idx += 1
+        continue
+      }
+      if node.role == kAXStaticTextRole {
+        let raw = textOf(node)
+        if let num = Int(raw), num >= 1, num <= 20, idx + 1 < nodes.count,
+          !usedOptionNumbers.contains(num)
+        {
+          let next = nodes[idx + 1]
+          let body = textOf(next)
+          if !reservedIndices.contains(next.index),
+            next.role == kAXStaticTextRole || interactiveRoles.contains(next.role),
+            body.count >= 2,
+            !questionCustomInputMarkers.contains(where: { body.lowercased().contains($0) })
+          {
+            usedOptionNumbers.insert(num)
+            optionIndices.insert(next.index)
+            options.append(QuestionOptionInfo(index: num, text: body, nodeIndex: next.index))
+            idx += 2
+            continue
+          }
+        } else if let (num, body) = parseNumberedOptionText(raw), !usedOptionNumbers.contains(num) {
+          usedOptionNumbers.insert(num)
+          optionIndices.insert(node.index)
+          options.append(QuestionOptionInfo(index: num, text: body, nodeIndex: node.index))
+        }
+      }
+      idx += 1
+    }
+  }
+
+  options.sort { $0.index < $1.index }
+  guard !options.isEmpty || customInputNode != nil else { return nil }
+
+  // Extract question prompt from text nodes preceding the first option / footer.
+  let firstOptionIdx = options.map(\.nodeIndex).min() ?? customInputNode?.index ?? submitNode.index
+  let optionTextSet = Set(options.map(\.text))
+  let ignoredHeaders: Set<String> = [
+    "正在等待输入", "正在等待輸入", "waiting for input", "需要输入内容", "需要輸入內容",
+    "input required", "needs input",
+  ]
+  var questionLines: [String] = []
+  for node in nodes where node.index < firstOptionIdx {
+    guard node.role == kAXHeadingRole || node.role == kAXStaticTextRole else { continue }
+    let raw = (!node.value.isEmpty ? node.value : node.label)
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    guard raw.count >= 3, raw.count <= 800 else { continue }
+    let lower = raw.lowercased()
+    if ignoredHeaders.contains(lower) || optionTextSet.contains(raw) || Int(raw) != nil
+      || questionCustomInputMarkers.contains(where: { lower.contains($0) })
+      || questionSubmitLabels.contains(normalizeGeminiActionButtonLabel(raw))
+      || isKeyboardShortcutHintText(raw)
+    {
+      continue
+    }
+    if questionLines.last != raw && !questionLines.contains(raw) {
+      questionLines.append(raw)
+    }
+  }
+  let questionText: String
+  if !questionLines.isEmpty {
+    let joined = questionLines.prefix(3).joined(separator: "\n")
+    questionText = joined.count > 600 ? String(joined.prefix(600)) + "…" : joined
+  } else {
+    questionText = "Gemini needs your input"
+  }
+
+  return InteractiveQuestionCardMatch(
+    question: questionText,
+    options: options,
+    submitNodeIndex: submitNode.index,
+    customInputNodeIndex: customInputNode?.index,
+    dismissNodeIndex: dismissNode?.index
+  )
+}
+
+struct LiveQuestionOption {
+  let index: Int
+  let text: String
+  let element: AX
+}
+
+struct LiveInteractiveQuestionCard {
+  let root: AX
+  let match: InteractiveQuestionCardMatch
+  let options: [LiveQuestionOption]
+  let submitButton: AX
+  let customInputElement: AX?
+  let dismissButton: AX?
+}
+
+private func axElementSupportsPress(_ element: AX) -> Bool {
+  var actionsRef: CFArray?
+  guard AXUIElementCopyActionNames(element, &actionsRef) == .success,
+    let actions = actionsRef as? [String]
+  else { return false }
+  return actions.contains(kAXPressAction)
+}
+
+private func collectQuestionSubtree(from root: AX, maxDepth: Int = 6, limit: Int = 120) -> [AX]? {
+  var collected: [AX] = []
+  var stack: [(AX, Int)] = [(root, 0)]
+  while let (current, depth) = stack.popLast() {
+    collected.append(current)
+    if collected.count > limit { return nil }
+    let role = current.role
+    if role == kAXOutlineRole || role == kAXSheetRole { return nil }
+    guard depth < maxDepth else { continue }
+    // Keep buttons as leaf nodes because we aggregate child text into their snapshot label.
+    if role == kAXButtonRole || role == kAXRadioButtonRole || role == kAXCheckBoxRole { continue }
+    let kids = current.children
+    guard !kids.isEmpty else { continue }
+    for child in kids.prefix(40).reversed() {
+      stack.append((child, depth + 1))
+    }
+  }
+  return collected
+}
+
+private func questionSnapshot(_ element: AX, index: Int) -> QuestionNodeSnapshot {
+  let role = element.role
+  var label = element.label
+  if label.isEmpty && (role == kAXButtonRole || role == kAXRadioButtonRole || role == kAXCheckBoxRole) {
+    let texts = collectAXButtonTexts(from: element.children)
+    if !texts.isEmpty {
+      label = texts.joined(separator: " ")
+    }
+  }
+  let value = element.text
+  let placeholder = (ax(element, kAXPlaceholderValueAttribute) as? String) ?? ""
+  let pressable =
+    (role == kAXGroupRole || role == kAXRowRole || role == kAXCellRole)
+    ? axElementSupportsPress(element) : false
+  return QuestionNodeSnapshot(
+    role: role,
+    identifier: element.id,
+    label: label,
+    value: value,
+    placeholder: placeholder,
+    pressable: pressable,
+    index: index
+  )
+}
+
+private func buildLiveQuestionCard(from root: AX) -> LiveInteractiveQuestionCard? {
+  guard let rawNodes = collectQuestionSubtree(from: root) else { return nil }
+  let snapshots = rawNodes.enumerated().map { questionSnapshot($0.element, index: $0.offset) }
+  guard let match = matchInteractiveQuestionCard(nodes: snapshots) else { return nil }
+  let liveOptions = match.options.map { opt in
+    LiveQuestionOption(index: opt.index, text: opt.text, element: rawNodes[opt.nodeIndex])
+  }
+  return LiveInteractiveQuestionCard(
+    root: root,
+    match: match,
+    options: liveOptions,
+    submitButton: rawNodes[match.submitNodeIndex],
+    customInputElement: match.customInputNodeIndex.map { rawNodes[$0] },
+    dismissButton: match.dismissNodeIndex.map { rawNodes[$0] }
+  )
+}
+
+func findInteractiveQuestionCard(in pane: AX) -> LiveInteractiveQuestionCard? {
+  // Inspect direct non-conversation children of the right pane first (bottom overlay card),
+  // then descend one level into non-scroll wrapper groups if needed.
+  for child in pane.children.reversed() {
+    let role = child.role
+    if role == kAXOutlineRole || role == kAXSheetRole { continue }
+    if role == kAXScrollAreaRole {
+      // Skip the main conversation history scroll area (contains AXRows).
+      let hasConversationRows =
+        child.children.first?.children.prefix(3).contains(where: { $0.role == kAXRowRole }) == true
+      if hasConversationRows { continue }
+    }
+    if let card = buildLiveQuestionCard(from: child) {
+      return card
+    }
+    if role == kAXGroupRole {
+      for grand in child.children.reversed() where grand.role == kAXGroupRole || grand.role == kAXScrollAreaRole {
+        if let card = buildLiveQuestionCard(from: grand) {
+          return card
+        }
+      }
+    }
+  }
+  return nil
+}
+
+struct AnswerQuestionReport: Encodable {
+  let ok: Bool
+  let job_id: String
+  let conversation_id: String
+  let action: String
+  let question: String
+  let choice: Int?
+  let choice_text: String?
+  let submitted_text: String?
+  let dismissed: Bool
+  let next_question: String?
+  let next_options: [String]?
+}
+
+private func findTextInputInQuestionCard(_ cardRoot: AX) -> AX? {
+  guard let nodes = collectQuestionSubtree(from: cardRoot) else { return nil }
+  return nodes.first(where: { $0.role == kAXTextFieldRole || $0.role == kAXTextAreaRole })
+}
+
+func answerInteractiveQuestionCard(
+  _ app: AX,
+  jobID: String,
+  cid: String,
+  choice: Int? = nil,
+  text: String? = nil,
+  dismiss: Bool = false,
+  managedRunningConversations: Set<String> = []
+) throws -> AnswerQuestionReport {
+  let trimmedText = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+  let actionCount = (dismiss ? 1 : 0) + (choice != nil ? 1 : 0) + (trimmedText?.isEmpty == false ? 1 : 0)
+  try require(actionCount == 1, "Provide exactly one of choice, text, or dismiss=true.")
+  try require(canDrive(app), "user_interacting")
+
+  let start = try Screen(app)
+  let original = start.current
+  let leavingRunning =
+    start.button("stop_button") != nil && managedRunningConversations.contains(start.current)
+  let live = try select(app, cid, from: start, leavingRunning: leavingRunning)
+  defer { restore(app, cid, original) }
+  try require(live.current == cid, "conversation_changed")
+
+  guard let card = findInteractiveQuestionCard(in: live.pane) else {
+    throw Problem("no_pending_question_card")
+  }
+  let originalQuestion = card.match.question
+  var selectedChoiceText: String? = nil
+  let actionName: String
+
+  if dismiss {
+    actionName = "dismiss"
+    guard let closeBtn = card.dismissButton else {
+      throw Problem("question_dismiss_button_missing")
+    }
+    closeBtn.press(1.2)
+  } else if let choice {
+    actionName = "choice"
+    guard let opt = card.options.first(where: { $0.index == choice }) else {
+      throw Problem("question_choice_out_of_range")
+    }
+    selectedChoiceText = opt.text
+    opt.element.press(1.2)
+    nap(0.25)
+    // If clicking the option did not auto-submit, press the enabled Submit button.
+    let refreshedPane = (try? Screen(app))?.pane ?? live.pane
+    if let afterClick = findInteractiveQuestionCard(in: refreshedPane),
+      afterClick.match.question == originalQuestion
+    {
+      let submitBtn: AX = try until(2.5, "question_submit_not_enabled") {
+        let pane = (try? Screen(app))?.pane ?? live.pane
+        guard let cur = findInteractiveQuestionCard(in: pane) else {
+          return afterClick.submitButton
+        }
+        if cur.match.question != originalQuestion {
+          return cur.submitButton
+        }
+        if (ax(cur.submitButton, kAXEnabledAttribute) as? Bool) == true {
+          return cur.submitButton
+        }
+        return nil
+      }
+      // Re-check card is still the same question before pressing Submit.
+      let preSubmitPane = (try? Screen(app))?.pane ?? live.pane
+      if let stillOpen = findInteractiveQuestionCard(in: preSubmitPane),
+        stillOpen.match.question == originalQuestion
+      {
+        stillOpen.submitButton.press(1.5)
+      } else if (ax(submitBtn, kAXEnabledAttribute) as? Bool) == true {
+        submitBtn.press(1.5)
+      }
+    }
+  } else if let answerText = trimmedText, !answerText.isEmpty {
+    actionName = "text"
+    var inputEl: AX? = nil
+    if let direct = card.customInputElement,
+      direct.role == kAXTextFieldRole || direct.role == kAXTextAreaRole
+    {
+      inputEl = direct
+    } else if let trigger = card.customInputElement {
+      trigger.press(1.2)
+      nap(0.2)
+      inputEl = try until(2.5, "question_custom_input_not_found") {
+        let pane = (try? Screen(app))?.pane ?? live.pane
+        guard let cur = findInteractiveQuestionCard(in: pane) else { return nil }
+        return findTextInputInQuestionCard(cur.root)
+      }
+    } else {
+      inputEl = findTextInputInQuestionCard(card.root)
+    }
+    guard let field = inputEl else {
+      throw Problem("question_custom_input_not_found")
+    }
+    _ = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    nap(0.1)
+    var wrote = AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, answerText as CFString) == .success
+    if !wrote || field.text != answerText {
+      field.press(0.8)
+      nap(0.12)
+      _ = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+      wrote = AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, answerText as CFString) == .success
+    }
+    try require(wrote && field.text == answerText, "question_input_failed")
+    nap(0.15)
+    let submitBtn: AX = try until(2.5, "question_submit_not_enabled") {
+      let pane = (try? Screen(app))?.pane ?? live.pane
+      guard let cur = findInteractiveQuestionCard(in: pane) else { return nil }
+      return (ax(cur.submitButton, kAXEnabledAttribute) as? Bool) == true ? cur.submitButton : nil
+    }
+    submitBtn.press(1.5)
+  } else {
+    throw Problem("Provide exactly one of choice, text, or dismiss=true.")
+  }
+
+  // Wait for the question card to dismiss or advance to the next question in a multi-step wizard.
+  var nextQuestion: String? = nil
+  var nextOptions: [String]? = nil
+  let dismissed: Bool =
+    (try? until(4.0, "question_submit_unconfirmed") {
+      guard let curScreen = try? Screen(app), curScreen.current == cid else { return nil as Bool? }
+      guard let remaining = findInteractiveQuestionCard(in: curScreen.pane) else {
+        return true
+      }
+      if remaining.match.question != originalQuestion {
+        nextQuestion = remaining.match.question
+        nextOptions = remaining.match.formattedOptions
+        return true
+      }
+      return nil as Bool?
+    }) ?? false
+  try require(dismissed, "question_submit_unconfirmed")
+
+  return AnswerQuestionReport(
+    ok: true,
+    job_id: jobID,
+    conversation_id: cid,
+    action: actionName,
+    question: originalQuestion,
+    choice: choice,
+    choice_text: selectedChoiceText,
+    submitted_text: trimmedText,
+    dismissed: nextQuestion == nil,
+    next_question: nextQuestion,
+    next_options: nextOptions
+  )
+}
+
+private func extractApprovalPromptTitle(from nodes: [AnswerNode], beforeIndex anchorIdx: Int) -> String {
+  let titleSearchLow = max(0, anchorIdx - 18)
   let ignoredTailTexts: Set<String> = [
     "了解详情", "瞭解詳情", "learn more", "开源许可", "開源許可", "open source licenses",
+    "查看权限", "查看權限", "view permissions", "manage permissions",
     "正在等待输入", "正在等待輸入", "waiting for input",
   ]
   var candidates: [String] = []
-  for idx in titleSearchLow..<allowIdx {
+  for idx in titleSearchLow..<anchorIdx {
     let n = nodes[idx]
     guard n.role == "AXHeading" || n.role == "AXStaticText" else { continue }
     let raw = (!n.text.isEmpty ? n.text : n.label).trimmingCharacters(in: .whitespacesAndNewlines)
     guard raw.count >= 2, raw.count <= 220 else { continue }
     let lower = raw.lowercased()
-    if allowButtonLabels.contains(lower) || negativeButtonLabels.contains(lower)
+    let normalizedAction = normalizeGeminiActionButtonLabel(raw)
+    if allowButtonLabels.contains(normalizedAction)
+      || alwaysAllowButtonLabels.contains(normalizedAction)
+      || pairedConfirmButtonLabels.contains(normalizedAction)
+      || negativeButtonLabels.contains(normalizedAction)
       || ignoredTailTexts.contains(lower)
+      || isKeyboardShortcutHintText(raw)
     {
       continue
     }
@@ -1125,8 +1740,10 @@ func detectPendingApprovalCard(in nodes: [AnswerNode]) -> String? {
   }
   if let question = candidates.last(where: {
     $0.contains("？") || $0.contains("?") || $0.contains("权限") || $0.contains("權限")
+      || $0.contains("连接至") || $0.contains("連接至")
       || $0.lowercased().contains("allow ") || $0.lowercased().contains("grant ")
       || $0.lowercased().contains("permission") || $0.lowercased().contains("download")
+      || $0.lowercased().contains("connect to ")
   }) {
     return question.count > 160 ? String(question.prefix(160)) + "…" : question
   }
@@ -1134,6 +1751,74 @@ func detectPendingApprovalCard(in nodes: [AnswerNode]) -> String? {
     return heading
   }
   return "Gemini approval required"
+}
+
+private func isNonChromeInlineActionButton(_ node: AnswerNode) -> Bool {
+  guard node.role == "AXButton" else { return false }
+  if isResponseCopyButton(id: node.id, label: node.label)
+    || node.id == "stop_button"
+    || node.id == "send_button"
+    || node.id == "tab_stop_model_selector"
+    || node.id.hasPrefix("sidebar.")
+    || node.id.contains("code-widget-copy-button")
+  {
+    return false
+  }
+  let trimmed = node.label.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard !trimmed.isEmpty, trimmed.count <= 48 else { return false }
+  let lower = trimmed.lowercased()
+  let ignoredChrome: Set<String> = [
+    "了解详情", "瞭解詳情", "learn more", "开源许可", "開源許可", "open source licenses",
+    "查看权限", "查看權限", "view permissions", "manage permissions",
+  ]
+  return !ignoredChrome.contains(lower)
+}
+
+/// Detect a pending inline Gemini approval/permission/extension card (e.g., "Run command",
+/// folder/app access consent, Python package download consent, desktop extension "Continue",
+/// or "Allow once / Always allow" tool permission cards) inside turn tail nodes.
+func detectPendingApprovalCard(in nodes: [AnswerNode]) -> String? {
+  if let allowIdx = nodes.lastIndex(where: {
+    isGeminiApprovalPositiveButton(role: $0.role, identifier: $0.id, label: $0.label)
+  }) {
+    // Never treat a turn that already emitted a completed response copy button after the button as pending.
+    if !nodes[allowIdx...].contains(where: { isResponseCopyButton(id: $0.id, label: $0.label) }) {
+      let allowNode = nodes[allowIdx]
+      let low = max(0, allowIdx - 14)
+      let high = min(nodes.count - 1, allowIdx + 14)
+      let hasNearbyNegative = (low...high).contains { idx in
+        idx != allowIdx
+          && isGeminiNegativeButton(
+            role: nodes[idx].role, identifier: nodes[idx].id, label: nodes[idx].label)
+      }
+      // Strong allow button IDs (tab_stop_允许/Allow/始终允许) may match alone;
+      // paired confirm buttons (继续/Continue/Connect) require a nearby negative button.
+      if hasNearbyNegative || isGeminiStrongAllowID(allowNode.id) {
+        return extractApprovalPromptTitle(from: nodes, beforeIndex: allowIdx)
+      }
+    }
+  }
+
+  // Read-only fallback for future unrecognized inline consent cards that display
+  // "正在等待输入 / Waiting for input" immediately after 2+ inline action buttons.
+  let waitingMarkers: Set<String> = ["正在等待输入", "正在等待輸入", "waiting for input"]
+  if let waitingIdx = nodes.lastIndex(where: { n in
+    guard n.role == "AXStaticText" || n.role == "AXHeading" else { return false }
+    let raw = (!n.text.isEmpty ? n.text : n.label).trimmingCharacters(in: .whitespacesAndNewlines)
+    return waitingMarkers.contains(raw.lowercased())
+  }) {
+    if !nodes[waitingIdx...].contains(where: { isResponseCopyButton(id: $0.id, label: $0.label) }) {
+      let searchLow = max(0, waitingIdx - 14)
+      let nearbyActionButtons = (searchLow..<waitingIdx).filter {
+        isNonChromeInlineActionButton(nodes[$0])
+      }
+      if nearbyActionButtons.count >= 2, let firstButtonIdx = nearbyActionButtons.first {
+        return extractApprovalPromptTitle(from: nodes, beforeIndex: firstButtonIdx)
+      }
+    }
+  }
+
+  return nil
 }
 
 func normalizeProgressFragment(_ raw: String) -> String {
@@ -1291,11 +1976,14 @@ func isGeminiSessionEndedCard(nodes: [AnswerNode]) -> Bool {
 private func paneOverlayAnswerNodes(_ s: Screen) -> [AnswerNode] {
   var result: [AnswerNode] = []
   for child in s.pane.children {
-    if CFEqual(child, s.composer) || child.role == "AXScrollArea" || child.role == "AXOutline" {
+    if let composer = s.composer, CFEqual(child, composer) {
+      continue
+    }
+    if child.role == "AXScrollArea" || child.role == "AXOutline" {
       continue
     }
     for n in child.walk(8, limit: 160) {
-      result.append(AnswerNode(role: n.role, id: n.id, label: n.label, text: n.text))
+      result.append(makeAnswerNode(n))
     }
   }
   return result
@@ -1319,18 +2007,18 @@ func findMatchingWorkerDraftPrompt(composerText: String, recentWorkerPrompts: [S
 func clearExactWorkerDraft(
   _ app: AX, expectedPrompt: String, removeAttachment: Bool
 ) -> Bool {
-  guard let live = try? Screen(app) else { return false }
-  let existingDraft = ax(live.box, "AXValue") as? String ?? ""
+  guard let live = try? Screen(app), let box = live.box else { return false }
+  let existingDraft = ax(box, "AXValue") as? String ?? ""
   guard shouldAutoClearReturnedDraft(composerText: existingDraft, jobPrompt: expectedPrompt) else {
     return false
   }
-  guard AXUIElementSetAttributeValue(live.box, "AXValue" as CFString, "" as CFString) == .success
+  guard AXUIElementSetAttributeValue(box, "AXValue" as CFString, "" as CFString) == .success
   else {
     return false
   }
   let cleared: Bool =
     (try? until(2, "draft_clear_failed") {
-      guard let cur = try? Screen(app), (ax(cur.box, "AXValue") as? String ?? "").isEmpty else {
+      guard let cur = try? Screen(app), cur.boxText.isEmpty else {
         return nil as Bool?
       }
       return true
@@ -1352,10 +2040,11 @@ func clearExactWorkerDraft(
 
 @discardableResult
 func tryAutoClearReturnedWorkerDraft(_ app: AX, recentWorkerPrompts: [String]) -> Bool {
-  guard !recentWorkerPrompts.isEmpty, canDrive(app), let live = try? Screen(app) else {
+  guard !recentWorkerPrompts.isEmpty, canDrive(app), let live = try? Screen(app), let box = live.box
+  else {
     return false
   }
-  let existingDraft = ax(live.box, "AXValue") as? String ?? ""
+  let existingDraft = ax(box, "AXValue") as? String ?? ""
   guard
     let matched = findMatchingWorkerDraftPrompt(
       composerText: existingDraft, recentWorkerPrompts: recentWorkerPrompts)
@@ -1413,20 +2102,22 @@ func clearComposer(_ app: AX) throws -> ClearReport {
     nap(0.25)
     s = try Screen(app)
   }
-  let existingText = ax(s.box, "AXValue") as? String ?? ""
-  if !existingText.isEmpty {
-    try require(
-      AXUIElementSetAttributeValue(s.box, "AXValue" as CFString, "" as CFString) == .success,
-      "draft_clear_failed")
-    nap(0.2)
-    let _: Bool = try until(3, "draft_clear_failed") {
-      guard let live = try? Screen(app), (ax(live.box, "AXValue") as? String ?? "").isEmpty else {
-        return nil
+  if let activeBox = s.box {
+    let existingText = ax(activeBox, "AXValue") as? String ?? ""
+    if !existingText.isEmpty {
+      try require(
+        AXUIElementSetAttributeValue(activeBox, "AXValue" as CFString, "" as CFString) == .success,
+        "draft_clear_failed")
+      nap(0.2)
+      let _: Bool = try until(3, "draft_clear_failed") {
+        guard let live = try? Screen(app), live.boxText.isEmpty else {
+          return nil
+        }
+        return true
       }
-      return true
+      report.clearedDraft = true
+      s = try Screen(app)
     }
-    report.clearedDraft = true
-    s = try Screen(app)
   }
   for _ in 0..<5 {
     guard containsSelection(s) else { break }
@@ -1841,7 +2532,7 @@ func inspectTurn(
     if !currentOnly && stopIfStalled {
       throw Problem(hasStop ? "stalled_timeout_stop_unconfirmed" : "stalled_timeout_check_gemini")
     }
-    return .waiting(fingerprint: nil, hasStop: hasStop, awaitingApproval: nil)
+    return .waiting(fingerprint: nil, hasStop: hasStop, pendingInput: nil)
   }
   let rawTail = rows.dropFirst(i + 1)
   let rawTailRoots = Array(sampledRows.dropFirst(i + 1))
@@ -1858,23 +2549,36 @@ func inspectTurn(
   if tail.joined().contains(where: { $0.id.hasPrefix("chat.failedTurnErr") }) {
     throw Problem("gemini_failed_turn")
   }
-  let tailNodes = tail.joined().map {
-    AnswerNode(role: $0.role, id: $0.id, label: $0.label, text: $0.text)
-  }
-  var pendingApproval = detectPendingApprovalCard(in: tailNodes)
-  if pendingApproval != nil && allowAutoApprove && !currentOnly && canDrive(app),
-    let rules = try? ApprovalRules.loadOrMigrate(), rules.allowsEverything,
-    let cardPrompt = findFirstGeminiPrompt(in: tailRoots),
-    let reviewText = cardPrompt.reviewText,
-    rules.autoApprovesUnderYolo(reviewText, isLocalScript: false)
-  {
-    if pressAndConfirmInlinePrompt(cardPrompt, expectedText: reviewText) {
-      log(
-        cardPrompt.kind == .permission
-          ? "已自动放行在途会话中的 Gemini 权限确认卡片。"
-          : "已自动放行在途会话中的 Gemini 命令确认卡片。")
-      pendingApproval = nil
-      return .waiting(fingerprint: nil, hasStop: true, awaitingApproval: nil)
+  let tailNodes = tail.joined().map(makeAnswerNode)
+  var pendingInput: PendingUserInput? = nil
+  if let questionCard = findInteractiveQuestionCard(in: live.pane) {
+    // Interactive multiple-choice / custom-answer question card: NEVER auto-click even in YOLO mode.
+    // Surface full question + options to the orchestrator so it can respond via answer_question.
+    pendingInput = .question(
+      questionCard.match.question,
+      options: questionCard.match.formattedOptions,
+      allowsCustomAnswer: questionCard.match.customInputNodeIndex != nil
+    )
+  } else if let pendingApproval = detectPendingApprovalCard(in: tailNodes) {
+    pendingInput = .approval(pendingApproval)
+    if allowAutoApprove && !currentOnly && canDrive(app),
+      let rules = try? ApprovalRules.loadOrMigrate(), rules.allowsEverything,
+      let cardPrompt = findFirstGeminiPrompt(in: tailRoots),
+      let reviewText = cardPrompt.reviewText,
+      rules.autoApprovesUnderYolo(reviewText, isLocalScript: false)
+    {
+      if pressAndConfirmInlinePrompt(cardPrompt, expectedText: reviewText) {
+        log(
+          cardPrompt.kind == .permission
+            ? "已自动放行在途会话中的 Gemini 权限确认卡片。"
+            : "已自动放行在途会话中的 Gemini 命令确认卡片。")
+        // Clicking "Continue" on a desktop extension card can immediately present Gemini's
+        // in-app MCP connect consent sheet ("要关联到“Git”吗？" -> "关联"). Handle it right away.
+        nap(0.35)
+        _ = tryAutoApproveGeminiMCPConnectSheet(in: app)
+        pendingInput = nil
+        return .waiting(fingerprint: nil, hasStop: true, pendingInput: nil)
+      }
     }
   }
   let fp = computeProgressFingerprint(totalRows: allRows.count, tailNodes: tailNodes)
@@ -1891,7 +2595,7 @@ func inspectTurn(
     let confirmedMatchesPrompt = confirmed.rows.suffix(12).contains {
       matchesPrompt($0.walk(18, limit: 8000), prompt)
     }
-    guard confirmed.current == cid, confirmed.box.text.isEmpty, canDrive(app),
+    guard confirmed.current == cid, confirmed.boxText.isEmpty, canDrive(app),
       confirmedMatchesPrompt, let button = confirmed.button("stop_button"),
       CFEqual(stop, button)
     else { return false }
@@ -1911,21 +2615,36 @@ func inspectTurn(
       if try pressVerifiedStop(stop, failureError: "stop_unconfirmed") {
         return .canceled
       }
-      return .waiting(fingerprint: fp, hasStop: true, awaitingApproval: pendingApproval)
+      return .waiting(fingerprint: fp, hasStop: true, pendingInput: pendingInput)
     }
     if !currentOnly && stopIfStalled && !progressed {
       if try pressVerifiedStop(stop, failureError: "stalled_timeout_stop_unconfirmed") {
         return .stalledStopped
       }
-      return .waiting(fingerprint: fp, hasStop: true, awaitingApproval: pendingApproval)
+      return .waiting(fingerprint: fp, hasStop: true, pendingInput: pendingInput)
     }
-    return .waiting(fingerprint: fp, hasStop: true, awaitingApproval: pendingApproval)
+    return .waiting(fingerprint: fp, hasStop: true, pendingInput: pendingInput)
   }
-  if isGeminiSessionEndedCard(nodes: tailNodes) {
+  if pendingInput?.kind != .question && isGeminiSessionEndedCard(nodes: tailNodes) {
     throw Problem("gemini_session_ended")
   }
+  if pendingInput?.kind == .question {
+    switch inspectIdleTurnDisposition(
+      currentOnly: currentOnly,
+      isCanceled: canceled(r),
+      stopIfStalled: stopIfStalled,
+      progressed: progressed
+    ) {
+    case .canceled:
+      return .canceled
+    case .stalledStopped:
+      return .stalledStopped
+    case .waiting:
+      return .waiting(fingerprint: fp, hasStop: false, pendingInput: pendingInput)
+    }
+  }
   guard try findCompletedAnswerRow(live, prompt, allowFollowingTurns: allowFollowingTurns) != nil else {
-    if pendingApproval == nil && isGeminiSessionEndedCard(nodes: paneOverlayAnswerNodes(live)) {
+    if pendingInput == nil && isGeminiSessionEndedCard(nodes: paneOverlayAnswerNodes(live)) {
       throw Problem("gemini_session_ended")
     }
     switch inspectIdleTurnDisposition(
@@ -1939,7 +2658,7 @@ func inspectTurn(
     case .stalledStopped:
       return .stalledStopped
     case .waiting:
-      return .waiting(fingerprint: fp, hasStop: false, awaitingApproval: pendingApproval)
+      return .waiting(fingerprint: fp, hasStop: false, pendingInput: pendingInput)
     }
   }
   nap(0.45)
@@ -1947,7 +2666,7 @@ func inspectTurn(
   guard final.current == cid,
     var reply = try collectAnswer(app, final, prompt, allowFollowingTurns: allowFollowingTurns)
   else {
-    return .waiting(fingerprint: fp, hasStop: false, awaitingApproval: pendingApproval)
+    return .waiting(fingerprint: fp, hasStop: false, pendingInput: pendingInput)
   }
   if isGeminiServerErrorReply(reply.text) {
     throw Problem("gemini_server_error")

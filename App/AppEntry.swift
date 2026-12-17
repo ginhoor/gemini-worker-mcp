@@ -30,6 +30,7 @@ public func runGeminiWorkerMain() -> Never {
         GeminiWorker doctor [--ax]                 Run diagnostics (optional redacted AX tree)
         GeminiWorker submit [--mode chat|task] [--model ...] [--project DIR] [--prompt TEXT]
         GeminiWorker followup <job_id> [--prompt TEXT]
+        GeminiWorker answer <job_id> (--choice <1..N> | --text TEXT | --dismiss)
         GeminiWorker status <job_id>
         GeminiWorker result <job_id> [--wait N]
         GeminiWorker watch [job_ids...] [--all-active] [--poll SEC] [--max-wait SEC] [--idle-alert SEC]
@@ -101,8 +102,10 @@ private func runLightweightSelfCheck() throws {
   let listResp = server.handleRequest(id: 1, method: "tools/list", params: [:])
   let tools = (listResp["result"] as? [String: Any])?["tools"] as? [[String: Any]] ?? []
   try require(
-    tools.count == 11 && tools.contains { $0["name"] as? String == "generate_image" },
-    "expected_11_mcp_tools_including_generate_image")
+    tools.count == 12
+      && tools.contains { $0["name"] as? String == "generate_image" }
+      && tools.contains { $0["name"] as? String == "answer_question" },
+    "expected_12_mcp_tools_including_generate_image_and_answer_question")
   let resResp = server.handleRequest(id: 2, method: "resources/list", params: [:])
   let resources = (resResp["result"] as? [String: Any])?["resources"] as? [[String: Any]] ?? []
   try require(

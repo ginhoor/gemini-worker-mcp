@@ -570,8 +570,8 @@ struct SettingsView: View {
           .disabled(rulesMissing)
         Text(
           t(
-            "打开后，Gemini 对话内嵌的命令卡片与权限确认卡片（如目录/应用访问权限、下载 Python 软件包等）将自动点「允许」（仍遵守 rules.json 中的 reviewCommands 强制人工审核名单，且绝不自动点击 macOS 系统弹窗）。",
-            "Automatically clicks Allow on inline Gemini command and permission cards (folder/app access, Python package downloads, etc.) while still honoring reviewCommands in rules.json and never touching macOS system sheets."
+            "打开后，Gemini 对话内嵌的命令卡片、权限确认卡片与扩展连接卡片（如目录/应用访问权限、下载 Python 软件包、桌面扩展「继续」、工具权限「始终允许」等）将自动放行（仍遵守 rules.json 中的 reviewCommands 强制人工审核名单，且绝不自动点击 macOS 系统弹窗）。",
+            "Automatically approves inline Gemini command, permission, and extension-connection cards (folder/app access, Python package downloads, desktop extension Continue, tool Always allow, etc.) while still honoring reviewCommands in rules.json and never touching macOS system sheets."
           )
         )
         .font(.callout).foregroundStyle(.secondary)

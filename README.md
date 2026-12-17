@@ -12,7 +12,7 @@
 
 ## 项目状态与功能概览
 
-**维护状态：活跃维护中。** 当前稳定版为 [v3.4.0](https://github.com/ginhoor/gemini-worker-mcp/releases/tag/v3.4.0)。主分支会运行 GitHub Actions CI，稳定版本通过 [GitHub Releases](https://github.com/ginhoor/gemini-worker-mcp/releases) 发布。欢迎通过 [Issues](https://github.com/ginhoor/gemini-worker-mcp/issues) 报告问题或提出功能建议，也欢迎按 [CONTRIBUTING.md](CONTRIBUTING.md) 提交 Pull Request。
+**维护状态：活跃维护中。** 当前稳定版为 [v3.5.0](https://github.com/ginhoor/gemini-worker-mcp/releases/tag/v3.5.0)。主分支会运行 GitHub Actions CI，稳定版本通过 [GitHub Releases](https://github.com/ginhoor/gemini-worker-mcp/releases) 发布。欢迎通过 [Issues](https://github.com/ginhoor/gemini-worker-mcp/issues) 报告问题或提出功能建议，也欢迎按 [CONTRIBUTING.md](CONTRIBUTING.md) 提交 Pull Request。
 
 | 能力 | 说明 |
 | --- | --- |
@@ -54,7 +54,7 @@
 
 ## 核心特性
 
-- **纯原生单 App，零 Python / 零依赖**：菜单栏队列调度器、辅助功能执行器、CLI 命令行与标准 **stdio MCP Server**（`health_check`、`submit`、`generate_image`、`followup`、`status`、`result_by_id`、`recover_answer`、`cancel_job`、`clear_blocker`、`usage_limits`、`list_jobs` 共 11 个工具，完整支持 MCP Tool Annotations 与 `notifications/cancelled` 取消）全部集成在单个 `Gemini Worker.app` 二进制内；拖进 `/Applications` 即可接入 **Codex、Antigravity (AGY)、Claude Code、Cursor、Windsurf、Zed、OpenCode、DSH** 及任意 stdio MCP 客户端。
+- **纯原生单 App，零 Python / 零依赖**：菜单栏队列调度器、辅助功能执行器、CLI 命令行与标准 **stdio MCP Server**（`health_check`、`submit`、`generate_image`、`followup`、`status`、`result_by_id`、`recover_answer`、`cancel_job`、`answer_question`、`clear_blocker`、`usage_limits`、`list_jobs` 共 12 个工具，完整支持 MCP Tool Annotations 与 `notifications/cancelled` 取消）全部集成在单个 `Gemini Worker.app` 二进制内；拖进 `/Applications` 即可接入 **Codex、Antigravity (AGY)、Claude Code、Cursor、Windsurf、Zed、OpenCode、DSH** 及任意 stdio MCP 客户端。
 - **中英双语界面与智能语言上下文**：原生菜单栏、设置界面、状态提示与 Task `projectPrompt` 上下文均支持中文 / English 自适应（默认 `language: "auto"` 按系统语言及提问语言匹配，也可在设置中手动切换），不再向英文仓库任务强行拼接中文前缀。
 - **自定义模型与多语言 AX 容错**：内置 `hydrogen` / `neon` / `carbon`（Chat 支持 `auto`），同时支持在「设置 → 模型与任务」或 `settings.json` 的 `custom_models` 填入未来新增或重命名的模型关键词，无需重新编译。
 - **Chat / Task 双模式 + 固定主目录工作起点**：
@@ -316,6 +316,7 @@ bash scripts/install-app.sh
 | `result_by_id` | 回收结果（可等待 `0`–`45` 秒，支持 `notifications/cancelled` 立即取消）；遇到 UI 阻塞 2 秒内快速短路返回 `blocked_reason` |
 | `recover_answer` | 只读补取 `unconfirmed` 或已完成的回复（默认 `allow_switch=True` 自动切过去复制并切回，绝不重发） |
 | `cancel_job` | 取消排队任务或请求停止运行中任务（自动清理退回输入框的本任务原草稿） |
+| `answer_question` | 远程回答或关闭运行中会话弹出的 Gemini 交互式多选/自定义回答提问卡片（`choice` / `text` / `dismiss`） |
 | `clear_blocker` | 仅在用户明确确认后（`confirm_clear=True`）远程清空未发送草稿/附件/菜单或还原最小化 |
 | `usage_limits` | 读取 5 小时/每周限额与重置时间缓存（`refresh=True` 立即原地刷新） |
 | `list_jobs` | 只读列出最近任务历史与队列状态/错误统计（适合跨会话找回 `job_id`） |
