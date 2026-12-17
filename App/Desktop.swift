@@ -2572,6 +2572,10 @@ func inspectTurn(
           cardPrompt.kind == .permission
             ? "已自动放行在途会话中的 Gemini 权限确认卡片。"
             : "已自动放行在途会话中的 Gemini 命令确认卡片。")
+        // Clicking "Continue" on a desktop extension card can immediately present Gemini's
+        // in-app MCP connect consent sheet ("要关联到“Git”吗？" -> "关联"). Handle it right away.
+        nap(0.35)
+        _ = tryAutoApproveGeminiMCPConnectSheet(in: app)
         pendingInput = nil
         return .waiting(fingerprint: nil, hasStop: true, pendingInput: nil)
       }

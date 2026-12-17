@@ -27,10 +27,18 @@ let allowButtonLabels: Set<String> = [
 let pairedConfirmButtonIDs: Set<String> = [
     "tab_stop_继续", "tab_stop_繼續", "tab_stop_Continue", "tab_stop_続行", "tab_stop_続ける",
     "tab_stop_连接", "tab_stop_連線", "tab_stop_Connect", "tab_stop_接続",
+    "tab_stop_关联", "tab_stop_關聯", "tab_stop_連結", "tab_stop_Link",
 ]
 let pairedConfirmButtonLabels: Set<String> = [
     "继续", "繼續", "continue", "続行", "続ける",
     "连接", "連線", "connect", "接続",
+    "关联", "關聯", "連結", "link",
+]
+private let mcpConnectSheetPositiveLabels: Set<String> = [
+    "关联", "關聯", "連結", "连接", "連線", "connect", "link", "接続",
+]
+private let mcpConnectSheetCancelLabels: Set<String> = [
+    "取消", "cancel", "キャンセル", "not now", "暂不", "暫不",
 ]
 private let commandDenyButtonIDs: Set<String> = ["tab_stop_拒绝", "tab_stop_拒絕", "tab_stop_Deny", "tab_stop_拒否"]
 private let commandDenyButtonLabels: Set<String> = ["拒绝", "拒絕", "deny", "拒否"]
@@ -507,6 +515,81 @@ func matchGeminiPromptCard(nodes: [CardNodeSnapshot]) -> PromptCardMatch? {
     )
 }
 
+/// Strictly match Gemini's in-app MCP / local extension connection consent sheet
+/// (e.g., "要关联到“Git”吗？ / 此 MCP 服务仅限在此设备上使用。 ... [取消] [关联]").
+/// Never matches macOS file pickers (`AXOutline`/`AXBrowser`), generic dialogs, or system TCC sheets.
+func matchGeminiMCPConnectSheet(nodes: [CardNodeSnapshot]) -> PromptCardMatch? {
+    guard !nodes.isEmpty else { return nil }
+    for node in nodes {
+        if node.role == kAXOutlineRole || node.role == "AXBrowser" || (node.role == kAXTextAreaRole && node.isEditable) {
+            return nil
+        }
+    }
+
+    let positiveNodes = nodes.filter { node in
+        guard node.role == kAXButtonRole else { return false }
+        let normalized = normalizeGeminiActionButtonLabel(node.label)
+        return !normalized.isEmpty && mcpConnectSheetPositiveLabels.contains(normalized)
+    }
+    let cancelNodes = nodes.filter { node in
+        guard node.role == kAXButtonRole else { return false }
+        let normalized = normalizeGeminiActionButtonLabel(node.label)
+        return !normalized.isEmpty && mcpConnectSheetCancelLabels.contains(normalized)
+    }
+    guard positiveNodes.count == 1, cancelNodes.count == 1,
+          positiveNodes[0].index != cancelNodes[0].index
+    else { return nil }
+
+    var headingTitle: String?
+    var texts: [String] = []
+    for node in nodes where node.role == kAXHeadingRole || node.role == kAXStaticTextRole {
+        let raw = (!node.value.isEmpty ? node.value : node.label)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard raw.count >= 2, raw.count <= 800 else { continue }
+        let normalizedAction = normalizeGeminiActionButtonLabel(raw)
+        if mcpConnectSheetPositiveLabels.contains(normalizedAction)
+            || mcpConnectSheetCancelLabels.contains(normalizedAction)
+            || isKeyboardShortcutHintText(raw)
+        {
+            continue
+        }
+        if node.role == kAXHeadingRole, headingTitle == nil {
+            headingTitle = raw
+        }
+        if texts.last != raw && !texts.contains(raw) {
+            texts.append(raw)
+        }
+    }
+    guard !texts.isEmpty else { return nil }
+
+    let fullLower = texts.joined(separator: "\n").lowercased()
+    let hasStrongMCPMarker =
+        fullLower.contains("model context protocol")
+        || fullLower.contains("mcp")
+        || fullLower.contains("此设备上使用")
+        || fullLower.contains("此裝置上使用")
+        || fullLower.contains("only available on this device")
+        || fullLower.contains("on this device")
+    let hasConnectTitleAndPolicy =
+        (fullLower.contains("要关联到") || fullLower.contains("要關聯到")
+            || fullLower.contains("要連結到") || fullLower.contains("要连接到")
+            || fullLower.contains("connect to ") || fullLower.contains("link to ")
+            || fullLower.contains("に接続しますか"))
+        && (fullLower.contains("google") || fullLower.contains("gemini"))
+    guard hasStrongMCPMarker || hasConnectTitleAndPolicy else { return nil }
+
+    let title = headingTitle ?? texts.first(where: { $0.count >= 4 }) ?? texts[0]
+    let joined = texts.prefix(3).joined(separator: "\n")
+    let summary = joined.count > 480 ? String(joined.prefix(480)) + "…" : joined
+    return PromptCardMatch(
+        kind: .permission,
+        allowNodeIndex: positiveNodes[0].index,
+        denyNodeIndex: cancelNodes[0].index,
+        title: title,
+        summary: summary
+    )
+}
+
 struct Prompt {
     let card: AXUIElement
     let allow: AXUIElement
@@ -514,6 +597,7 @@ struct Prompt {
     let title: String?
     let command: String?
     let summary: String?
+    let isMCPConnectSheet: Bool
 
     var reviewText: String? {
         switch kind {
@@ -576,6 +660,7 @@ struct Prompt {
             self.allow = children[directMatch.allowNodeIndex].element
             self.kind = directMatch.kind
             self.title = directMatch.title
+            self.isMCPConnectSheet = false
             if directMatch.kind == .command {
                 self.command = Self.readCommand(from: children)
                 self.summary = nil
@@ -617,6 +702,7 @@ struct Prompt {
         self.allow = flattenedNodes[nestedMatch.allowNodeIndex].element
         self.kind = nestedMatch.kind
         self.title = nestedMatch.title
+        self.isMCPConnectSheet = false
         if nestedMatch.kind == .command {
             self.command = Self.readCommand(from: children) ?? Self.readCommand(from: flattenedNodes)
             self.summary = nil
@@ -624,6 +710,33 @@ struct Prompt {
             self.command = nil
             self.summary = nestedMatch.summary
         }
+    }
+
+    init?(mcpConnectSheet sheet: AXUIElement) {
+        let root = Node(sheet)
+        guard root.role == kAXSheetRole else { return nil }
+        var collected: [Node] = []
+        var stack: [(Node, Int)] = [(root, 0)]
+        while let (current, depth) = stack.popLast() {
+            collected.append(current)
+            if collected.count > 140 { return nil }
+            if current.role == kAXOutlineRole || current.role == "AXBrowser" { return nil }
+            guard depth < 7, !current.children.isEmpty else { continue }
+            if current.role == kAXButtonRole { continue }
+            let nextChildren = current.children.prefix(32).map(Node.init)
+            for child in nextChildren.reversed() {
+                stack.append((child, depth + 1))
+            }
+        }
+        let snapshots = collected.enumerated().map { Self.snapshot($0.element, index: $0.offset) }
+        guard let match = matchGeminiMCPConnectSheet(nodes: snapshots) else { return nil }
+        self.card = sheet
+        self.allow = collected[match.allowNodeIndex].element
+        self.kind = match.kind
+        self.title = match.title
+        self.command = nil
+        self.summary = match.summary
+        self.isMCPConnectSheet = true
     }
 
     private static func readCommand(from children: [Node]) -> String? {
@@ -647,8 +760,14 @@ struct Prompt {
     }
 
     func recheck(text: String) -> Prompt? {
-        let children = Node(card).children.map(Node.init)
-        guard let current = Prompt(card: card, children: children),
+        let current: Prompt?
+        if isMCPConnectSheet {
+            current = Prompt(mcpConnectSheet: card)
+        } else {
+            let children = Node(card).children.map(Node.init)
+            current = Prompt(card: card, children: children)
+        }
+        guard let current,
               current.kind == kind,
               CFEqual(current.allow, allow),
               let currentText = current.reviewText,
@@ -903,6 +1022,40 @@ func axReconnectRetryDelay(attempt: Int) -> TimeInterval? {
 
 func shouldRetryAXObserverRegistration(registeredCount: Int, expectedCount: Int) -> Bool {
     registeredCount < expectedCount
+}
+
+func findGeminiMCPConnectSheet(in window: AXUIElement) -> Prompt? {
+    guard let children = axValue(window, kAXChildrenAttribute) as? [AXUIElement] else { return nil }
+    for child in children where (axValue(child, kAXRoleAttribute) as? String) == kAXSheetRole {
+        if let prompt = Prompt(mcpConnectSheet: child) {
+            return prompt
+        }
+    }
+    return nil
+}
+
+func findGeminiMCPConnectSheet(inApplication app: AXUIElement) -> Prompt? {
+    for window in geminiMainWindows(app) {
+        if let prompt = findGeminiMCPConnectSheet(in: window) {
+            return prompt
+        }
+    }
+    return nil
+}
+
+@discardableResult
+func tryAutoApproveGeminiMCPConnectSheet(in app: AXUIElement) -> Bool {
+    guard canDrive(app),
+          let rules = try? ApprovalRules.loadOrMigrate(), rules.allowsEverything,
+          let sheetPrompt = findGeminiMCPConnectSheet(inApplication: app),
+          let reviewText = sheetPrompt.reviewText,
+          rules.autoApprovesUnderYolo(reviewText, isLocalScript: false)
+    else { return false }
+    if pressAndConfirmInlinePrompt(sheetPrompt, expectedText: reviewText) {
+        log("已自动确认 Gemini 本地 MCP 扩展关联弹窗（关联）。")
+        return true
+    }
+    return false
 }
 
 func findFirstGeminiPrompt(in rows: [AXUIElement], maxBudgetPerRow: Int = 72) -> Prompt? {
@@ -1247,6 +1400,12 @@ final class Monitor {
         var scripts: [MarkedLocalScript] = []
         var seenScriptIDs: Set<String> = []
         for window in windows {
+            if let sheetPrompt = findGeminiMCPConnectSheet(in: window) {
+                containers.append(window)
+                containers.append(sheetPrompt.card)
+                prompts.append(sheetPrompt)
+                continue
+            }
             let root = Node(window)
             if let conversation = findConversation(in: root) {
                 containers.append(window)
@@ -1410,6 +1569,8 @@ final class Monitor {
                 log(confirmed.kind == .permission
                     ? "已自动放行后台会话中的 Gemini 权限确认卡片。"
                     : "已自动放行后台会话中的 Gemini 命令确认卡片。")
+                Thread.sleep(forTimeInterval: 0.35)
+                _ = tryAutoApproveGeminiMCPConnectSheet(in: application)
             }
             return
         }

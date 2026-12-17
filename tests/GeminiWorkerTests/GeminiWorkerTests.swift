@@ -1725,6 +1725,44 @@ final class GeminiWorkerTests: XCTestCase {
     ]
     XCTAssertNil(matchGeminiPromptCard(nodes: editableComposerReject))
 
+    // 3b. Gemini in-app MCP connect consent sheet ("要关联到“Git”吗？" / [取消] [关联]) matches cleanly,
+    // while generic dialogs and file-open panels (AXOutline) are rejected.
+    let zhMCPSheet = [
+      CardNodeSnapshot(role: kAXHeadingRole, identifier: "", label: "要关联到“Git”吗？", value: "", hasChildren: false, index: 0),
+      CardNodeSnapshot(role: kAXStaticTextRole, identifier: "", label: "此 MCP 服务仅限在此设备上使用。", value: "此 MCP 服务仅限在此设备上使用。", hasChildren: false, index: 1),
+      CardNodeSnapshot(role: kAXStaticTextRole, identifier: "", label: "执行 Model Context Protocol (MCP) 服务工具", value: "执行 Model Context Protocol (MCP) 服务工具", hasChildren: false, index: 2),
+      CardNodeSnapshot(role: kAXButtonRole, identifier: "", label: "取消", value: "", hasChildren: false, index: 3),
+      CardNodeSnapshot(role: kAXButtonRole, identifier: "", label: "关联", value: "", hasChildren: false, index: 4),
+    ]
+    let zhMCPSheetMatch = try XCTUnwrap(matchGeminiMCPConnectSheet(nodes: zhMCPSheet))
+    XCTAssertEqual(zhMCPSheetMatch.kind, .permission)
+    XCTAssertEqual(zhMCPSheetMatch.denyNodeIndex, 3)
+    XCTAssertEqual(zhMCPSheetMatch.allowNodeIndex, 4)
+    XCTAssertEqual(zhMCPSheetMatch.title, "要关联到“Git”吗？")
+
+    let enMCPSheet = [
+      CardNodeSnapshot(role: kAXHeadingRole, identifier: "", label: "Connect to \"Git\"?", value: "", hasChildren: false, index: 0),
+      CardNodeSnapshot(role: kAXStaticTextRole, identifier: "", label: "This MCP server is only available on this device.", value: "", hasChildren: false, index: 1),
+      CardNodeSnapshot(role: kAXButtonRole, identifier: "", label: "Cancel", value: "", hasChildren: false, index: 2),
+      CardNodeSnapshot(role: kAXButtonRole, identifier: "", label: "Connect", value: "", hasChildren: false, index: 3),
+    ]
+    let enMCPSheetMatch = try XCTUnwrap(matchGeminiMCPConnectSheet(nodes: enMCPSheet))
+    XCTAssertEqual(enMCPSheetMatch.allowNodeIndex, 3)
+
+    // Generic delete/confirm sheet without MCP consent text must NOT match.
+    XCTAssertNil(
+      matchGeminiMCPConnectSheet(nodes: [
+        CardNodeSnapshot(role: kAXHeadingRole, identifier: "", label: "Delete conversation?", value: "", hasChildren: false, index: 0),
+        CardNodeSnapshot(role: kAXButtonRole, identifier: "", label: "Cancel", value: "", hasChildren: false, index: 1),
+        CardNodeSnapshot(role: kAXButtonRole, identifier: "", label: "Connect", value: "", hasChildren: false, index: 2),
+      ]))
+    // File picker (NSOpenPanel with AXOutline) must NEVER match.
+    XCTAssertNil(
+      matchGeminiMCPConnectSheet(
+        nodes: zhMCPSheet + [
+          CardNodeSnapshot(role: kAXOutlineRole, identifier: "", label: "", value: "", hasChildren: true, index: 5)
+        ]))
+
     let gitToolTail = [
       AnswerNode(role: "AXStaticText", id: "", label: "Git", text: "Git"),
       AnswerNode(role: "AXStaticText", id: "", label: "要允许 Gemini 使用“git branch”吗？", text: "要允许 Gemini 使用“git branch”吗？"),

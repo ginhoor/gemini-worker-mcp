@@ -351,6 +351,7 @@ final class DesktopQueue {
       lastProbe = now
       info = [:]
       let app = try checkAX()
+      _ = tryAutoApproveGeminiMCPConnectSheet(in: app)
       if let maint {
         try handleMaintenance(
           jobs, app, maint, active: active, waiting: waiting, paused: paused, limit: limit,
