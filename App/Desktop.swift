@@ -404,6 +404,31 @@ struct Screen {
 
   var sidebarRowCount: Int { axOutlineRowCount(outline) }
 
+  struct SidebarVisibilitySnapshot {
+    let orderedIDs: [String]
+    let attentionIDs: Set<String>
+  }
+
+  func visibleSidebarSnapshot() -> SidebarVisibilitySnapshot {
+    var ordered: [String] = []
+    var seen: Set<String> = []
+    var attention: Set<String> = []
+    if let visibleRows = ax(outline, kAXVisibleRowsAttribute) as? [AX] {
+      for row in visibleRows {
+        guard let btn = sidebarConversationButton(fromRow: row, includeDescription: true) else {
+          continue
+        }
+        if seen.insert(btn.id).inserted {
+          ordered.append(btn.id)
+        }
+        if let label = btn.description, SidebarQueue.needsAttention(label) {
+          attention.insert(btn.id)
+        }
+      }
+    }
+    return SidebarVisibilitySnapshot(orderedIDs: ordered, attentionIDs: attention)
+  }
+
   func visibleConversationButtons() -> [String: AX] {
     var result = knownButtons
     if let visibleRows = ax(outline, kAXVisibleRowsAttribute) as? [AX] {

@@ -12,7 +12,7 @@
 
 ## Project Status & Capabilities
 
-**Maintenance status: actively maintained.** The current stable release is [v3.5.1](https://github.com/ginhoor/gemini-worker-mcp/releases/tag/v3.5.1). The `main` branch runs GitHub Actions CI, and stable versions are published through [GitHub Releases](https://github.com/ginhoor/gemini-worker-mcp/releases). Bug reports and feature requests are welcome through [Issues](https://github.com/ginhoor/gemini-worker-mcp/issues), and contributions can follow [CONTRIBUTING.md](CONTRIBUTING.md).
+**Maintenance status: actively maintained.** The current stable release is [v3.5.2](https://github.com/ginhoor/gemini-worker-mcp/releases/tag/v3.5.2). The `main` branch runs GitHub Actions CI, and stable versions are published through [GitHub Releases](https://github.com/ginhoor/gemini-worker-mcp/releases). Bug reports and feature requests are welcome through [Issues](https://github.com/ginhoor/gemini-worker-mcp/issues), and contributions can follow [CONTRIBUTING.md](CONTRIBUTING.md).
 
 | Capability | What it provides |
 | --- | --- |

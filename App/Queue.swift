@@ -159,6 +159,82 @@ func pollIntervalSeconds(activeCount: Int) -> Double {
   }
 }
 
+struct ActivePollCandidate: Equatable {
+  let jobID: String
+  let conversationID: String
+  let nextPollAt: Double
+  let lastPolledAt: Double
+  let attentionCooldownUntil: Double
+  let awaitingQuestion: Bool
+}
+
+struct PollSelection: Equatable {
+  let jobID: String
+  let isAttentionPreemption: Bool
+  let nextCursorIndex: Int?
+}
+
+/// Select the next running job to poll:
+/// 1. Urgent red-flag preemption: any visible conversation flagged "Needs attention" / "需要注意"
+///    (excluding unanswered interactive question cards and recently checked cooldowns) jumps to the front
+///    in top-to-bottom sidebar order so permission cards are handled immediately even under high concurrency.
+/// 2. Sequential top-to-bottom cyclic sweep: regular due jobs are visited strictly in top-to-bottom visible
+///    sidebar order followed by off-screen jobs, advancing monotonically from `lastCursorIndex` before wrapping
+///    around to 0 — eliminating visual jumping and guaranteeing zero starvation.
+func selectNextPollJob(
+  candidates: [ActivePollCandidate],
+  now: Double,
+  sidebarOrder: [String],
+  attentionConversations: Set<String>,
+  lastCursorIndex: Int
+) -> PollSelection? {
+  guard !candidates.isEmpty else { return nil }
+  var sidebarRank: [String: Int] = [:]
+  for (idx, cid) in sidebarOrder.enumerated() where sidebarRank[cid] == nil {
+    sidebarRank[cid] = idx
+  }
+
+  // Build deterministic combined order: visible conversations top-to-bottom, then off-screen jobs.
+  let indexed: [(candidate: ActivePollCandidate, rank: Int)] = candidates.enumerated().map {
+    offset, c in
+    let rank = sidebarRank[c.conversationID] ?? (sidebarOrder.count + offset)
+    return (c, rank)
+  }.sorted { lhs, rhs in
+    if lhs.rank != rhs.rank { return lhs.rank < rhs.rank }
+    if lhs.candidate.lastPolledAt != rhs.candidate.lastPolledAt {
+      return lhs.candidate.lastPolledAt < rhs.candidate.lastPolledAt
+    }
+    return lhs.candidate.jobID < rhs.candidate.jobID
+  }
+
+  // 1. Immediate red-flag preemption (top-to-bottom sidebar order, never hijacks regular sweep cursor).
+  let urgent = indexed.filter { item in
+    attentionConversations.contains(item.candidate.conversationID)
+      && !item.candidate.awaitingQuestion
+      && item.candidate.attentionCooldownUntil <= now
+  }
+  if let firstUrgent = urgent.first {
+    return PollSelection(
+      jobID: firstUrgent.candidate.jobID,
+      isAttentionPreemption: true,
+      nextCursorIndex: nil
+    )
+  }
+
+  // 2. Regular due jobs: pick the first due candidate strictly after `lastCursorIndex`, else wrap around.
+  let dueItems = indexed.enumerated().filter { $0.element.candidate.nextPollAt <= now }
+  guard !dueItems.isEmpty else { return nil }
+
+  let chosen =
+    dueItems.first(where: { $0.offset > lastCursorIndex })
+    ?? dueItems.first!
+  return PollSelection(
+    jobID: chosen.element.candidate.jobID,
+    isAttentionPreemption: false,
+    nextCursorIndex: chosen.offset
+  )
+}
+
 func overlap(_ a: String?, _ b: String?) -> Bool {
   guard let a, let b else { return false }
   let left = a.lowercased() + "/"
@@ -235,6 +311,9 @@ final class DesktopQueue {
   private var timer: DispatchSourceTimer?
   private var notifyObserver: QueueObserver?
   private var nextPoll = [String: Double]()
+  private var lastPolledAt = [String: Double]()
+  private var attentionCooldown = [String: Double]()
+  private var lastPollCursorIndex = -1
   private var lastActivity = [String: Double]()
   private var lastActivityWall = [String: Double]()
   private var lastFingerprint = [String: UInt64]()
@@ -537,10 +616,13 @@ final class DesktopQueue {
   ) throws {
     let activeIDs = Set(active.compactMap { $0["id"] })
     nextPoll = nextPoll.filter { activeIDs.contains($0.key) }
+    lastPolledAt = lastPolledAt.filter { activeIDs.contains($0.key) }
+    attentionCooldown = attentionCooldown.filter { activeIDs.contains($0.key) }
     lastActivity = lastActivity.filter { activeIDs.contains($0.key) }
     lastActivityWall = lastActivityWall.filter { activeIDs.contains($0.key) }
     lastFingerprint = lastFingerprint.filter { activeIDs.contains($0.key) }
     awaitingInput = awaitingInput.filter { activeIDs.contains($0.key) }
+    if active.isEmpty { lastPollCursorIndex = -1 }
     let running = try active.map { try request($0) }
     let managedRunning = Set(active.compactMap { $0["conversation"] })
     let hasStop = screen.button("stop_button") != nil
@@ -565,12 +647,37 @@ final class DesktopQueue {
         return
       }
     }
-    let due = active.filter { (nextPoll[$0["id"] ?? ""] ?? 0) <= now }.min {
-      (nextPoll[$0["id"] ?? ""] ?? 0) < (nextPoll[$1["id"] ?? ""] ?? 0)
+    let sidebarSnap = screen.visibleSidebarSnapshot()
+    let pollCandidates: [ActivePollCandidate] = active.compactMap { job in
+      guard let id = job["id"], let cid = job["conversation"] else { return nil }
+      return ActivePollCandidate(
+        jobID: id,
+        conversationID: cid,
+        nextPollAt: nextPoll[id] ?? 0,
+        lastPolledAt: lastPolledAt[id] ?? 0,
+        attentionCooldownUntil: attentionCooldown[id] ?? 0,
+        awaitingQuestion: awaitingInput[id]?.kind == .question
+      )
     }
-    guard let job = due, let id = job["id"], let cid = job["conversation"] else { return }
+    guard
+      let selection = selectNextPollJob(
+        candidates: pollCandidates,
+        now: now,
+        sidebarOrder: sidebarSnap.orderedIDs,
+        attentionConversations: sidebarSnap.attentionIDs,
+        lastCursorIndex: lastPollCursorIndex
+      ),
+      let job = active.first(where: { $0["id"] == selection.jobID }),
+      let id = job["id"],
+      let cid = job["conversation"]
+    else { return }
     let r = try request(job)
-    nextPoll[id] = now + pollIntervalSeconds(activeCount: active.count)
+    let pollNow = now
+    nextPoll[id] = pollNow + pollIntervalSeconds(activeCount: active.count)
+    lastPolledAt[id] = pollNow
+    if let nextCursor = selection.nextCursorIndex {
+      lastPollCursorIndex = nextCursor
+    }
     let stallTimeout = Double(r.timeout ?? 600)
     let activityStart = lastActivity[id] ?? now
     if lastActivity[id] == nil {
@@ -595,24 +702,34 @@ final class DesktopQueue {
         lastActivityWall.removeValue(forKey: id)
         lastFingerprint.removeValue(forKey: id)
         awaitingInput.removeValue(forKey: id)
+        attentionCooldown.removeValue(forKey: id)
         try jobs.finishReply(id, reply, exportTo: r.imageOutputDirectory, from: ["running"])
       case .canceled:
         lastActivity.removeValue(forKey: id)
         lastActivityWall.removeValue(forKey: id)
         lastFingerprint.removeValue(forKey: id)
         awaitingInput.removeValue(forKey: id)
+        attentionCooldown.removeValue(forKey: id)
         try jobs.finish(id, "canceled", onlyFromStates: ["running"])
       case .stalledStopped:
         lastActivity.removeValue(forKey: id)
         lastActivityWall.removeValue(forKey: id)
         lastFingerprint.removeValue(forKey: id)
         awaitingInput.removeValue(forKey: id)
+        attentionCooldown.removeValue(forKey: id)
         try jobs.finish(id, "error", error: "stalled_timeout", onlyFromStates: ["running"])
       case .waiting(let fp, _, let pendingInput):
         if let pendingInput {
           awaitingInput[id] = pendingInput
+          // Manual-approval cards wait longer before red-flag preemption so they don't starve other jobs.
+          attentionCooldown[id] = now + (pendingInput.kind == .question ? 30.0 : 20.0)
         } else {
           awaitingInput.removeValue(forKey: id)
+          if selection.isAttentionPreemption || sidebarSnap.attentionIDs.contains(cid) {
+            // Short cooldown after auto-approving (fp == nil) so follow-up cards still preempt quickly,
+            // slightly longer if the red flag was transient with no actionable card.
+            attentionCooldown[id] = now + (fp == nil ? 4.0 : 12.0)
+          }
         }
         if let fp, lastFingerprint[id] != fp {
           lastFingerprint[id] = fp
