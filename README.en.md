@@ -6,6 +6,21 @@
 [![Platform: macOS](https://img.shields.io/badge/platform-macOS%20only-000000?logo=apple)](https://github.com/ginhoor/gemini-worker-mcp)
 [![Protocol: MCP stdio](https://img.shields.io/badge/protocol-MCP%20stdio-2563eb)](https://modelcontextprotocol.io)
 [![License: MIT](https://img.shields.io/badge/license-MIT-16a34a)](LICENSE)
+[![CI](https://github.com/ginhoor/gemini-worker-mcp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ginhoor/gemini-worker-mcp/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/ginhoor/gemini-worker-mcp?display_name=tag&sort=semver)](https://github.com/ginhoor/gemini-worker-mcp/releases/latest)
+[![Maintenance: active](https://img.shields.io/badge/maintenance-active-2ea44f)](https://github.com/ginhoor/gemini-worker-mcp/issues)
+
+## Project Status & Capabilities
+
+**Maintenance status: actively maintained.** The current stable release is [v3.4.0](https://github.com/ginhoor/gemini-worker-mcp/releases/tag/v3.4.0). The `main` branch runs GitHub Actions CI, and stable versions are published through [GitHub Releases](https://github.com/ginhoor/gemini-worker-mcp/releases). Bug reports and feature requests are welcome through [Issues](https://github.com/ginhoor/gemini-worker-mcp/issues), and contributions can follow [CONTRIBUTING.md](CONTRIBUTING.md).
+
+| Capability | What it provides |
+| --- | --- |
+| Official Gemini desktop bridge | Drives the official Gemini macOS desktop app through Accessibility APIs. The default stdio MCP stays local and opens no network listener. |
+| Chat, Task, and follow-up work | Dispatches Chat or Task jobs from Codex, Antigravity, Claude Code, Cursor, Windsurf, Zed, OpenCode, DSH, and other clients, then collects Markdown results and follow-ups. |
+| Image generation and retrieval | Uses `generate_image` to create images and `result_by_id` / `recover_answer` to retrieve local files, MCP previews, or full-resolution images. |
+| Concurrent queue and background watcher | Provides multi-conversation scheduling, project-overlap protection, a SQLite WAL queue, usage checks, and zero-token `watch` events. |
+| CLI, menu-bar app, and optional remote mode | Includes the native menu-bar settings UI, CLI, 11 MCP tools, and an optional Tailscale-hardened HTTP MCP gateway. |
 
 ![Gemini Worker MCP Architecture Overview](docs/images/architecture.png)
 

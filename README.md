@@ -6,6 +6,21 @@
 [![Platform: macOS](https://img.shields.io/badge/platform-macOS%20only-000000?logo=apple)](https://github.com/ginhoor/gemini-worker-mcp)
 [![Protocol: MCP stdio](https://img.shields.io/badge/protocol-MCP%20stdio-2563eb)](https://modelcontextprotocol.io)
 [![License: MIT](https://img.shields.io/badge/license-MIT-16a34a)](LICENSE)
+[![CI](https://github.com/ginhoor/gemini-worker-mcp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ginhoor/gemini-worker-mcp/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/ginhoor/gemini-worker-mcp?display_name=tag&sort=semver)](https://github.com/ginhoor/gemini-worker-mcp/releases/latest)
+[![Maintenance: active](https://img.shields.io/badge/maintenance-active-2ea44f)](https://github.com/ginhoor/gemini-worker-mcp/issues)
+
+## 项目状态与功能概览
+
+**维护状态：活跃维护中。** 当前稳定版为 [v3.4.0](https://github.com/ginhoor/gemini-worker-mcp/releases/tag/v3.4.0)。主分支会运行 GitHub Actions CI，稳定版本通过 [GitHub Releases](https://github.com/ginhoor/gemini-worker-mcp/releases) 发布。欢迎通过 [Issues](https://github.com/ginhoor/gemini-worker-mcp/issues) 报告问题或提出功能建议，也欢迎按 [CONTRIBUTING.md](CONTRIBUTING.md) 提交 Pull Request。
+
+| 能力 | 说明 |
+| --- | --- |
+| 连接官方 Gemini 客户端 | 通过 macOS Accessibility API 驱动官方 Gemini 桌面客户端，默认使用本地 stdio MCP，不开放网络端口。 |
+| Chat / Task / 追问 | 从 Codex、Antigravity、Claude Code、Cursor、Windsurf、Zed、OpenCode、DSH 等客户端派发 Chat 或 Task，回收 Markdown 结果并支持同一会话追问。 |
+| 图片生成与回收 | 通过 `generate_image` 生成图片，并用 `result_by_id` / `recover_answer` 以本地文件、MCP 预览图或原尺寸图片回收。 |
+| 并发队列与后台守望 | 支持多会话并发、项目目录冲突保护、SQLite WAL 队列、额度查询，以及零 Token 的 `watch` 事件守望。 |
+| CLI、菜单栏 App 与可选远程模式 | 提供原生菜单栏设置、CLI、11 个 MCP 工具和可选的 Tailscale 加固 HTTP MCP。 |
 
 ![Gemini Worker MCP 架构与核心流程总览](docs/images/architecture.png)
 
