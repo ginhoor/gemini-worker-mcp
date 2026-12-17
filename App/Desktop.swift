@@ -2300,11 +2300,56 @@ let geminiSettingsTitles: Set<String> = [
   "外观", "外觀", "Appearance", "权限", "權限", "Permissions", "快捷键", "快速鍵", "Shortcuts",
   "通知", "Notifications", "关于", "關於", "About", "关联的应用", "Connected Apps",
   "关联的文件夹", "Connected Folders", "扩展程序", "Extensions",
+  "连接器", "連接器", "Connectors", "MCP", "Git", "应用", "應用", "Apps",
+  "账户", "帳戶", "Account", "隐私", "隱私", "Privacy", "模型", "Models",
   "个性化", "个性化智能服务", "Personalization", "浏览器", "Browser",
   "调试", "Debug", "任务", "Tasks", "Speak to Window",
   "Gemini 的声音", "Gemini’s voice", "Gemini's voice",
   "你的虚拟形象", "Your avatar",
 ]
+
+struct GeminiWindowDescriptor: Equatable {
+  let title: String
+  let identifier: String
+  let subrole: String
+  let isSettings: Bool
+  let isMainChatLayout: Bool
+  let width: Double
+  let height: Double
+}
+
+func selectGeminiMainWindowIndices(_ windows: [GeminiWindowDescriptor]) -> [Int] {
+  var standardCandidates: [Int] = []
+  var openPanelIndices: [Int] = []
+
+  for (idx, w) in windows.enumerated() {
+    if w.identifier == "open-panel" {
+      openPanelIndices.append(idx)
+      continue
+    }
+    if w.isSettings { continue }
+    // Ignore transient floating tooltips, popovers, and non-standard panels (e.g. 108x20 hover help tags).
+    if !w.subrole.isEmpty && w.subrole != kAXStandardWindowSubrole {
+      continue
+    }
+    if !w.isMainChatLayout && ((w.width > 0 && w.width < 260) || (w.height > 0 && w.height < 200)) {
+      continue
+    }
+    standardCandidates.append(idx)
+  }
+
+  // If multiple standard windows remain (e.g. an unrecognized Settings tab or transient AX timeout
+  // on the Settings window), prefer windows that actually expose Gemini's main conversation layout.
+  // Multiple true main chat windows are all preserved so `need_one_gemini_window` still guards ambiguity.
+  if standardCandidates.count > 1 {
+    let layoutMatches = standardCandidates.filter { windows[$0].isMainChatLayout }
+    if !layoutMatches.isEmpty {
+      standardCandidates = layoutMatches
+    }
+  }
+
+  return (standardCandidates + openPanelIndices).sorted()
+}
 
 func isGeminiSettingsWindowDescriptor(title: String, id: String, hasSettingsMarker: Bool) -> Bool {
   guard id != "open-panel" else { return false }
@@ -2328,9 +2373,83 @@ func isGeminiSettingsWindow(_ w: AX) -> Bool {
   return findUsageTabRow(w) != nil
 }
 
+private func axWindowSize(_ w: AX) -> CGSize? {
+  guard let raw = ax(w, kAXSizeAttribute), CFGetTypeID(raw) == AXValueGetTypeID() else {
+    return nil
+  }
+  let axVal = raw as! AXValue
+  guard AXValueGetType(axVal) == .cgSize else { return nil }
+  var size = CGSize.zero
+  guard AXValueGetValue(axVal, .cgSize, &size) else { return nil }
+  return size
+}
+
+private func isGeminiMainChatWindow(_ w: AX) -> Bool {
+  for group in w.children where group.role == kAXGroupRole {
+    for child in group.children where child.role == kAXSplitGroupRole {
+      let parts = child.children
+      guard parts.count == 3, let left = parts.first else { continue }
+      let leftControls = left.children
+      if leftControls.contains(where: { $0.id == "sidebar_toggle" }) {
+        return true
+      }
+      if leftControls.contains(where: {
+        $0.role == kAXScrollAreaRole && $0.children.contains(where: { $0.role == kAXOutlineRole })
+      }) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
 func geminiMainWindows(_ app: AX) -> [AX] {
   let ws = ax(app, "AXWindows") as? [AX] ?? []
-  return ws.filter { !isGeminiSettingsWindow($0) }
+  guard !ws.isEmpty else { return [] }
+  // First pass: cheap metadata + settings filtering without inspecting layout unless needed.
+  struct RawInfo {
+    let element: AX
+    let title: String
+    let id: String
+    let subrole: String
+    let isSettings: Bool
+    let width: Double
+    let height: Double
+  }
+  let raw: [RawInfo] = ws.map { w in
+    let size = axWindowSize(w)
+    return RawInfo(
+      element: w,
+      title: ax(w, "AXTitle") as? String ?? "",
+      id: w.id,
+      subrole: ax(w, kAXSubroleAttribute) as? String ?? "",
+      isSettings: isGeminiSettingsWindow(w),
+      width: Double(size?.width ?? 0),
+      height: Double(size?.height ?? 0)
+    )
+  }
+  let needLayoutCheck = raw.filter {
+    $0.id != "open-panel" && !$0.isSettings
+      && ($0.subrole.isEmpty || $0.subrole == kAXStandardWindowSubrole)
+  }.count > 1
+
+  let descriptors = raw.map { info in
+    let checkLayout =
+      needLayoutCheck || (info.width > 0 && info.width < 260) || (info.height > 0 && info.height < 200)
+    let isMain =
+      (info.id != "open-panel" && !info.isSettings && checkLayout)
+      ? isGeminiMainChatWindow(info.element) : false
+    return GeminiWindowDescriptor(
+      title: info.title,
+      identifier: info.id,
+      subrole: info.subrole,
+      isSettings: info.isSettings,
+      isMainChatLayout: isMain,
+      width: info.width,
+      height: info.height
+    )
+  }
+  return selectGeminiMainWindowIndices(descriptors).map { ws[$0] }
 }
 
 private func findGeminiSettingsWindow(_ app: AX, excluding knownMain: [AX] = []) -> AX? {

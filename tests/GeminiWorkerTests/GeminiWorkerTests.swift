@@ -2007,4 +2007,56 @@ final class GeminiWorkerTests: XCTestCase {
     let html = MCPAppUI.renderHTML(version: workerAppVersion)
     XCTAssertTrue(html.contains("awaiting_question"))
   }
+
+  func testGeminiMainWindowFilteringIgnoresTooltipsAndAuxiliarySettingsWindows() {
+    let mainWin = GeminiWindowDescriptor(
+      title: "Gemini", identifier: "", subrole: kAXStandardWindowSubrole,
+      isSettings: false, isMainChatLayout: true, width: 1920, height: 958)
+    let settingsTimedOut = GeminiWindowDescriptor(
+      title: "", identifier: "", subrole: kAXStandardWindowSubrole,
+      isSettings: false, isMainChatLayout: false, width: 700, height: 600)
+    let floatingTooltip = GeminiWindowDescriptor(
+      title: "", identifier: "", subrole: kAXFloatingWindowSubrole,
+      isSettings: false, isMainChatLayout: false, width: 108, height: 20)
+    let unlabeledTinyHover = GeminiWindowDescriptor(
+      title: "", identifier: "", subrole: "",
+      isSettings: false, isMainChatLayout: false, width: 108, height: 20)
+    let secondMainWin = GeminiWindowDescriptor(
+      title: "Gemini", identifier: "", subrole: kAXStandardWindowSubrole,
+      isSettings: false, isMainChatLayout: true, width: 1440, height: 900)
+    let openPanel = GeminiWindowDescriptor(
+      title: "Open", identifier: "open-panel", subrole: kAXDialogSubrole,
+      isSettings: false, isMainChatLayout: false, width: 820, height: 540)
+    let minimizedMain = GeminiWindowDescriptor(
+      title: "Gemini", identifier: "", subrole: kAXStandardWindowSubrole,
+      isSettings: false, isMainChatLayout: false, width: 1920, height: 958)
+    let recognizedSettings = GeminiWindowDescriptor(
+      title: "用量限额", identifier: "", subrole: kAXStandardWindowSubrole,
+      isSettings: true, isMainChatLayout: false, width: 700, height: 600)
+
+    // 1. Real main window + transient 108x20 tooltips + unrecognized/timed-out 700x600 Settings window -> 1 main window.
+    XCTAssertEqual(
+      selectGeminiMainWindowIndices([floatingTooltip, unlabeledTinyHover, settingsTimedOut, mainWin]),
+      [3])
+
+    // 2. Two real Gemini main chat windows must still return both (preserves need_one_gemini_window guard).
+    XCTAssertEqual(
+      selectGeminiMainWindowIndices([mainWin, settingsTimedOut, secondMainWin]),
+      [0, 2])
+
+    // 3. Single minimized main window + recognized Settings window -> keeps minimized main window so Screen reports dialog_or_minimized.
+    XCTAssertEqual(
+      selectGeminiMainWindowIndices([recognizedSettings, minimizedMain]),
+      [1])
+
+    // 4. open-panel is always preserved so Screen surfaces dialog_or_minimized instead of ignoring file pickers.
+    XCTAssertEqual(
+      selectGeminiMainWindowIndices([mainWin, openPanel]),
+      [0, 1])
+
+    // 5. New Settings tab titles are recognized directly.
+    XCTAssertTrue(isGeminiSettingsWindowDescriptor(title: "连接器", id: "", hasSettingsMarker: false))
+    XCTAssertTrue(isGeminiSettingsWindowDescriptor(title: "Connectors", id: "", hasSettingsMarker: false))
+    XCTAssertTrue(isGeminiSettingsWindowDescriptor(title: "Git", id: "", hasSettingsMarker: false))
+  }
 }
