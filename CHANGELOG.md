@@ -2,6 +2,14 @@
 
 All notable changes to **Gemini Worker MCP** are documented in this file.
 
+## [3.5.1] - 2026-12-17
+
+### Fixed
+- **Prevent false `need_one_gemini_window` blockers from transient tooltips, floating panels, and Settings sub-windows (`App/Desktop.swift`)**:
+  - Updated `geminiMainWindows` to filter out non-standard `AXSubrole` windows (such as `108×20` hover tooltip / popover windows) and tiny non-main auxiliary windows while always preserving `open-panel` dialogs.
+  - When multiple standard windows are present (e.g., an open Settings window on a newly added tab or during a transient high-concurrency AX timeout), disambiguate using Gemini's actual main conversation layout (`AXSplitGroup` with `sidebar_toggle` / `AXOutline`) so 1 real main window + 1 Settings/auxiliary window never falsely blocks active jobs, while ≥2 real main chat windows still properly report `need_one_gemini_window`.
+  - Expanded `geminiSettingsTitles` with additional Gemini Settings tab names (`Connectors`, `MCP`, `Git`, `Apps`, `Account`, `Privacy`, `Models`, and localized Chinese variants).
+
 ## [3.5.0] - 2026-12-17
 
 ### Added
