@@ -1528,7 +1528,8 @@ final class Monitor {
             if findRecentItems(in: conversation, watching: &ignored, readScripts: false).prompt != nil { return }
         }
         guard canSwitch(window), Sidebar.selectedID(in: window) == original else { return }
-        sidebarQueue.deferVisit(id, until: now + 90)
+        // Moderate retry backoff (15s instead of 90s) so transient switch races recover quickly.
+        sidebarQueue.deferVisit(id, until: now + 15)
         // AXPress can report invalidUIElement even on a successful sidebar switch.
         // Check the new selection rather than retrying the click.
         AXUIElementPerformAction(target, kAXPressAction as CFString)
@@ -1550,6 +1551,14 @@ final class Monitor {
             guard let currentID = Sidebar.selectedID(in: window) else { continue }
             if currentID == original { continue }
             guard currentID == id else { return }
+            if let split = Node(window).children.map(Node.init).filter({ $0.role == kAXGroupRole })
+                .flatMap(\.children).map(Node.init).first(where: { $0.role == kAXSplitGroupRole }),
+               let rightPane = split.children.last,
+               findInteractiveQuestionCard(in: rightPane) != nil {
+                // Interactive multiple-choice question cards are never auto-clicked; back off 45s.
+                sidebarQueue.deferVisit(id, until: now + 45)
+                return
+            }
             guard let conversation = findConversation(in: Node(window)) else { continue }
             if hasFailedTurn(conversation) {
                 sidebarQueue.deferVisit(id, until: .infinity)
@@ -1564,13 +1573,21 @@ final class Monitor {
                   let confirmed = prompt.recheck(text: reviewText) else { return }
             let result = pressReviewedPrompt(CommandReview(prompt: confirmed, command: reviewText))
             if case .pressed(_, dismissed: true) = result {
-                sidebarQueue.deferVisit(id, until: now + 6)
+                sidebarQueue.deferVisit(id, until: now + 5)
                 axLog.notice("Background approval card dismissed")
                 log(confirmed.kind == .permission
                     ? "已自动放行后台会话中的 Gemini 权限确认卡片。"
                     : "已自动放行后台会话中的 Gemini 命令确认卡片。")
                 Thread.sleep(forTimeInterval: 0.35)
                 _ = tryAutoApproveGeminiMCPConnectSheet(in: application)
+                // If additional red-flag conversations are still waiting, follow up quickly instead of waiting 12s.
+                if pending.contains(where: { $0 != id && !visible.contains($0) }) {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+                        guard let self, Self.backgroundEnabled else { return }
+                        self.sweepRequested = true
+                        self.scheduleScan()
+                    }
+                }
             }
             return
         }

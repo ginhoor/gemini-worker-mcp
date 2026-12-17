@@ -2,6 +2,15 @@
 
 All notable changes to **Gemini Worker MCP** are documented in this file.
 
+## [3.5.2] - 2026-12-17
+
+### Improved
+- **Red-flag preemption & deterministic top-to-bottom sequential sidebar polling (`App/Queue.swift`, `App/Desktop.swift`, `App/GeminiAX.swift`)**:
+  - `DesktopQueue.schedule()` now reads visible sidebar order and red-flag (`Needs attention` / `需要注意`) markers via `Screen.visibleSidebarSnapshot()` (O(1) over `AXVisibleRows`).
+  - Active jobs whose conversations display a red flag (excluding unanswered interactive multiple-choice question cards and bounded cooldowns) now **preempt regular polling immediately** in top-to-bottom sidebar order, eliminating long waits for permission approvals under high concurrency.
+  - Regular due jobs now poll in deterministic top-to-bottom cyclic sidebar order (followed by off-screen jobs before wrapping to row 0), eliminating erratic visual jumping while guaranteeing zero starvation even when Gemini dynamically reorders sidebar rows.
+  - Reduced `Monitor.visitPendingConversation()` transient miss backoff from `90s` to `15s` (backing off `45s` on unanswered question cards and `.infinity` only on failed turns) and added a `2.5s` follow-up sweep whenever multiple red-flag conversations are queued in the sidebar.
+
 ## [3.5.1] - 2026-12-17
 
 ### Fixed

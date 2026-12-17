@@ -2059,4 +2059,86 @@ final class GeminiWorkerTests: XCTestCase {
     XCTAssertTrue(isGeminiSettingsWindowDescriptor(title: "Connectors", id: "", hasSettingsMarker: false))
     XCTAssertTrue(isGeminiSettingsWindowDescriptor(title: "Git", id: "", hasSettingsMarker: false))
   }
+
+  func testSequentialSidebarPollingAndRedFlagPreemption() throws {
+    let sidebar = ["conv-a", "conv-b", "conv-c"]
+    let now = 100.0
+    // Jobs stored in DB order different from sidebar order, plus one off-screen job (conv-off).
+    let baseCandidates = [
+      ActivePollCandidate(
+        jobID: "job-c", conversationID: "conv-c", nextPollAt: 90, lastPolledAt: 0,
+        attentionCooldownUntil: 0, awaitingQuestion: false),
+      ActivePollCandidate(
+        jobID: "job-off", conversationID: "conv-off", nextPollAt: 90, lastPolledAt: 0,
+        attentionCooldownUntil: 0, awaitingQuestion: false),
+      ActivePollCandidate(
+        jobID: "job-a", conversationID: "conv-a", nextPollAt: 90, lastPolledAt: 0,
+        attentionCooldownUntil: 0, awaitingQuestion: false),
+      ActivePollCandidate(
+        jobID: "job-b", conversationID: "conv-b", nextPollAt: 90, lastPolledAt: 0,
+        attentionCooldownUntil: 0, awaitingQuestion: false),
+    ]
+
+    // 1. Sequential cyclic sweep visits visible sidebar top-to-bottom (a -> b -> c), then off-screen (off), then wraps to a.
+    var cursor = -1
+    var visited: [String] = []
+    for _ in 0..<5 {
+      let pick = try XCTUnwrap(
+        selectNextPollJob(
+          candidates: baseCandidates,
+          now: now,
+          sidebarOrder: sidebar,
+          attentionConversations: [],
+          lastCursorIndex: cursor
+        ))
+      XCTAssertFalse(pick.isAttentionPreemption)
+      visited.append(pick.jobID)
+      cursor = try XCTUnwrap(pick.nextCursorIndex)
+    }
+    XCTAssertEqual(visited, ["job-a", "job-b", "job-c", "job-off", "job-a"])
+
+    // 2. Red-flag conversation preempts immediately even before its normal nextPollAt, without corrupting cursor.
+    let notYetDueWithFlag = [
+      ActivePollCandidate(
+        jobID: "job-a", conversationID: "conv-a", nextPollAt: 90, lastPolledAt: 80,
+        attentionCooldownUntil: 0, awaitingQuestion: false),
+      ActivePollCandidate(
+        jobID: "job-c", conversationID: "conv-c", nextPollAt: 110, lastPolledAt: 98,
+        attentionCooldownUntil: 0, awaitingQuestion: false),
+    ]
+    let urgentPick = try XCTUnwrap(
+      selectNextPollJob(
+        candidates: notYetDueWithFlag,
+        now: now,
+        sidebarOrder: sidebar,
+        attentionConversations: ["conv-c"],
+        lastCursorIndex: 0
+      ))
+    XCTAssertEqual(urgentPick.jobID, "job-c")
+    XCTAssertTrue(urgentPick.isAttentionPreemption)
+    XCTAssertNil(urgentPick.nextCursorIndex)
+
+    // 3. Red-flag conversation that is awaiting_question or in attentionCooldown does NOT preempt or starve others.
+    let cooledOrQuestion = [
+      ActivePollCandidate(
+        jobID: "job-a", conversationID: "conv-a", nextPollAt: 90, lastPolledAt: 80,
+        attentionCooldownUntil: 0, awaitingQuestion: false),
+      ActivePollCandidate(
+        jobID: "job-b", conversationID: "conv-b", nextPollAt: 110, lastPolledAt: 98,
+        attentionCooldownUntil: 115, awaitingQuestion: false),
+      ActivePollCandidate(
+        jobID: "job-c", conversationID: "conv-c", nextPollAt: 110, lastPolledAt: 98,
+        attentionCooldownUntil: 0, awaitingQuestion: true),
+    ]
+    let fallbackPick = try XCTUnwrap(
+      selectNextPollJob(
+        candidates: cooledOrQuestion,
+        now: now,
+        sidebarOrder: sidebar,
+        attentionConversations: ["conv-b", "conv-c"],
+        lastCursorIndex: -1
+      ))
+    XCTAssertEqual(fallbackPick.jobID, "job-a")
+    XCTAssertFalse(fallbackPick.isAttentionPreemption)
+  }
 }
