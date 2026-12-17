@@ -34,7 +34,7 @@ If you subscribe to **Antigravity** / **Gemini** and spend most of your coding t
 
 ## Key Features
 
-- **Single Native macOS App (Zero Python / Zero External Runtime)**: The menu-bar queue scheduler, Accessibility runner, CLI, and standard 10-tool **stdio MCP Server** (`health_check`, `submit`, `followup`, `status`, `result_by_id`, `recover_answer`, `cancel_job`, `clear_blocker`, `usage_limits`, `list_jobs`, complete with MCP Tool Annotations, `notifications/cancelled`, `client_action` guidance, and a built-in **SEP-1865 MCP App live side panel** at `ui://gemini-worker/panel.html`) all live inside `/Applications/Gemini Worker.app`.
+- **Single Native macOS App (Zero Python / Zero External Runtime)**: The menu-bar queue scheduler, Accessibility runner, CLI, and standard 11-tool **stdio MCP Server** (`health_check`, `submit`, `generate_image`, `followup`, `status`, `result_by_id`, `recover_answer`, `cancel_job`, `clear_blocker`, `usage_limits`, `list_jobs`, complete with MCP Tool Annotations, `notifications/cancelled`, `client_action` guidance, and a built-in **SEP-1865 MCP App live side panel** at `ui://gemini-worker/panel.html`) all live inside `/Applications/Gemini Worker.app`.
 - **Quota-Saving `flash_lite` / `haiku` Relay Plugin & Native Hook**: Ships a strict-validated Antigravity plugin ([extensions/antigravity/](extensions/antigravity/README.md)) and Claude Code installer (`gemini-worker install-plugin`) backed by the native compiled `GeminiWorker relay-hook` (`PreInvocation` / `UserPromptSubmit`), isolating MCP polling in ~2K lightweight subagents and reusing idle `subagent_id` + `last_job_id` across turns.
 - **Optional Tailscale-Hardened Remote HTTP MCP (Off by Default)**: Run `gemini-worker mcp-http` to access your Mac's Gemini Worker securely from Linux/Windows machines over `tailscale serve` (recommended private tailnet) or `funnel`, guarded by 192-bit hidden path prefix, HMAC-SHA256 short-lived tokens (`gwt1.`, CIDR + `readonly` scope + JTI revocation), Fail2Ban, Origin isolation, session-token binding, and idle auto-shutdown. See [docs/CONTRACTS_AND_LIMITS.md](docs/CONTRACTS_AND_LIMITS.md).
 - **Bilingual i18n (`en` / `zh-Hans`) & Dynamic Custom Models**: Native UI, status hints, usage summaries, and Task `projectPrompt` context adapt automatically to English or Chinese (or follow explicit `"language": "auto" | "en" | "zh"`). Configure future or renamed Gemini models via `custom_models` in Settings or `settings.json` without rebuilding.
@@ -47,6 +47,23 @@ If you subscribe to **Antigravity** / **Gemini** and spend most of your coding t
 - **Idle Memory Guard & Low-Overhead AX**: Coalesced Accessibility scanning, progressive row walks, adaptive multi-track polling, and optional automatic graceful restart of bloated `Gemini.app` instances (default 3 GB threshold, idle & background only) with automatic reconnect.
 - **SQLite WAL Queue & Configurable Retention**: Uses SQLite WAL mode for smooth multi-process MCP concurrency, and auto-prunes terminal history (`done` / `error` / `canceled`) every 6 hours while idle (default **30 days / 1000 jobs**, configurable or manually triggerable under *Settings → Background*, plus `history` / `prune` CLI commands; active and `unconfirmed` jobs are never auto-deleted).
 - **Native macOS Menu-Bar App & SwiftUI Settings**: Configure models, adjustable concurrency limit (`1–50`), fixed home directory, folder aliases, and optional approval rules (with portions of the macOS Accessibility & approval implementation adapted from MIT-licensed [`vorojar/gemini-ax`](https://github.com/vorojar/gemini-ax)).
+
+## Generate and retrieve images
+
+Call `generate_image` with `{"prompt":"A paper lighthouse in morning mist","aspect_ratio":"1:1","request_id":"beacon-01"}`. Use a unique request ID and arm the returned `watch_command` immediately. The requested ratio is a prompt hint. Gemini determines the actual size.
+
+After completion, call `result_by_id` with `{"job_id":"<returned job_id>","image_mode":"preview"}`. Chat, Task and follow-up replies also collect generated images automatically. For older jobs or incomplete captures use `recover_answer` on the original turn without resending the prompt.
+
+| Mode | Result and recovery behavior |
+| --- | --- |
+| `file` (default) | JSON text includes `images` with worker-local PNG paths, dimensions, sizes and SHA-256. CLI result and recovery use this form. |
+| `preview` | Adds MCP image blocks with a maximum long edge of 768 pixels. |
+| `inline` | Adds full-resolution PNG blocks for clients without filesystem access. Above 24 MiB combined, use preview or file mode. |
+| `none` | Omits image metadata and blocks. Collection and retention are unchanged. |
+
+Check `images` and `image_error` even on completed jobs. The first block remains JSON text with `answer`, which can be empty for an image-only reply. Collection uses the system clipboard and the Chinese or English **Copy image** menu. It depends on the desktop UI and model availability.
+
+Cache files under `images/<job_id>/` expire with job history. Local stdio callers can set `output_dir` on `generate_image` to an existing absolute or home-relative directory for a separate, non-overwriting PNG copy. Check `export_path` for the persistent copy. The directory stays local and applies only to the initial generation. The only supported `format` is `png`.
 
 ## Screenshots & Preview
 

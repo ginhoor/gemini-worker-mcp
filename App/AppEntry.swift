@@ -100,7 +100,9 @@ private func runLightweightSelfCheck() throws {
   let server = MCPServer(client: WorkerClient(dataDir: dir, configURL: cfg, allowLaunch: false))
   let listResp = server.handleRequest(id: 1, method: "tools/list", params: [:])
   let tools = (listResp["result"] as? [String: Any])?["tools"] as? [[String: Any]] ?? []
-  try require(tools.count == 10, "expected_10_mcp_tools")
+  try require(
+    tools.count == 11 && tools.contains { $0["name"] as? String == "generate_image" },
+    "expected_11_mcp_tools_including_generate_image")
   let resResp = server.handleRequest(id: 2, method: "resources/list", params: [:])
   let resources = (resResp["result"] as? [String: Any])?["resources"] as? [[String: Any]] ?? []
   try require(

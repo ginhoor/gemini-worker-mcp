@@ -98,6 +98,13 @@ Every `status`, `result_by_id`, `submit`, `followup`, and `cancel` response incl
 
 ---
 
+### Generated image delivery
+
+- The runner serializes clipboard operations on the desktop queue. Image capture targets generated cards within the matched reply and uses its contextual menu. A second clipboard write or concurrent input can interrupt capture. Retry with `recover_answer` on the original job. Recovery waits up to 120 seconds.
+- Per reply, capture up to 8 images with a 64 MiB combined PNG budget. Input limits per card are 64 MiB, 8,192 pixels per edge and 24 megapixels. The cache uses per-job directories and SHA-256 filenames. SQLite stores only metadata in the nullable `jobs.image_manifest` column. Older rows remain readable.
+- `done` means the turn finished. Inspect `image_error` for partial results, including `image_not_found` on dedicated generation jobs, `image_clipboard_busy`, `image_copy_timed_out` and `image_export_failed`. Existing text remains available. A failed recapture retains previously collected images.
+- `result_by_id` and `recover_answer` support `image_mode` of `file` (default), `preview`, `inline` or `none`. The two binary modes append standard PNG image blocks within a combined 24 MiB budget before Base64. File paths are local to the Mac. Only local stdio `generate_image` can request a separate export to an existing directory. Exported copies survive history pruning.
+
 ## 4. Security & Remote MCP Contract
 
 ### 4.1 Local-Only Default Invariant

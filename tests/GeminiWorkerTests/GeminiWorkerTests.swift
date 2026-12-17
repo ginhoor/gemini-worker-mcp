@@ -547,14 +547,14 @@ final class GeminiWorkerTests: XCTestCase {
     let initResult = initResp["result"] as? [String: Any]
     XCTAssertEqual(initResult?["protocolVersion"] as? String, "2025-11-25")
 
-    // Verify all 10 tools & MCP Tool Annotations.
+    // Verify all 11 tools & MCP Tool Annotations.
     let listResp = server.handleRequest(id: 2, method: "tools/list", params: [:])
     let tools = (listResp["result"] as? [String: Any])?["tools"] as? [[String: Any]] ?? []
     let names = Set(tools.compactMap { $0["name"] as? String })
     XCTAssertEqual(
       names,
       Set([
-        "health_check", "submit", "followup", "status", "result_by_id",
+        "health_check", "submit", "generate_image", "followup", "status", "result_by_id",
         "recover_answer", "cancel_job", "clear_blocker", "usage_limits", "list_jobs",
       ]))
     for tool in tools {

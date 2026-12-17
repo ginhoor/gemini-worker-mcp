@@ -27,7 +27,7 @@
 很多购买了 **Antigravity** 或 **Gemini** 订阅额度的开发者，平时主力写代码在 **Codex**、**Claude Code**、**Antigravity (AGY)**、**Cursor** 或 **DSH** 里，结果账上自带的 **Gemini macOS 桌面客户端额度（5 小时限额 + 每周限额）长期吃灰、根本跑不完**。
 
 **Gemini Worker MCP** 就是为了把这份额度彻底打通、真正跑满：
-让你的主 Coding Agent 通过标准 MCP 工具，把调研、架构设计、代码审计、多模块并行编码等任务直接派给本机官方 Gemini macOS 客户端，后台并发执行、自动回收无损 Markdown 结果，再交回主 Agent 验收、构建和提交。
+让你的主 Coding Agent 通过标准 MCP 工具，把调研、架构设计、代码审计、多模块并行编码等任务直接派给本机官方 Gemini macOS 客户端，后台并发执行、自动回收 Markdown 和生成的图片，再交回主 Agent 验收、构建和提交。
 
 ### 为什么只做 macOS 客户端 + 辅助功能（Accessibility）？
 
@@ -39,7 +39,7 @@
 
 ## 核心特性
 
-- **纯原生单 App，零 Python / 零依赖**：菜单栏队列调度器、辅助功能执行器、CLI 命令行与标准 **stdio MCP Server**（`health_check`、`submit`、`followup`、`status`、`result_by_id`、`recover_answer`、`cancel_job`、`clear_blocker`、`usage_limits`、`list_jobs` 共 10 个工具，完整支持 MCP Tool Annotations 与 `notifications/cancelled` 取消）全部集成在单个 `Gemini Worker.app` 二进制内；拖进 `/Applications` 即可接入 **Codex、Antigravity (AGY)、Claude Code、Cursor、Windsurf、Zed、OpenCode、DSH** 及任意 stdio MCP 客户端。
+- **纯原生单 App，零 Python / 零依赖**：菜单栏队列调度器、辅助功能执行器、CLI 命令行与标准 **stdio MCP Server**（`health_check`、`submit`、`generate_image`、`followup`、`status`、`result_by_id`、`recover_answer`、`cancel_job`、`clear_blocker`、`usage_limits`、`list_jobs` 共 11 个工具，完整支持 MCP Tool Annotations 与 `notifications/cancelled` 取消）全部集成在单个 `Gemini Worker.app` 二进制内；拖进 `/Applications` 即可接入 **Codex、Antigravity (AGY)、Claude Code、Cursor、Windsurf、Zed、OpenCode、DSH** 及任意 stdio MCP 客户端。
 - **中英双语界面与智能语言上下文**：原生菜单栏、设置界面、状态提示与 Task `projectPrompt` 上下文均支持中文 / English 自适应（默认 `language: "auto"` 按系统语言及提问语言匹配，也可在设置中手动切换），不再向英文仓库任务强行拼接中文前缀。
 - **自定义模型与多语言 AX 容错**：内置 `hydrogen` / `neon` / `carbon`（Chat 支持 `auto`），同时支持在「设置 → 模型与任务」或 `settings.json` 的 `custom_models` 填入未来新增或重命名的模型关键词，无需重新编译。
 - **Chat / Task 双模式 + 固定主目录工作起点**：
@@ -47,6 +47,7 @@
   - `task`：关联本地目录读写代码；默认 `fixed_home` 关联用户主目录 `$HOME`，每次派单用 `project` 指定工作起点，既支持跨同级项目读取，又能隔离并发边界。
 - **单客户端多对话真并发（默认 5 路，可调 1–50 路）**：在原生设置界面支持**直接输入数字或上下步进调节** `max_running`（默认 `5`，最高可设为 `50`）。同一仓库内，只要为不同子任务传入**互不相交的已存在子目录**（例如 `src/vm`、`src/gfx`、`src/platform` 或独立 worktree），Worker 会并发打开多条 Gemini 会话同时推进；相同或父子重叠目录自动串行保护防写冲突，并在 `status` / `health_check` 明确回报 `wait_reason: "project_overlap"`。
 - **活跃内容指纹续期 + 无进展自动停止**：取消易误杀长任务的“总时长硬上限”。只要回复区持续有新输出或工具进展就自动续期（实测可稳定跑完 70–90 分钟复杂工程任务）；连续 `timeout` 秒（默认 600 秒 = 10 分钟）零新进展则自动校验并停止卡死任务，同时清理退回输入框的本任务草稿防止自锁。
+- **[生成和回收图片](#生成和回收图片)** 支持 Chat、Task 和追问中的生成图片。默认返回 PNG 路径，可按需附上标准 MCP 预览图或原尺寸图片。
 - **官方 `Copy response` 无损 Markdown 回收**：优先通过回复底部的官方「Copy response」按钮采集完整原始 Markdown（完整保留超长文本、代码块与表格），采集前自动快照并在读取后还原系统剪贴板（若期间用户复制了新内容则不覆盖）。
 - **额度自动监测（5h / 每周 / AI 点数）**：在 Gemini 独立设置窗常驻「用量限额」页，有任务时每 1 分钟、空闲时每 30 分钟原地点击工具栏「重新加载」刷新（不反复弹窗闪烁，也不干扰主窗口任务调度），菜单栏和 `usage_limits` 工具随时可查。
 - **零 Token 事件守望（`gemini-worker watch`）**：后台静默监听 SQLite 队列，等待期间消耗 **0 LLM Token**；任一在途任务完成、报错或遇持续 UI 阻塞即刻退出并输出紧凑 JSON，可直接配合宿主 Agent 的后台任务唤醒机制精准通知原会话，彻底告别高频定时轮询空转。
@@ -288,12 +289,13 @@ bash scripts/install-app.sh
 
 ## CLI 与 MCP 工具一览
 
-### MCP 工具（10 个，含 MCP Tool Annotations）
+### MCP 工具（11 个，含 MCP Tool Annotations）
 
 | 工具 | 作用 |
 | --- | --- |
 | `health_check` | 查看 Worker 状态、运行/排队数、并发上限、队列预览（含 `wait_reason` / `idle_s`）与最近额度摘要 |
 | `submit` | 提交 `chat` 或 `task` 任务，支持 `model`（含 `custom_models`）、`thinking`、`project`、`timeout`（无进展超时，默认 600s）、`request_id` 去重 |
+| `generate_image` | 在 Chat 中发起生图任务，返回 `job_id`。可指定宽高比提示和本机 PNG 导出目录 |
 | `followup` | 在已完成任务的同一 Gemini 会话内继续追问，继承原模型与目录上下文，返回新 `job_id` |
 | `status` | 轻量查询任务状态，不拉取正文；运行中返回 `idle_s`，排队中返回 `wait_reason` / `blocked_by_job_id` |
 | `result_by_id` | 回收结果（可等待 `0`–`45` 秒，支持 `notifications/cancelled` 立即取消）；遇到 UI 阻塞 2 秒内快速短路返回 `blocked_reason` |
@@ -302,6 +304,23 @@ bash scripts/install-app.sh
 | `clear_blocker` | 仅在用户明确确认后（`confirm_clear=True`）远程清空未发送草稿/附件/菜单或还原最小化 |
 | `usage_limits` | 读取 5 小时/每周限额与重置时间缓存（`refresh=True` 立即原地刷新） |
 | `list_jobs` | 只读列出最近任务历史与队列状态/错误统计（适合跨会话找回 `job_id`） |
+
+### 生成和回收图片
+
+1. 调用 `generate_image`，传入 `{"prompt":"一座纸雕灯塔，晨雾，暖色灯光","aspect_ratio":"1:1","request_id":"beacon-01"}`。每个新请求使用独立的 `request_id`。宽高比作为提示发送给 Gemini，实际尺寸见返回值。
+2. 立即运行返回的 `watch_command`。任务完成后调用 `result_by_id`，传入 `{"job_id":"<返回的 job_id>","image_mode":"preview"}`。
+3. 检查 `images` 和 `image_error`。第一块始终是原有 JSON 文本，含 `answer`。只有图片时正文可以为空。旧任务或图片未取全时，用 `recover_answer` 在原会话中补取，避免重发生图请求。
+
+| `image_mode` | `result_by_id` 和 `recover_answer` 的交付内容 |
+| --- | --- |
+| `file`（默认） | 返回 Worker 所在 Mac 的 PNG 路径、宽高、字节数和 SHA-256。CLI 的 `result` 和 `recover` 也使用这种方式 |
+| `preview` | 附加长边最多 768 像素的 MCP 图片块 |
+| `inline` | 附加原尺寸 PNG 图片块，适合远程客户端。图片总量超过 24 MiB 时保留文件信息并返回提示 |
+| `none` | 省略图片元数据和图片块，采集与历史保留规则不变 |
+
+普通 `submit` 和 `followup` 也会从已匹配的回复中自动采集图片。Worker 使用图片菜单的“复制图片”，临时占用系统剪贴板。采集期间若有其他复制操作，请检查 `image_error`。菜单识别覆盖中英文，取决于 Gemini 版本和模型是否支持生图。
+
+图片缓存在 Worker 数据目录下的 `images/<job_id>/`，随任务历史清理。要长期保留，在本机 stdio MCP 调用 `generate_image` 时可传已有目录 `output_dir`（绝对路径或 `~/`），另存 `gemini-<job_id>-<序号>.png`。返回的 `export_path` 指向独立副本。目录只供本机使用，不发送给 Gemini。补取和追问不会重复导出。当前 `format` 仅支持 `png`。
 
 ### CLI 常用命令
 

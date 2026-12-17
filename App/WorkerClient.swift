@@ -440,6 +440,25 @@ struct WorkerClient {
     return req
   }
 
+  func planImage(prompt: String, model: String?, aspectRatio: String?, outputDir: String?,
+    timeout: Int) throws -> [String: Any]
+  {
+    let description = try validatePrompt(prompt, timeout: timeout).prompt
+    var instruction = "Use Gemini's built-in image generation to create and display the requested image."
+    if let ratio = aspectRatio {
+      try require(ratio.range(of: #"^[1-9][0-9]{0,2}:[1-9][0-9]{0,2}\z"#, options: .regularExpression) != nil,
+        "Use an aspect_ratio such as 1:1 or 16:9.")
+      instruction += " Requested aspect ratio: \(ratio)."
+    }
+    instruction += " Include a short caption outside the image. If image generation is unavailable, say so."
+    var request = try plan(prompt: instruction + "\n\n" + description, model: model, timeout: timeout)
+    request["expectImage"] = true
+    if let outputDir {
+      request["imageOutputDirectory"] = try resolveDirectory(outputDir, aliases: [:])
+    }
+    return request
+  }
+
   // MARK: - Queue Telemetry & Preview
 
   private func decodeJSONDict(_ text: String) -> [String: Any] {
@@ -752,6 +771,14 @@ struct WorkerClient {
       out["restored"] = row.restored
       if includeAnswer {
         out["answer"] = row.answer ?? NSNull()
+        if let json = row.imageManifest {
+          let store = ReplyImageStore(dataDir: dataDir, jobID: row.id)
+          if let manifest = try? ImageManifest.decode(json) {
+            manifest.addMetadata(to: &out, store: store)
+          } else {
+            out["image_error"] = "invalid_image_manifest"
+          }
+        }
       }
     }
     let cancelRequested = Self.busyStates.contains(row.state) && isCancelRequested(row.id)
@@ -912,6 +939,9 @@ struct WorkerClient {
         throw Problem("Rephrase repeated prompts for unambiguous answer matching.")
       }
       var merged = old
+      // Export and image expectations apply to a single call, never inherit them on a followup.
+      merged.removeValue(forKey: "imageOutputDirectory")
+      merged.removeValue(forKey: "expectImage")
       merged["prompt"] = combinedPrompt
       merged["timeout"] = newTimeout
       merged["conversation"] = conv
@@ -1051,7 +1081,9 @@ struct WorkerClient {
       [.text(jobID), .double(Date().timeIntervalSince1970), .bool(allowSwitch)]
     )
     QueueNotify.postQueueChanged()
-    for _ in 0..<60 {
+    // Multi-image recovery may need to wait for several asynchronous clipboard writes.
+    let recoveryDeadline = now + 120
+    while now < recoveryDeadline {
       if isCancelled() { throw Problem("request_cancelled") }
       let row = try db.query("SELECT error FROM recovery WHERE id=?", [.text(jobID)]).first
       if row == nil {

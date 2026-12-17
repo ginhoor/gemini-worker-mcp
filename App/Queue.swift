@@ -577,12 +577,12 @@ final class DesktopQueue {
         stopIfStalled: stallCandidate,
         allowAutoApprove: true
       ) {
-      case .complete(let text):
+      case .complete(let reply):
         lastActivity.removeValue(forKey: id)
         lastActivityWall.removeValue(forKey: id)
         lastFingerprint.removeValue(forKey: id)
         awaitingApproval.removeValue(forKey: id)
-        try jobs.finish(id, "done", answer: text, onlyFromStates: ["running"])
+        try jobs.finishReply(id, reply, exportTo: r.imageOutputDirectory, from: ["running"])
       case .canceled:
         lastActivity.removeValue(forKey: id)
         lastActivityWall.removeValue(forKey: id)
@@ -782,7 +782,7 @@ final class DesktopQueue {
       let allowSwitch = (job["allow_switch"] ?? "1") != "0"
       let managedRunning = Set(active.compactMap { $0["conversation"] })
       guard
-        case .complete(let text) = try inspectTurn(
+        case .complete(let reply) = try inspectTurn(
           app,
           request(job),
           cid,
@@ -791,7 +791,7 @@ final class DesktopQueue {
           managedRunningConversations: managedRunning
         )
       else { throw Problem("no_complete_answer") }
-      try jobs.finish(id, "done", answer: text)
+      try jobs.finishReply(id, reply, from: ["done", "unconfirmed"])
       try jobs.exec("DELETE FROM recovery WHERE id=?", [.text(id)])
       QueueNotify.postQueueChanged()
     } catch {

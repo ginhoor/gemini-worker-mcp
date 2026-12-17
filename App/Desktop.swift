@@ -73,6 +73,8 @@ struct Request: Decodable {
   var previous: String?
   var timeout: Int?
   var cancelFile: String?
+  var expectImage: Bool?
+  var imageOutputDirectory: String?
 }
 func checkAX() throws -> AX {
   try require(AXIsProcessTrusted(), "accessibility_required")
@@ -741,7 +743,7 @@ private func isFollowingPromptRow(_ row: [AX]) -> Bool {
   return isPromptBoundaryRow(nodes)
 }
 
-private func onMain<T>(_ work: () -> T) -> T {
+func onMain<T>(_ work: () -> T) -> T {
   Thread.isMainThread ? work() : DispatchQueue.main.sync(execute: work)
 }
 
@@ -814,7 +816,10 @@ private func findCompletedAnswerRow(_ s: Screen, _ prompt: String, allowFollowin
     }
   }
   guard s.button("stop_button") == nil,
-    let row = tail.last(where: { $0.contains(where: { isResponseCopyButton(id: $0.id, label: $0.label) }) })
+    let row = tail.last(where: { nodes in
+      nodes.contains(where: { isResponseCopyButton(id: $0.id, label: $0.label) })
+        || !GeminiImageCapture.cards(in: nodes).isEmpty
+    })
   else { return nil }
   return row
 }
@@ -825,6 +830,7 @@ func answer(_ s: Screen, _ prompt: String, allowFollowingTurns: Bool = false) th
     return nil
   }
   let answerNodes = row.map { AnswerNode(role: $0.role, id: $0.id, label: $0.label, text: $0.text) }
+  if !GeminiImageCapture.cards(in: row).isEmpty { return extractAnswerText(from: answerNodes) ?? "" }
   guard let value = extractAnswerText(from: answerNodes) else {
     throw Problem("response_not_text")
   }
@@ -863,22 +869,36 @@ private func copyResponseViaButton(_ copyButton: AX) -> String? {
   return nil
 }
 
-// Prefer official "Copy response" button for full lossless Markdown; fall back to AX text extraction.
-func collectAnswer(_ s: Screen, _ prompt: String, allowFollowingTurns: Bool = false) throws -> String? {
-  guard let row = try findCompletedAnswerRow(s, prompt, allowFollowingTurns: allowFollowingTurns) else {
-    return nil
+// Collect Markdown and images independently. A completed image-only turn is valid.
+func collectAnswer(_ app: AX, _ s: Screen, _ prompt: String, allowFollowingTurns: Bool = false)
+  throws -> CollectedReply?
+{
+  guard let row = try findCompletedAnswerRow(s, prompt, allowFollowingTurns: allowFollowingTurns),
+    let root = row.first else { return nil }
+  let cards = GeminiImageCapture.cards(in: row)
+  let copy = row.last(where: { isResponseCopyButton(id: $0.id, label: $0.label) })
+  func fallbackText() -> String? {
+    let nodes = row.map { AnswerNode(role: $0.role, id: $0.id, label: $0.label, text: $0.text) }
+    return extractAnswerText(from: nodes)
   }
-  if let copyBtn = row.last(where: { isResponseCopyButton(id: $0.id, label: $0.label) }),
-    let copied = copyResponseViaButton(copyBtn),
-    !copied.isEmpty
-  {
-    return copied
+  if cards.isEmpty {
+    guard let text = copy.flatMap(copyResponseViaButton) ?? fallbackText() else {
+      throw Problem("response_not_text")
+    }
+    return CollectedReply(text: text)
   }
-  let answerNodes = row.map { AnswerNode(role: $0.role, id: $0.id, label: $0.label, text: $0.text) }
-  guard let value = extractAnswerText(from: answerNodes) else {
-    throw Problem("response_not_text")
+  let fallback = fallbackText()?.replacingOccurrences(of: "\u{fffc}", with: "")
+    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+  let copied = fallback.isEmpty ? nil : copy.flatMap(copyResponseViaButton)
+  var reply = CollectedReply(text: copied ?? fallback)
+  reply.text = reply.text.replacingOccurrences(of: "\u{fffc}", with: "")
+    .trimmingCharacters(in: .whitespacesAndNewlines)
+  GeminiImageCapture.collect(cards, root: root, into: &reply) {
+    guard let live = try? Screen(app), live.current == s.current, live.button("stop_button") == nil
+    else { return false }
+    return live.rows.contains { CFEqual($0, root) }
   }
-  return value
+  return reply
 }
 func canceled(_ r: Request) -> Bool {
   r.cancelFile.map { FileManager.default.fileExists(atPath: $0) } ?? false
@@ -1056,7 +1076,7 @@ enum Inspection {
   case waiting(fingerprint: UInt64?, hasStop: Bool, awaitingApproval: String? = nil)
   case canceled
   case stalledStopped
-  case complete(String)
+  case complete(CollectedReply)
 }
 
 /// Detect a pending inline Gemini approval/permission card (e.g., "Run command",
@@ -1925,12 +1945,15 @@ func inspectTurn(
   nap(0.45)
   let final = try Screen(app)
   guard final.current == cid,
-    let text = try collectAnswer(final, prompt, allowFollowingTurns: allowFollowingTurns)
+    var reply = try collectAnswer(app, final, prompt, allowFollowingTurns: allowFollowingTurns)
   else {
     return .waiting(fingerprint: fp, hasStop: false, awaitingApproval: pendingApproval)
   }
-  if isGeminiServerErrorReply(text) {
+  if isGeminiServerErrorReply(reply.text) {
     throw Problem("gemini_server_error")
   }
-  return .complete(text)
+  if r.expectImage == true && reply.images.isEmpty && reply.imageError == nil {
+    reply.imageError = "image_not_found"
+  }
+  return .complete(reply)
 }
