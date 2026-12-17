@@ -177,8 +177,9 @@ final class QueueStore {
     try exec(
       """
       CREATE TABLE IF NOT EXISTS maintenance (
-        id TEXT PRIMARY KEY, op TEXT, requested REAL, done REAL, result TEXT, error TEXT)
+        id TEXT PRIMARY KEY, op TEXT, requested REAL, done REAL, result TEXT, error TEXT, payload TEXT)
       """)
+    _ = try? exec("ALTER TABLE maintenance ADD COLUMN payload TEXT")
     _ = try? exec("PRAGMA user_version = 1")
   }
 

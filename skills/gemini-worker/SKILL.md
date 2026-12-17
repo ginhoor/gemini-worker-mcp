@@ -64,7 +64,8 @@ description: >-
    - **防死锁短路与远程授权清理**：若 `submit`、`watch` 或 `result_by_id` 返回了 `blocked_reason`（如 `draft_present` / `existing_attachment` / `busy_or_draft` / `menu_or_dialog_open` / `dialog_or_minimized` / `paused` 等），**立即停止等待**，向用户汇报 `job_id` 与具体的 `blocked_reason`：
      - **严禁未经用户同意自动清空**：先询问用户是否授权远程清空未发送草稿/残留附件/菜单（或一并取消排队任务）；
      - **仅当用户本轮明确确认后**，调用 `clear_blocker(confirm_clear=True, clear_draft=True, cancel_queued=...)`，清理后再继续等待原任务。
-   - **内嵌授权等待**：若 `status` / `result_by_id` 返回 `awaiting_approval: true`（或 `watch` 返回 `event: "approval_required"`，含 `approval_prompts`），说明 Gemini 正在等待用户点击内嵌命令/权限确认卡片（如目录访问、下载 Python 软件包等），立刻汇报给用户在 Gemini 中确认（或在设置中开启「全部自动允许」），确认后再继续 `watch`。
+   - **内嵌授权等待**：若 `status` / `result_by_id` 返回 `awaiting_approval: true`（且非 `awaiting_question`，或 `watch` 返回 `event: "approval_required"`，含 `approval_prompts`），说明 Gemini 正在等待用户点击内嵌命令/权限/扩展确认卡片（如目录访问、下载 Python 软件包、扩展「继续」、工具「始终允许」等），立刻汇报给用户在 Gemini 中确认（或在设置中开启「全部自动允许」自动放行），确认后再继续 `watch`。
+   - **交互式多选提问卡片**：若 `status` / `result_by_id` 返回 `awaiting_question: true`（或 `watch` 返回 `event: "question_required"`，含 `questions` 与选项列表），说明 Gemini 弹出了底部多选/自定义回答提问卡片（不会阻塞其他并发任务，也绝不会自动盲选）。主控 Agent 可直接判断选项并调用 `answer_question(job_id=..., choice=<1..N>)` 或 `answer_question(job_id=..., text=...)`（或 `dismiss=true`）远程代答，无需重发 `submit`；如涉及需人类拍板的业务取舍则先问用户，提交后再继续 `watch`。
    - 若 `queued` 任务返回 `wait_reason: "project_overlap"`，说明与在途/更早任务目录相同或父子重叠而被串行保护，并非桌面端单路限制。
    - 若返回 `state == "error"` 且 `error == "gemini_server_error"` 或 `stalled_timeout`，先核对工作区状态后再决定是否重派。
 3. **同会话追问 `followup`**：

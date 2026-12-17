@@ -238,8 +238,8 @@ final class DesktopQueue {
   private var lastActivity = [String: Double]()
   private var lastActivityWall = [String: Double]()
   private var lastFingerprint = [String: UInt64]()
-  private var awaitingApproval = [String: String]()
-  private var lastAwaitingApproval = [String: String]()
+  private var awaitingInput = [String: PendingUserInput]()
+  private var lastAwaitingInput = [String: PendingUserInput]()
   private var lastProbe = -100.0
   private var lastUsageRefresh = -1e9
   private var lastUsageAttempt = -1e9
@@ -304,7 +304,7 @@ final class DesktopQueue {
         "SELECT j.id,j.state,j.request,j.conversation,r.allow_switch FROM recovery r JOIN jobs j ON j.id=r.id WHERE r.error IS NULL AND j.state IN ('unconfirmed','done') LIMIT 1"
       ).first
       let maint = try jobs.queryRecords(
-        "SELECT id,op FROM maintenance WHERE done IS NULL ORDER BY requested LIMIT 1"
+        "SELECT id,op,payload FROM maintenance WHERE done IS NULL ORDER BY requested LIMIT 1"
       ).first
       snap.running = active.count
       snap.waiting = waiting.count
@@ -439,11 +439,11 @@ final class DesktopQueue {
   ) {
     let stateChanged =
       snap.state != snapshot.state || snap.running != snapshot.running
-      || snap.waiting != snapshot.waiting || awaitingApproval != lastAwaitingApproval
+      || snap.waiting != snapshot.waiting || awaitingInput != lastAwaitingInput
     var info = baseInfo
     snapshot = snap
     lastStatus = info
-    lastAwaitingApproval = awaitingApproval
+    lastAwaitingInput = awaitingInput
     info["state"] = snap.state
     info["running"] = snap.running
     info["queued"] = snap.waiting
@@ -452,6 +452,7 @@ final class DesktopQueue {
     info["version"] = resolvedAppVersion
     var activeTelemetry = [String: [String: Any]]()
     var awaitingIDs: [String] = []
+    var awaitingQuestionIDs: [String] = []
     for job in active {
       guard let id = job["id"] else { continue }
       let activityUptime = lastActivity[id] ?? now
@@ -462,10 +463,18 @@ final class DesktopQueue {
         "idle_s": idleSec,
         "last_activity_at": wallTs,
       ]
-      if let approvalPrompt = awaitingApproval[id] {
+      if let pending = awaitingInput[id] {
         entry["awaiting_approval"] = true
-        entry["approval_prompt"] = approvalPrompt
+        entry["awaiting_input_kind"] = pending.kind.rawValue
+        entry["approval_prompt"] = pending.prompt
         awaitingIDs.append(id)
+        if pending.kind == .question {
+          entry["awaiting_question"] = true
+          if let q = pending.question { entry["question"] = q }
+          entry["question_options"] = pending.options
+          entry["question_allows_custom_answer"] = pending.allowsCustomAnswer
+          awaitingQuestionIDs.append(id)
+        }
       }
       activeTelemetry[id] = entry
     }
@@ -474,6 +483,9 @@ final class DesktopQueue {
     }
     if !awaitingIDs.isEmpty {
       info["awaiting_approval_jobs"] = awaitingIDs.sorted()
+    }
+    if !awaitingQuestionIDs.isEmpty {
+      info["awaiting_question_jobs"] = awaitingQuestionIDs.sorted()
     }
     if let rssMB = geminiResidentMemoryMB() {
       info["gemini_rss_mb"] = rssMB
@@ -527,7 +539,7 @@ final class DesktopQueue {
     lastActivity = lastActivity.filter { activeIDs.contains($0.key) }
     lastActivityWall = lastActivityWall.filter { activeIDs.contains($0.key) }
     lastFingerprint = lastFingerprint.filter { activeIDs.contains($0.key) }
-    awaitingApproval = awaitingApproval.filter { activeIDs.contains($0.key) }
+    awaitingInput = awaitingInput.filter { activeIDs.contains($0.key) }
     let running = try active.map { try request($0) }
     let managedRunning = Set(active.compactMap { $0["conversation"] })
     let hasStop = screen.button("stop_button") != nil
@@ -581,25 +593,25 @@ final class DesktopQueue {
         lastActivity.removeValue(forKey: id)
         lastActivityWall.removeValue(forKey: id)
         lastFingerprint.removeValue(forKey: id)
-        awaitingApproval.removeValue(forKey: id)
+        awaitingInput.removeValue(forKey: id)
         try jobs.finishReply(id, reply, exportTo: r.imageOutputDirectory, from: ["running"])
       case .canceled:
         lastActivity.removeValue(forKey: id)
         lastActivityWall.removeValue(forKey: id)
         lastFingerprint.removeValue(forKey: id)
-        awaitingApproval.removeValue(forKey: id)
+        awaitingInput.removeValue(forKey: id)
         try jobs.finish(id, "canceled", onlyFromStates: ["running"])
       case .stalledStopped:
         lastActivity.removeValue(forKey: id)
         lastActivityWall.removeValue(forKey: id)
         lastFingerprint.removeValue(forKey: id)
-        awaitingApproval.removeValue(forKey: id)
+        awaitingInput.removeValue(forKey: id)
         try jobs.finish(id, "error", error: "stalled_timeout", onlyFromStates: ["running"])
-      case .waiting(let fp, _, let pendingApproval):
-        if let pendingApproval {
-          awaitingApproval[id] = pendingApproval
+      case .waiting(let fp, _, let pendingInput):
+        if let pendingInput {
+          awaitingInput[id] = pendingInput
         } else {
-          awaitingApproval.removeValue(forKey: id)
+          awaitingInput.removeValue(forKey: id)
         }
         if let fp, lastFingerprint[id] != fp {
           lastFingerprint[id] = fp
@@ -612,7 +624,7 @@ final class DesktopQueue {
         lastActivity.removeValue(forKey: id)
         lastActivityWall.removeValue(forKey: id)
         lastFingerprint.removeValue(forKey: id)
-        awaitingApproval.removeValue(forKey: id)
+        awaitingInput.removeValue(forKey: id)
         try jobs.finish(id, "error", error: e.message, onlyFromStates: ["running"])
       } else if [
         "conversation_modified",
@@ -625,7 +637,7 @@ final class DesktopQueue {
         lastActivity.removeValue(forKey: id)
         lastActivityWall.removeValue(forKey: id)
         lastFingerprint.removeValue(forKey: id)
-        awaitingApproval.removeValue(forKey: id)
+        awaitingInput.removeValue(forKey: id)
         try jobs.finish(id, "unconfirmed", error: e.message, onlyFromStates: ["running"])
       } else {
         throw e
@@ -756,6 +768,59 @@ final class DesktopQueue {
         let usage = try readUsageLimits(app, mode: "manual", intervalSeconds: interval)
         try persistUsage(usage)
         let payload = String(decoding: try JSONEncoder().encode(usage), as: UTF8.self)
+        try jobs.exec(
+          "UPDATE maintenance SET done=?,result=?,error=NULL WHERE id=?",
+          [.double(Date().timeIntervalSince1970), .text(payload), .text(id)])
+        QueueNotify.postQueueChanged()
+      } else if op == "answer_question" {
+        guard let rawPayload = item["payload"],
+          let payloadData = rawPayload.data(using: .utf8),
+          let reqObj = try? JSONSerialization.jsonObject(with: payloadData) as? [String: Any],
+          let targetJobID = reqObj["job_id"] as? String, !targetJobID.isEmpty
+        else {
+          throw Problem("invalid_answer_question_payload")
+        }
+        guard let targetRow = try jobs.queryRecords(
+          "SELECT state,conversation FROM jobs WHERE id=?", [.text(targetJobID)]
+        ).first else {
+          throw Problem("job_not_found")
+        }
+        guard targetRow["state"] == "running",
+          let cid = targetRow["conversation"], !cid.isEmpty
+        else {
+          throw Problem("job_not_running")
+        }
+        let choice = reqObj["choice"] as? Int
+        let text = reqObj["text"] as? String
+        let dismiss = (reqObj["dismiss"] as? Bool) == true
+        let managedRunning = Set(active.compactMap { $0["conversation"] })
+        let report = try answerInteractiveQuestionCard(
+          app,
+          jobID: targetJobID,
+          cid: cid,
+          choice: choice,
+          text: text,
+          dismiss: dismiss,
+          managedRunningConversations: managedRunning
+        )
+        if let nextQ = report.next_question {
+          awaitingInput[targetJobID] = .question(
+            nextQ, options: report.next_options ?? [], allowsCustomAnswer: true)
+        } else {
+          awaitingInput.removeValue(forKey: targetJobID)
+        }
+        lastActivity[targetJobID] = now
+        lastActivityWall[targetJobID] = Date().timeIntervalSince1970
+        lastFingerprint.removeValue(forKey: targetJobID)
+        nextPoll[targetJobID] = now + 1.5
+        let postSnap = WorkerStatus(
+          state: paused ? "paused" : (active.isEmpty ? "ready" : "busy"),
+          running: active.count,
+          waiting: waiting.count,
+          limit: limit ?? 1
+        )
+        writeReadySnapshot(snap: postSnap, baseInfo: lastStatus, active: active)
+        let payload = String(decoding: try JSONEncoder().encode(report), as: UTF8.self)
         try jobs.exec(
           "UPDATE maintenance SET done=?,result=?,error=NULL WHERE id=?",
           [.double(Date().timeIntervalSince1970), .text(payload), .text(id)])

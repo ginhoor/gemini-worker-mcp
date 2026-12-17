@@ -30,6 +30,7 @@ EXPECTED_TOOLS = {
     "result_by_id",
     "recover_answer",
     "cancel_job",
+    "answer_question",
     "clear_blocker",
     "usage_limits",
     "list_jobs",

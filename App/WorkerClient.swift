@@ -76,6 +76,11 @@ struct WorkerClient {
         "Gemini 输入框尚未就绪，请检查窗口是否完整展开、元素可见可点。",
         "Gemini composer is not ready. Ensure the main window is fully unfolded and visible.",
         lang: lang)
+    case "question_card_pending":
+      return L(
+        "当前 Gemini 会话正停留在交互式提问卡片，请先调用 answer_question 回答或关闭该卡片。",
+        "This Gemini conversation is waiting on an interactive question card. Respond using answer_question (or dismiss it) first.",
+        lang: lang)
     case "ambiguous_selection":
       return L(
         "Gemini 侧边栏会话选中状态异常，请点击单个会话或新对话。",
@@ -331,14 +336,14 @@ struct WorkerClient {
         + "以此为工作起点，按项目目录解析相对路径，先遵循适用的 AGENTS.md。"
         + "关联目录是服务用户主目录或指定父目录，项目目录不缩小关联范围。"
         + "按本次派单范围访问相关项目，访问其他项目时遵循其适用规则。"
-        + "如需额外系统权限，请说明待办并交回派单方。\n\n"
+        + "如需额外系统权限，或遇到路径/分支/范围需要确认，请勿弹出交互式提问卡片，直接以纯文本说明现状与可选方案并交回派单方。\n\n"
     } else {
       context =
         "Current project directory: \(quotedProject). "
         + "Use this as your working starting point, resolve relative paths from it, and follow any applicable AGENTS.md first. "
         + "The attached folder is the user's home or specified parent directory and is not narrowed by the project directory. "
         + "Access related projects as needed for this task while following their rules. "
-        + "If additional macOS permissions are required, report them back to the caller.\n\n"
+        + "If additional macOS permissions are required or path/branch/scope choices need confirmation, do not open an interactive question card; reply in plain text with the status and options for the caller.\n\n"
     }
     guard context.count + prompt.count <= 24000 else {
       throw Problem("Shorten the prompt to fit the 24000 character limit with project context.")
@@ -500,8 +505,23 @@ struct WorkerClient {
       }
       if (entry["awaiting_approval"] as? Bool) == true {
         out["awaiting_approval"] = true
+        if let kind = entry["awaiting_input_kind"] as? String, !kind.isEmpty {
+          out["awaiting_input_kind"] = kind
+        }
         if let prompt = entry["approval_prompt"] as? String, !prompt.isEmpty {
           out["approval_prompt"] = prompt
+        }
+      }
+      if (entry["awaiting_question"] as? Bool) == true {
+        out["awaiting_question"] = true
+        if let q = entry["question"] as? String, !q.isEmpty {
+          out["question"] = q
+        }
+        if let opts = entry["question_options"] as? [String], !opts.isEmpty {
+          out["question_options"] = opts
+        }
+        if let allowsCustom = entry["question_allows_custom_answer"] as? Bool {
+          out["question_allows_custom_answer"] = allowsCustom
         }
       }
     }
@@ -630,7 +650,8 @@ struct WorkerClient {
     watchCommand: String?,
     cancelRequested: Bool = false,
     awaitingApproval: Bool = false,
-    approvalPrompt: String? = nil
+    approvalPrompt: String? = nil,
+    awaitingQuestion: Bool = false
   ) -> String? {
     if state == "unconfirmed" {
       return
@@ -654,6 +675,11 @@ struct WorkerClient {
       return
         "Stop waiting and report job_id + blocked_reason to the user. Call clear_blocker(confirm_clear=true) ONLY after explicit user confirmation."
     }
+    if awaitingQuestion {
+      let detail = approvalPrompt.map { " (\($0))" } ?? ""
+      return
+        "Gemini is waiting for an answer on an interactive question card\(detail). Respond via answer_question(job_id=..., choice=<1..N>) or answer_question(job_id=..., text=...) (or ask the user if human judgement is required), then continue watching with `\(watchRef)`."
+    }
     if awaitingApproval {
       let detail = approvalPrompt.map { " (\($0))" } ?? ""
       return
@@ -672,7 +698,8 @@ struct WorkerClient {
     error: String?,
     waitReason: String?,
     hasBlocker: Bool,
-    awaitingApproval: Bool = false
+    awaitingApproval: Bool = false,
+    awaitingQuestion: Bool = false
   ) -> String {
     switch state {
     case "done":
@@ -709,6 +736,9 @@ struct WorkerClient {
     case "running", "starting", "sending":
       if hasBlocker {
         return "ask_user_before_clear_blocker"
+      }
+      if awaitingQuestion {
+        return "answer_question_in_gemini"
       }
       if awaitingApproval {
         return "ask_user_to_approve_in_gemini"
@@ -786,13 +816,15 @@ struct WorkerClient {
       out["cancel_requested"] = true
     }
     let awaitingApproval = (out["awaiting_approval"] as? Bool) == true
+    let awaitingQuestion = (out["awaiting_question"] as? Bool) == true
     let approvalPrompt = out["approval_prompt"] as? String
     let action = Self.recommendedClientAction(
       state: row.state,
       error: row.error,
       waitReason: waitReason,
       hasBlocker: hasBlocker,
-      awaitingApproval: awaitingApproval
+      awaitingApproval: awaitingApproval,
+      awaitingQuestion: awaitingQuestion
     )
     out["client_action"] = action
     let watchCmd = Self.busyStates.contains(row.state) ? Self.watchCommand(for: [row.id]) : nil
@@ -807,7 +839,8 @@ struct WorkerClient {
       watchCommand: watchCmd,
       cancelRequested: cancelRequested,
       awaitingApproval: awaitingApproval,
-      approvalPrompt: approvalPrompt
+      approvalPrompt: approvalPrompt,
+      awaitingQuestion: awaitingQuestion
     ) {
       out["next_step"] = nextStep
     }
@@ -1221,33 +1254,50 @@ struct WorkerClient {
       }
 
       let approvalJobs = jobsView.filter {
-        ($0["state"] as? String) == "running" && ($0["awaiting_approval"] as? Bool) == true
+        ($0["state"] as? String) == "running"
+          && (($0["awaiting_approval"] as? Bool) == true || ($0["awaiting_question"] as? Bool) == true)
       }
       if !approvalJobs.isEmpty {
         if approvalSince == nil {
           approvalSince = nowMono
         } else if nowMono - (approvalSince ?? nowMono) >= blockerGrace {
           let triggeredIDs = approvalJobs.compactMap { $0["job_id"] as? String }
+          let questionJobs = approvalJobs.filter { ($0["awaiting_question"] as? Bool) == true }
+          let allQuestions = !questionJobs.isEmpty && questionJobs.count == approvalJobs.count
           var approvalPrompts: [String: String] = [:]
+          var questionsMap: [String: [String: Any]] = [:]
           for item in approvalJobs {
-            if let jid = item["job_id"] as? String,
-              let prompt = item["approval_prompt"] as? String, !prompt.isEmpty
-            {
+            guard let jid = item["job_id"] as? String else { continue }
+            if let prompt = item["approval_prompt"] as? String, !prompt.isEmpty {
               approvalPrompts[jid] = prompt
+            }
+            if (item["awaiting_question"] as? Bool) == true {
+              var qInfo: [String: Any] = [:]
+              if let q = item["question"] as? String { qInfo["question"] = q }
+              if let opts = item["question_options"] as? [String] { qInfo["options"] = opts }
+              if let allowsCustom = item["question_allows_custom_answer"] as? Bool {
+                qInfo["allows_custom_answer"] = allowsCustom
+              }
+              questionsMap[jid] = qInfo
             }
           }
           let watchRef = Self.watchCommand(for: ordered)
           var out: [String: Any] = [
-            "event": "approval_required",
+            "event": allQuestions ? "question_required" : "approval_required",
             "triggered_ids": triggeredIDs,
             "jobs": jobsView,
             "usage_summary": usageSummary,
-            "client_action": "ask_user_to_approve_in_gemini",
-            "next_step":
-              "Gemini is waiting for manual approval on an inline command/permission card. Ask the user to approve or deny it in Gemini.app (or enable Auto-allow in Gemini Worker Settings), then re-arm watch with `\(watchRef)`.",
+            "client_action": allQuestions
+              ? "answer_question_in_gemini" : "ask_user_to_approve_in_gemini",
+            "next_step": allQuestions
+              ? "Gemini is waiting for an answer on an interactive question card. Respond via answer_question(job_id=..., choice=<1..N>) or answer_question(job_id=..., text=...) (or ask the user if human judgement is required), then re-arm watch with `\(watchRef)`."
+              : "Gemini is waiting for manual approval on an inline command/permission card. Ask the user to approve or deny it in Gemini.app (or enable Auto-allow in Gemini Worker Settings), then re-arm watch with `\(watchRef)`.",
           ]
           if !approvalPrompts.isEmpty {
             out["approval_prompts"] = approvalPrompts
+          }
+          if !questionsMap.isEmpty {
+            out["questions"] = questionsMap
           }
           return out
         }
@@ -1343,6 +1393,7 @@ struct WorkerClient {
 
   private func runMaintenance(
     _ op: String,
+    payload: [String: Any]? = nil,
     timeoutSteps: Int = 75,
     isCancelled: () -> Bool = { false }
   ) throws -> [String: Any] {
@@ -1350,9 +1401,16 @@ struct WorkerClient {
     let reqID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     let db = try openStore()
     let waiter = QueueWakeupWaiter()
+    let payloadText: SQLValue
+    if let payload {
+      let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+      payloadText = .text(String(decoding: data, as: UTF8.self))
+    } else {
+      payloadText = .null
+    }
     try db.exec(
-      "INSERT INTO maintenance(id,op,requested) VALUES(?,?,?)",
-      [.text(reqID), .text(op), .double(Date().timeIntervalSince1970)]
+      "INSERT INTO maintenance(id,op,requested,payload) VALUES(?,?,?,?)",
+      [.text(reqID), .text(op), .double(Date().timeIntervalSince1970), payloadText]
     )
     touchFile(dataDir.appendingPathComponent("probe"))
     QueueNotify.postQueueChanged()
@@ -1374,6 +1432,54 @@ struct WorkerClient {
       waiter.wait(seconds: 0.2)
     }
     throw Problem("\(op)_timeout")
+  }
+
+  func answerQuestion(
+    jobID: String,
+    choice: Int? = nil,
+    text: String? = nil,
+    dismiss: Bool = false,
+    isCancelled: () -> Bool = { false }
+  ) throws -> [String: Any] {
+    let trimmedID = jobID.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedID.isEmpty else { throw Problem("job_id is required.") }
+    let trimmedText = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let actionCount =
+      (dismiss ? 1 : 0) + (choice != nil ? 1 : 0) + (trimmedText?.isEmpty == false ? 1 : 0)
+    guard actionCount == 1 else {
+      throw Problem("Provide exactly one of choice (1..N), non-empty text, or dismiss=true.")
+    }
+    if let choice {
+      guard choice >= 1 && choice <= 20 else {
+        throw Problem("choice must be between 1 and 20.")
+      }
+    }
+    if let trimmedText, trimmedText.count > 4000 {
+      throw Problem("text must be at most 4000 characters.")
+    }
+    let db = try openStore()
+    let job = try db.getJob(trimmedID)
+    guard job.state == "running", let conv = job.conversation, !conv.isEmpty else {
+      throw Problem("Only a running job with an active Gemini conversation can answer a question card.")
+    }
+    var payload: [String: Any] = ["job_id": trimmedID]
+    if let choice { payload["choice"] = choice }
+    if let trimmedText, !trimmedText.isEmpty { payload["text"] = trimmedText }
+    if dismiss { payload["dismiss"] = true }
+    var res = try runMaintenance(
+      "answer_question", payload: payload, timeoutSteps: 90, isCancelled: isCancelled)
+    let watchCmd = Self.watchCommand(for: [trimmedID])
+    res["watch_command"] = watchCmd
+    if let nextQ = res["next_question"] as? String, !nextQ.isEmpty {
+      res["client_action"] = "answer_question_in_gemini"
+      res["next_step"] =
+        "Gemini displayed a follow-up question (\(nextQ)). Call answer_question again, then continue watching with `\(watchCmd)`."
+    } else {
+      res["client_action"] = "watch_or_wait"
+      res["next_step"] =
+        "Answer submitted to Gemini. Continue watching with `\(watchCmd)` in a background shell until the job finishes."
+    }
+    return res
   }
 
   func usageLimits(refresh: Bool = false, isCancelled: () -> Bool = { false }) throws
@@ -2256,6 +2362,35 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
     let text = readStdinIfNeeded(promptArg)
     try printResult(
       try client.followup(jobID: jobID, prompt: text, timeout: timeout, requestID: requestID))
+    return 0
+  case "answer":
+    var jobID: String?
+    var choice: Int?
+    var textArg: String?
+    var dismiss = false
+    var i = 0
+    while i < rest.count {
+      let a = rest[i]
+      switch a {
+      case "--choice":
+        guard let v = Int(try nextValue(&i, a)) else { throw Problem("Invalid --choice") }
+        choice = v
+      case "--text":
+        textArg = try nextValue(&i, a)
+      case "--dismiss":
+        dismiss = true
+      default:
+        if a.hasPrefix("--") { throw Problem("Unknown option: \(a)") }
+        if jobID == nil { jobID = a } else { throw Problem("Unexpected argument: \(a)") }
+      }
+      i += 1
+    }
+    guard let jobID else {
+      throw Problem(
+        "Usage: GeminiWorker answer <job_id> (--choice <1..N> | --text TEXT | --dismiss)")
+    }
+    try printResult(
+      try client.answerQuestion(jobID: jobID, choice: choice, text: textArg, dismiss: dismiss))
     return 0
   default:
     return 64

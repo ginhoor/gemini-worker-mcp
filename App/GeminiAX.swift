@@ -5,8 +5,33 @@ import os
 let axLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? defaultBundleID, category: "Accessibility")
 
 let geminiBundleID = "com.google.GeminiMacOS"
-let allowButtonIDs: Set<String> = ["tab_stop_允许", "tab_stop_允許", "tab_stop_Allow", "tab_stop_許可"]
-let allowButtonLabels: Set<String> = ["允许", "允許", "allow", "許可"]
+let alwaysAllowButtonIDs: Set<String> = [
+    "tab_stop_始终允许", "tab_stop_始終允許", "tab_stop_总是允许", "tab_stop_總是允許",
+    "tab_stop_Always allow", "tab_stop_Always Allow", "tab_stop_常に許可",
+]
+let alwaysAllowButtonLabels: Set<String> = [
+    "始终允许", "始終允許", "总是允许", "總是允許", "一直允许", "永遠允許",
+    "always allow", "常に許可", "いつも許可",
+]
+let allowButtonIDs: Set<String> = [
+    "tab_stop_允许", "tab_stop_允許", "tab_stop_Allow", "tab_stop_許可",
+    "tab_stop_允许一次", "tab_stop_允許一次", "tab_stop_Allow once", "tab_stop_Allow Once",
+    "tab_stop_1回だけ許可", "tab_stop_今回のみ許可",
+]
+let allowButtonLabels: Set<String> = [
+    "允许", "允許", "allow", "許可",
+    "允许一次", "允許一次", "allow once", "1回だけ許可", "今回のみ許可", "一度だけ許可",
+    "允许此会话", "允許此會話", "本次会话允许", "本次會話允許", "仅本次允许", "僅本次允許",
+    "allow for this session", "allow this session", "allow for session",
+]
+let pairedConfirmButtonIDs: Set<String> = [
+    "tab_stop_继续", "tab_stop_繼續", "tab_stop_Continue", "tab_stop_続行", "tab_stop_続ける",
+    "tab_stop_连接", "tab_stop_連線", "tab_stop_Connect", "tab_stop_接続",
+]
+let pairedConfirmButtonLabels: Set<String> = [
+    "继续", "繼續", "continue", "続行", "続ける",
+    "连接", "連線", "connect", "接続",
+]
 private let commandDenyButtonIDs: Set<String> = ["tab_stop_拒绝", "tab_stop_拒絕", "tab_stop_Deny", "tab_stop_拒否"]
 private let commandDenyButtonLabels: Set<String> = ["拒绝", "拒絕", "deny", "拒否"]
 let negativeButtonIDs: Set<String> = [
@@ -14,39 +39,124 @@ let negativeButtonIDs: Set<String> = [
     "tab_stop_不允许", "tab_stop_不允許", "tab_stop_取消", "tab_stop_Cancel",
     "tab_stop_Don't allow", "tab_stop_Don’t allow", "tab_stop_Do not allow",
     "tab_stop_Disallow", "tab_stop_Decline", "tab_stop_キャンセル", "tab_stop_許可しない",
+    "tab_stop_Not now", "tab_stop_暂不", "tab_stop_暫不", "tab_stop_暂时不要", "tab_stop_暫時不要",
+    "tab_stop_稍后再说", "tab_stop_稍後再說", "tab_stop_今はしない", "tab_stop_後で",
 ]
 let negativeButtonLabels: Set<String> = [
     "拒绝", "拒絕", "deny", "拒否",
     "不允许", "不允許", "don't allow", "don’t allow", "do not allow", "disallow", "decline",
     "取消", "cancel", "キャンセル", "許可しない",
+    "not now", "暂不", "暫不", "暂时不要", "暫時不要", "稍后再说", "稍後再說", "今はしない", "後で",
 ]
 let commandTitles: Set<String> = ["运行命令", "執行命令", "Run command", "コマンドを実行"]
 private let inlineCommandLabels: Set<String> = ["命令", "Command", "コマンド"]
 private let ignoredPermissionCardTexts: Set<String> = [
     "了解详情", "瞭解詳情", "learn more", "开源许可", "開源許可", "open source licenses",
+    "查看权限", "查看權限", "view permissions", "manage permissions",
     "正在等待输入", "正在等待輸入", "waiting for input",
 ]
 private let recentConversationRowCount = 8
 
+private let trailingShortcutSuffixPattern = try! NSRegularExpression(
+    pattern: #"(?:(?:[\s,，·•/|()]+(?:esc|escape|return|enter|(?:(?:shift|cmd|command|ctrl|control|opt|option|alt)\s*\+?\s*)+(?:return|enter|esc|escape)|[⌘⌃⌥⇧]+[↵↩⏎⎋]?|[↵↩⏎⎋]+)\)?)|(?:[⌘⌃⌥⇧]+[↵↩⏎⎋]+|[⌘⌃⌥⇧]+|[↵↩⏎⎋]+))$"#,
+    options: [.caseInsensitive]
+)
+private let pureShortcutHintPattern = try! NSRegularExpression(
+    pattern: #"^(?:esc|escape|return|enter|(?:(?:shift|cmd|command|ctrl|control|opt|option|alt)\s*\+?\s*)+(?:return|enter|esc|escape)|[\s,，·•/+⌘⌃⌥⇧↵↩⏎⎋]+)$"#,
+    options: [.caseInsensitive]
+)
+
+/// Normalize an inline Gemini action button label by lowercasing and stripping trailing
+/// keyboard shortcut badges (e.g., "继续 ⌘↵", "始终允许 ⇧⌘↵", "Not now Esc").
+func normalizeGeminiActionButtonLabel(_ raw: String) -> String {
+    var text = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !text.isEmpty else { return "" }
+    for _ in 0..<6 {
+        let range = NSRange(text.startIndex..., in: text)
+        let stripped = trailingShortcutSuffixPattern.stringByReplacingMatches(
+            in: text, options: [], range: range, withTemplate: ""
+        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        if stripped == text { break }
+        text = stripped
+        if text.isEmpty { break }
+    }
+    return text
+}
+
+func isKeyboardShortcutHintText(_ raw: String) -> Bool {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, trimmed.count <= 24 else { return false }
+    let range = NSRange(trimmed.startIndex..., in: trimmed)
+    return pureShortcutHintPattern.firstMatch(in: trimmed, options: [], range: range) != nil
+}
+
+func isGeminiAlwaysAllowButton(role: String, identifier: String, label: String) -> Bool {
+    guard role == kAXButtonRole else { return false }
+    if alwaysAllowButtonIDs.contains(identifier) { return true }
+    let normalized = normalizeGeminiActionButtonLabel(label)
+    return !normalized.isEmpty && alwaysAllowButtonLabels.contains(normalized)
+}
+
 func isGeminiAllowButton(role: String, identifier: String, label: String) -> Bool {
     guard role == kAXButtonRole else { return false }
     if allowButtonIDs.contains(identifier) { return true }
-    let normalized = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let normalized = normalizeGeminiActionButtonLabel(label)
     return !normalized.isEmpty && allowButtonLabels.contains(normalized)
+}
+
+func isGeminiPairedConfirmButton(role: String, identifier: String, label: String) -> Bool {
+    guard role == kAXButtonRole else { return false }
+    if pairedConfirmButtonIDs.contains(identifier) { return true }
+    let normalized = normalizeGeminiActionButtonLabel(label)
+    return !normalized.isEmpty && pairedConfirmButtonLabels.contains(normalized)
+}
+
+func isGeminiApprovalPositiveButton(role: String, identifier: String, label: String) -> Bool {
+    isGeminiAlwaysAllowButton(role: role, identifier: identifier, label: label)
+        || isGeminiAllowButton(role: role, identifier: identifier, label: label)
+        || isGeminiPairedConfirmButton(role: role, identifier: identifier, label: label)
+}
+
+func isGeminiStrongAllowID(_ identifier: String) -> Bool {
+    allowButtonIDs.contains(identifier) || alwaysAllowButtonIDs.contains(identifier)
 }
 
 func isGeminiNegativeButton(role: String, identifier: String, label: String) -> Bool {
     guard role == kAXButtonRole else { return false }
     if negativeButtonIDs.contains(identifier) { return true }
-    let normalized = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let normalized = normalizeGeminiActionButtonLabel(label)
     return !normalized.isEmpty && negativeButtonLabels.contains(normalized)
 }
 
 func isGeminiCommandDenyButton(role: String, identifier: String, label: String) -> Bool {
     guard role == kAXButtonRole else { return false }
     if commandDenyButtonIDs.contains(identifier) { return true }
-    let normalized = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let normalized = normalizeGeminiActionButtonLabel(label)
     return !normalized.isEmpty && commandDenyButtonLabels.contains(normalized)
+}
+
+func collectAXButtonTexts(from children: [AXUIElement], maxDepth: Int = 2, limit: Int = 8) -> [String] {
+    var result: [String] = []
+    var stack: [(AXUIElement, Int)] = children.prefix(limit).reversed().map { ($0, 0) }
+    var visited = 0
+    while let (element, depth) = stack.popLast(), visited < limit {
+        visited += 1
+        for attribute in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
+            if let text = axValue(element, attribute) as? String {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    result.append(trimmed)
+                    break
+                }
+            }
+        }
+        if depth < maxDepth, let next = axValue(element, kAXChildrenAttribute) as? [AXUIElement], !next.isEmpty {
+            for child in next.prefix(limit).reversed() {
+                stack.append((child, depth + 1))
+            }
+        }
+    }
+    return result
 }
 let readOnlyCommands = ["/usr/bin/true", "/bin/pwd", "/usr/bin/uname -m"]
 let defaultReadOnlyCommands = Set(readOnlyCommands)
@@ -228,6 +338,10 @@ struct Node {
         for attribute in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
             if let value = axValue(element, attribute) as? String, !value.isEmpty { return value }
         }
+        if role == kAXButtonRole, !children.isEmpty {
+            let texts = collectAXButtonTexts(from: children)
+            if !texts.isEmpty { return texts.joined(separator: " ") }
+        }
         return nil
     }
 
@@ -253,6 +367,25 @@ struct CardNodeSnapshot: Equatable {
     let value: String
     let hasChildren: Bool
     let index: Int
+    let isEditable: Bool
+
+    init(
+        role: String,
+        identifier: String,
+        label: String,
+        value: String,
+        hasChildren: Bool,
+        index: Int,
+        isEditable: Bool = false
+    ) {
+        self.role = role
+        self.identifier = identifier
+        self.label = label
+        self.value = value
+        self.hasChildren = hasChildren
+        self.index = index
+        self.isEditable = isEditable
+    }
 }
 
 struct PromptCardMatch: Equatable {
@@ -263,11 +396,34 @@ struct PromptCardMatch: Equatable {
     let summary: String?
 }
 
+private func selectPositiveApprovalNode(from nodes: [CardNodeSnapshot]) -> CardNodeSnapshot? {
+    let positiveNodes = nodes.filter {
+        isGeminiApprovalPositiveButton(role: $0.role, identifier: $0.identifier, label: $0.label)
+    }
+    if positiveNodes.count == 1 {
+        return positiveNodes[0]
+    }
+    if positiveNodes.count == 2 {
+        let alwaysNodes = positiveNodes.filter {
+            isGeminiAlwaysAllowButton(role: $0.role, identifier: $0.identifier, label: $0.label)
+        }
+        let standardAllowNodes = positiveNodes.filter {
+            isGeminiAllowButton(role: $0.role, identifier: $0.identifier, label: $0.label)
+        }
+        // When a card offers both "Allow once" and "Always allow" (e.g. Git tool permissions),
+        // prefer "Always allow" so recurring tool calls do not stall again.
+        if alwaysNodes.count == 1 && standardAllowNodes.count == 1 {
+            return alwaysNodes[0]
+        }
+    }
+    return nil
+}
+
 func matchGeminiPromptCard(nodes: [CardNodeSnapshot]) -> PromptCardMatch? {
     guard !nodes.isEmpty else { return nil }
     let excludedIDs: Set<String> = ["copy-button", "send_button", "stop_button", "tab_stop_model_selector"]
     for node in nodes {
-        if node.role == kAXSheetRole || node.role == kAXTextAreaRole || node.role == kAXOutlineRole {
+        if node.role == kAXSheetRole || (node.role == kAXTextAreaRole && node.isEditable) || node.role == kAXOutlineRole {
             return nil
         }
         if excludedIDs.contains(node.identifier)
@@ -279,21 +435,20 @@ func matchGeminiPromptCard(nodes: [CardNodeSnapshot]) -> PromptCardMatch? {
         }
     }
 
-    let allowNodes = nodes.filter {
-        isGeminiAllowButton(role: $0.role, identifier: $0.identifier, label: $0.label)
-    }
     let negativeNodes = nodes.filter {
         isGeminiNegativeButton(role: $0.role, identifier: $0.identifier, label: $0.label)
     }
-    guard allowNodes.count == 1, negativeNodes.count == 1,
-          allowNodes[0].index != negativeNodes[0].index
+    guard negativeNodes.count == 1,
+          let allowNode = selectPositiveApprovalNode(from: nodes),
+          allowNode.index != negativeNodes[0].index
     else { return nil }
 
-    let allowNode = allowNodes[0]
     let negativeNode = negativeNodes[0]
 
     // 1. Standard Gemini "Run command" card.
     if isGeminiCommandDenyButton(role: negativeNode.role, identifier: negativeNode.identifier, label: negativeNode.label),
+       isGeminiAllowButton(role: allowNode.role, identifier: allowNode.identifier, label: allowNode.label)
+           || isGeminiAlwaysAllowButton(role: allowNode.role, identifier: allowNode.identifier, label: allowNode.label),
        let titleNode = nodes.first(where: { node in
            guard node.role == kAXHeadingRole || node.role == kAXStaticTextRole else { return false }
            let candidate = (!node.value.isEmpty ? node.value : node.label)
@@ -312,7 +467,8 @@ func matchGeminiPromptCard(nodes: [CardNodeSnapshot]) -> PromptCardMatch? {
         )
     }
 
-    // 2. Inline Gemini permission/consent card (folder/app access, PyPI packages, etc.).
+    // 2. Inline Gemini permission/consent/extension card (folder/app access, PyPI packages,
+    // desktop extension connections with Continue/Not now, tool Allow once/Always allow, etc.).
     var headingTitle: String?
     var snippets: [String] = []
     for node in nodes where node.role == kAXHeadingRole || node.role == kAXStaticTextRole {
@@ -320,8 +476,13 @@ func matchGeminiPromptCard(nodes: [CardNodeSnapshot]) -> PromptCardMatch? {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard raw.count >= 2, raw.count <= 600 else { continue }
         let lower = raw.lowercased()
-        if allowButtonLabels.contains(lower) || negativeButtonLabels.contains(lower)
+        let normalizedAction = normalizeGeminiActionButtonLabel(raw)
+        if allowButtonLabels.contains(normalizedAction)
+            || alwaysAllowButtonLabels.contains(normalizedAction)
+            || pairedConfirmButtonLabels.contains(normalizedAction)
+            || negativeButtonLabels.contains(normalizedAction)
             || ignoredPermissionCardTexts.contains(lower)
+            || isKeyboardShortcutHintText(raw)
         {
             continue
         }
@@ -369,18 +530,26 @@ struct Prompt {
     private static func snapshot(_ node: Node, index: Int) -> CardNodeSnapshot {
         let value = axValue(node.element, kAXValueAttribute) as? String ?? ""
         let label = node.label ?? ""
+        var isEditable = false
+        if node.role == kAXTextAreaRole {
+            var settable = DarwinBoolean(false)
+            if AXUIElementIsAttributeSettable(node.element, kAXValueAttribute as CFString, &settable) == .success {
+                isEditable = settable.boolValue
+            }
+        }
         return CardNodeSnapshot(
             role: node.role,
             identifier: node.identifier,
             label: label,
             value: value,
             hasChildren: !node.children.isEmpty,
-            index: index
+            index: index,
+            isEditable: isEditable
         )
     }
 
     private static func collectShallowSubtree(
-        from root: Node, maxDepth: Int = 3, limit: Int = 40
+        from root: Node, maxDepth: Int = 4, limit: Int = 56
     ) -> [Node]? {
         var collected: [Node] = []
         var stack: [(Node, Int)] = [(root, 0)]
@@ -389,6 +558,8 @@ struct Prompt {
             if collected.count > limit { return nil }
             guard depth < maxDepth, !current.children.isEmpty else { continue }
             if current.role == kAXOutlineRole || current.role == kAXSheetRole { return nil }
+            // Treat buttons as leaf controls (Node.label already aggregates child button text).
+            if current.role == kAXButtonRole { continue }
             let nextChildren = current.children.prefix(24).map(Node.init)
             for child in nextChildren.reversed() {
                 stack.append((child, depth + 1))
@@ -425,7 +596,7 @@ struct Prompt {
         var flattenedNodes: [Node] = []
         var flattenedSnapshots: [CardNodeSnapshot] = []
         for child in children {
-            guard let subtree = Self.collectShallowSubtree(from: child, maxDepth: 3, limit: 40) else {
+            guard let subtree = Self.collectShallowSubtree(from: child, maxDepth: 4, limit: 56) else {
                 return nil
             }
             let childSnapshots = subtree.enumerated().map { Self.snapshot($0.element, index: $0.offset) }
@@ -437,7 +608,7 @@ struct Prompt {
                 let idx = flattenedNodes.count
                 flattenedNodes.append(node)
                 flattenedSnapshots.append(Self.snapshot(node, index: idx))
-                if flattenedNodes.count > 40 { return nil }
+                if flattenedNodes.count > 56 { return nil }
             }
         }
 
@@ -1174,8 +1345,9 @@ final class Monitor {
     private func emptyComposer(_ window: AXUIElement) -> Bool {
         let groups = Node(window).children.map(Node.init).filter { $0.role == kAXGroupRole }
         guard let split = groups.flatMap({ $0.children }).map(Node.init).first(where: { $0.role == kAXSplitGroupRole }),
-              let right = split.children.last,
-              let resolved = resolveComposerPanel(in: right) else { return false }
+              let right = split.children.last else { return false }
+        if findInteractiveQuestionCard(in: right) != nil { return true }
+        guard let resolved = resolveComposerPanel(in: right) else { return false }
         return axValue(resolved.box, kAXValueAttribute) as? String == ""
     }
 

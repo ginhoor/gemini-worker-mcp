@@ -547,7 +547,7 @@ final class GeminiWorkerTests: XCTestCase {
     let initResult = initResp["result"] as? [String: Any]
     XCTAssertEqual(initResult?["protocolVersion"] as? String, "2025-11-25")
 
-    // Verify all 11 tools & MCP Tool Annotations.
+    // Verify all 12 tools & MCP Tool Annotations.
     let listResp = server.handleRequest(id: 2, method: "tools/list", params: [:])
     let tools = (listResp["result"] as? [String: Any])?["tools"] as? [[String: Any]] ?? []
     let names = Set(tools.compactMap { $0["name"] as? String })
@@ -555,7 +555,8 @@ final class GeminiWorkerTests: XCTestCase {
       names,
       Set([
         "health_check", "submit", "generate_image", "followup", "status", "result_by_id",
-        "recover_answer", "cancel_job", "clear_blocker", "usage_limits", "list_jobs",
+        "recover_answer", "cancel_job", "answer_question", "clear_blocker", "usage_limits",
+        "list_jobs",
       ]))
     for tool in tools {
       let ann = tool["annotations"] as? [String: Any]
@@ -1584,5 +1585,388 @@ final class GeminiWorkerTests: XCTestCase {
     let html = MCPAppUI.renderHTML(version: workerAppVersion)
     XCTAssertTrue(html.contains("awaiting_approval"))
     XCTAssertTrue(html.contains("awaiting approval"))
+  }
+
+  func testExtensionContinueAndAlwaysAllowCards() throws {
+    // 1. Shortcut suffix normalization strips trailing keyboard hints without mangling normal labels.
+    XCTAssertEqual(normalizeGeminiActionButtonLabel("继续 ⌘↵"), "继续")
+    XCTAssertEqual(normalizeGeminiActionButtonLabel("继续, ⌘↩"), "继续")
+    XCTAssertEqual(normalizeGeminiActionButtonLabel("继续⌘↵"), "继续")
+    XCTAssertEqual(normalizeGeminiActionButtonLabel("Continue (⌘↵)"), "continue")
+    XCTAssertEqual(normalizeGeminiActionButtonLabel("Not now Esc"), "not now")
+    XCTAssertEqual(normalizeGeminiActionButtonLabel("Not now, ⎋"), "not now")
+    XCTAssertEqual(normalizeGeminiActionButtonLabel("不允许 Esc"), "不允许")
+    XCTAssertEqual(normalizeGeminiActionButtonLabel("允许一次 ⌘↵"), "允许一次")
+    XCTAssertEqual(normalizeGeminiActionButtonLabel("始终允许 ⇧⌘↵"), "始终允许")
+    XCTAssertEqual(normalizeGeminiActionButtonLabel("Always allow, Shift+Cmd+Return"), "always allow")
+    XCTAssertEqual(normalizeGeminiActionButtonLabel("Continue generating"), "continue generating")
+    XCTAssertEqual(normalizeGeminiActionButtonLabel("Escape"), "escape")
+    XCTAssertTrue(isKeyboardShortcutHintText("⌘↵"))
+    XCTAssertTrue(isKeyboardShortcutHintText("⇧⌘↵"))
+    XCTAssertTrue(isKeyboardShortcutHintText("Esc"))
+    XCTAssertFalse(isKeyboardShortcutHintText("Git (桌面版)"))
+
+    // 2. Desktop extension connection card (Not now Esc / 继续 ⌘↵) matches and targets Continue.
+    let gitConnectNodes = [
+      CardNodeSnapshot(
+        role: kAXStaticTextRole, identifier: "", label: "Git (桌面版)", value: "Git (桌面版)",
+        hasChildren: false, index: 0),
+      CardNodeSnapshot(
+        role: kAXStaticTextRole, identifier: "",
+        label: "Let Gemini connect to Git on this desktop?",
+        value: "Let Gemini connect to Git on this desktop?",
+        hasChildren: false, index: 1),
+      CardNodeSnapshot(
+        role: kAXStaticTextRole, identifier: "",
+        label: "To work on your tasks, Gemini will be able to inspect code changes, make commits and branches, and sync with remote repositories.",
+        value: "To work on your tasks, Gemini will be able to inspect code changes, make commits and branches, and sync with remote repositories.",
+        hasChildren: false, index: 2),
+      CardNodeSnapshot(
+        role: kAXButtonRole, identifier: "", label: "Not now Esc", value: "",
+        hasChildren: false, index: 3),
+      CardNodeSnapshot(
+        role: kAXButtonRole, identifier: "", label: "继续 ⌘↵", value: "",
+        hasChildren: false, index: 4),
+    ]
+    let gitConnectMatch = try XCTUnwrap(matchGeminiPromptCard(nodes: gitConnectNodes))
+    XCTAssertEqual(gitConnectMatch.kind, .permission)
+    XCTAssertEqual(gitConnectMatch.denyNodeIndex, 3)
+    XCTAssertEqual(gitConnectMatch.allowNodeIndex, 4)
+    XCTAssertTrue((gitConnectMatch.summary ?? "").contains("Let Gemini connect to Git on this desktop?"))
+
+    let gitConnectTail = [
+      AnswerNode(role: "AXStaticText", id: "", label: "首先，您需要连接至 Git，以打开该扩展。", text: "首先，您需要连接至 Git，以打开该扩展。"),
+      AnswerNode(role: "AXStaticText", id: "", label: "Git (桌面版)", text: "Git (桌面版)"),
+      AnswerNode(role: "AXStaticText", id: "", label: "Let Gemini connect to Git on this desktop?", text: "Let Gemini connect to Git on this desktop?"),
+      AnswerNode(role: "AXButton", id: "", label: "Not now Esc", text: ""),
+      AnswerNode(role: "AXButton", id: "", label: "继续 ⌘↵", text: ""),
+      AnswerNode(role: "AXStaticText", id: "", label: "正在等待输入", text: "正在等待输入"),
+    ]
+    XCTAssertEqual(
+      detectPendingApprovalCard(in: gitConnectTail),
+      "Let Gemini connect to Git on this desktop?")
+
+    // 3. Three-button tool permission card (不允许 Esc / 允许一次 ⌘↵ / 始终允许 ⇧⌘↵) prefers 始终允许.
+    let gitToolNodes = [
+      CardNodeSnapshot(
+        role: kAXStaticTextRole, identifier: "", label: "Git", value: "Git",
+        hasChildren: false, index: 0),
+      CardNodeSnapshot(
+        role: kAXStaticTextRole, identifier: "",
+        label: "要允许 Gemini 使用“git branch”吗？",
+        value: "要允许 Gemini 使用“git branch”吗？",
+        hasChildren: false, index: 1),
+      CardNodeSnapshot(
+        role: kAXStaticTextRole, identifier: "",
+        label: "Repo path: /path/to/sample-repo",
+        value: "Repo path: /path/to/sample-repo",
+        hasChildren: false, index: 2),
+      CardNodeSnapshot(
+        role: kAXButtonRole, identifier: "", label: "查看权限", value: "",
+        hasChildren: false, index: 3),
+      CardNodeSnapshot(
+        role: kAXButtonRole, identifier: "", label: "不允许 Esc", value: "",
+        hasChildren: false, index: 4),
+      CardNodeSnapshot(
+        role: kAXButtonRole, identifier: "", label: "允许一次 ⌘↵", value: "",
+        hasChildren: false, index: 5),
+      CardNodeSnapshot(
+        role: kAXButtonRole, identifier: "", label: "始终允许 ⇧⌘↵", value: "",
+        hasChildren: false, index: 6),
+    ]
+    let gitToolMatch = try XCTUnwrap(matchGeminiPromptCard(nodes: gitToolNodes))
+    XCTAssertEqual(gitToolMatch.kind, .permission)
+    XCTAssertEqual(gitToolMatch.denyNodeIndex, 4)
+    XCTAssertEqual(gitToolMatch.allowNodeIndex, 6)
+    XCTAssertEqual(gitToolMatch.title, "要允许 Gemini 使用“git branch”吗？")
+
+    // English 3-button variant also prefers Always allow over Allow once.
+    let enToolNodes = [
+      CardNodeSnapshot(
+        role: kAXHeadingRole, identifier: "",
+        label: "Allow Gemini to use \"git branch\"?",
+        value: "", hasChildren: false, index: 0),
+      CardNodeSnapshot(
+        role: kAXButtonRole, identifier: "", label: "Don't allow Esc", value: "",
+        hasChildren: false, index: 1),
+      CardNodeSnapshot(
+        role: kAXButtonRole, identifier: "", label: "Allow once ⌘↵", value: "",
+        hasChildren: false, index: 2),
+      CardNodeSnapshot(
+        role: kAXButtonRole, identifier: "", label: "Always allow ⇧⌘↵", value: "",
+        hasChildren: false, index: 3),
+    ]
+    let enToolMatch = try XCTUnwrap(matchGeminiPromptCard(nodes: enToolNodes))
+    XCTAssertEqual(enToolMatch.kind, .permission)
+    XCTAssertEqual(enToolMatch.denyNodeIndex, 1)
+    XCTAssertEqual(enToolMatch.allowNodeIndex, 3)
+
+    // Tool permission card with a long read-only AXTextArea payload box (e.g. git add Paths) still matches
+    // and selects 始终允许, whereas an editable AXTextArea (composer) is still rejected.
+    let longPaths = "Paths: " + Array(repeating: "module/src/main/SampleFile.swift", count: 30).joined(separator: ", ")
+    let gitAddWithReadOnlyBox = [
+      CardNodeSnapshot(role: kAXStaticTextRole, identifier: "", label: "Git", value: "Git", hasChildren: false, index: 0),
+      CardNodeSnapshot(role: kAXStaticTextRole, identifier: "", label: "要允许 Gemini 使用“git add”吗？", value: "要允许 Gemini 使用“git add”吗？", hasChildren: false, index: 1),
+      CardNodeSnapshot(role: kAXTextAreaRole, identifier: "", label: "", value: longPaths, hasChildren: false, index: 2, isEditable: false),
+      CardNodeSnapshot(role: kAXButtonRole, identifier: "", label: "不允许 Esc", value: "", hasChildren: false, index: 3),
+      CardNodeSnapshot(role: kAXButtonRole, identifier: "", label: "允许一次 ⌘↵", value: "", hasChildren: false, index: 4),
+      CardNodeSnapshot(role: kAXButtonRole, identifier: "", label: "始终允许 ⇧⌘↵", value: "", hasChildren: false, index: 5),
+    ]
+    let gitAddMatch = try XCTUnwrap(matchGeminiPromptCard(nodes: gitAddWithReadOnlyBox))
+    XCTAssertEqual(gitAddMatch.kind, .permission)
+    XCTAssertEqual(gitAddMatch.allowNodeIndex, 5)
+    XCTAssertEqual(gitAddMatch.title, "要允许 Gemini 使用“git add”吗？")
+
+    let editableComposerReject = [
+      CardNodeSnapshot(role: kAXStaticTextRole, identifier: "", label: "要允许 Gemini 使用“git add”吗？", value: "要允许 Gemini 使用“git add”吗？", hasChildren: false, index: 0),
+      CardNodeSnapshot(role: kAXTextAreaRole, identifier: "", label: "", value: "", hasChildren: false, index: 1, isEditable: true),
+      CardNodeSnapshot(role: kAXButtonRole, identifier: "", label: "不允许 Esc", value: "", hasChildren: false, index: 2),
+      CardNodeSnapshot(role: kAXButtonRole, identifier: "", label: "始终允许 ⇧⌘↵", value: "", hasChildren: false, index: 3),
+    ]
+    XCTAssertNil(matchGeminiPromptCard(nodes: editableComposerReject))
+
+    let gitToolTail = [
+      AnswerNode(role: "AXStaticText", id: "", label: "Git", text: "Git"),
+      AnswerNode(role: "AXStaticText", id: "", label: "要允许 Gemini 使用“git branch”吗？", text: "要允许 Gemini 使用“git branch”吗？"),
+      AnswerNode(role: "AXStaticText", id: "", label: "Repo path: /path/to/sample-repo", text: "Repo path: /path/to/sample-repo"),
+      AnswerNode(role: "AXButton", id: "", label: "不允许 Esc", text: ""),
+      AnswerNode(role: "AXButton", id: "", label: "允许一次 ⌘↵", text: ""),
+      AnswerNode(role: "AXButton", id: "", label: "始终允许 ⇧⌘↵", text: ""),
+      AnswerNode(role: "AXStaticText", id: "", label: "正在等待输入", text: "正在等待输入"),
+    ]
+    XCTAssertEqual(
+      detectPendingApprovalCard(in: gitToolTail),
+      "要允许 Gemini 使用“git branch”吗？")
+
+    // 4. Standalone Continue button without a negative button must NEVER match (zero false positives).
+    XCTAssertNil(
+      matchGeminiPromptCard(nodes: [
+        CardNodeSnapshot(
+          role: kAXStaticTextRole, identifier: "", label: "Some note", value: "Some note",
+          hasChildren: false, index: 0),
+        CardNodeSnapshot(
+          role: kAXButtonRole, identifier: "tab_stop_继续", label: "继续", value: "",
+          hasChildren: false, index: 1),
+      ]))
+    XCTAssertNil(
+      detectPendingApprovalCard(in: [
+        AnswerNode(role: "AXStaticText", id: "", label: "Some note", text: "Some note"),
+        AnswerNode(role: "AXButton", id: "tab_stop_继续", label: "继续", text: ""),
+      ]))
+
+    // Two identical Allow buttons in a merged parent container must still be rejected.
+    XCTAssertNil(
+      matchGeminiPromptCard(nodes: [
+        CardNodeSnapshot(role: kAXStaticTextRole, identifier: "", label: "Card", value: "Card", hasChildren: false, index: 0),
+        CardNodeSnapshot(role: kAXButtonRole, identifier: "", label: "不允许", value: "", hasChildren: false, index: 1),
+        CardNodeSnapshot(role: kAXButtonRole, identifier: "", label: "允许", value: "", hasChildren: false, index: 2),
+        CardNodeSnapshot(role: kAXButtonRole, identifier: "", label: "允许", value: "", hasChildren: false, index: 3),
+      ]))
+
+    // 5. Read-only fallback detects unrecognized future consent cards showing "正在等待输入" + 2 action buttons,
+    // while matchGeminiPromptCard still returns nil so YOLO will not blindly click unknown buttons.
+    let futureUnknownCard = [
+      CardNodeSnapshot(role: kAXStaticTextRole, identifier: "", label: "Enable Desktop Tool?", value: "Enable Desktop Tool?", hasChildren: false, index: 0),
+      CardNodeSnapshot(role: kAXButtonRole, identifier: "", label: "Skip", value: "", hasChildren: false, index: 1),
+      CardNodeSnapshot(role: kAXButtonRole, identifier: "", label: "Authorize", value: "", hasChildren: false, index: 2),
+    ]
+    XCTAssertNil(matchGeminiPromptCard(nodes: futureUnknownCard))
+
+    let futureUnknownTail = [
+      AnswerNode(role: "AXStaticText", id: "", label: "Enable Desktop Tool?", text: "Enable Desktop Tool?"),
+      AnswerNode(role: "AXButton", id: "", label: "Skip", text: ""),
+      AnswerNode(role: "AXButton", id: "", label: "Authorize", text: ""),
+      AnswerNode(role: "AXStaticText", id: "", label: "正在等待输入", text: "正在等待输入"),
+    ]
+    XCTAssertEqual(detectPendingApprovalCard(in: futureUnknownTail), "Enable Desktop Tool?")
+
+    // Completed turn mentioning "正在等待输入" after copy-button or with only 1 button does not trigger fallback.
+    XCTAssertNil(
+      detectPendingApprovalCard(in: futureUnknownTail + [
+        AnswerNode(role: "AXButton", id: "copy-button", label: "复制回答", text: "")
+      ]))
+    XCTAssertNil(
+      detectPendingApprovalCard(in: [
+        AnswerNode(role: "AXButton", id: "", label: "Thinking summary", text: ""),
+        AnswerNode(role: "AXStaticText", id: "", label: "正在等待输入", text: "正在等待输入"),
+      ]))
+  }
+
+  func testInteractiveQuestionCardParsingTelemetryAndAnswerToolValidation() throws {
+    // 1. Parse Chinese 4-option bottom interactive question card (1..4 + 添加其他回答 + 提交 + ✕).
+    let zhQuestionNodes = [
+      QuestionNodeSnapshot(
+        role: kAXStaticTextRole, identifier: "",
+        label: "目标目录不存在；请确认本会话应如何继续？",
+        value: "目标目录不存在；请确认本会话应如何继续？",
+        placeholder: "", pressable: false, index: 0),
+      QuestionNodeSnapshot(
+        role: kAXButtonRole, identifier: "close_button", label: "✕", value: "",
+        placeholder: "", pressable: false, index: 1),
+      QuestionNodeSnapshot(
+        role: kAXButtonRole, identifier: "", label: "1 在新目录完整执行全部 5 项交付", value: "",
+        placeholder: "", pressable: false, index: 2),
+      QuestionNodeSnapshot(
+        role: kAXButtonRole, identifier: "", label: "2 仅执行核心迁移并跳过其余模块", value: "",
+        placeholder: "", pressable: false, index: 3),
+      QuestionNodeSnapshot(
+        role: kAXButtonRole, identifier: "", label: "3 按拆分边界分别执行并各自提交", value: "",
+        placeholder: "", pressable: false, index: 4),
+      QuestionNodeSnapshot(
+        role: kAXButtonRole, identifier: "", label: "4 停止执行并交回派单方", value: "",
+        placeholder: "", pressable: false, index: 5),
+      QuestionNodeSnapshot(
+        role: kAXButtonRole, identifier: "", label: "添加其他回答", value: "",
+        placeholder: "", pressable: false, index: 6),
+      QuestionNodeSnapshot(
+        role: kAXButtonRole, identifier: "", label: "提交", value: "",
+        placeholder: "", pressable: false, index: 7),
+    ]
+    let zhMatch = try XCTUnwrap(matchInteractiveQuestionCard(nodes: zhQuestionNodes))
+    XCTAssertEqual(zhMatch.question, "目标目录不存在；请确认本会话应如何继续？")
+    XCTAssertEqual(zhMatch.options.count, 4)
+    XCTAssertEqual(zhMatch.options[0], QuestionOptionInfo(index: 1, text: "在新目录完整执行全部 5 项交付", nodeIndex: 2))
+    XCTAssertEqual(zhMatch.options[3], QuestionOptionInfo(index: 4, text: "停止执行并交回派单方", nodeIndex: 5))
+    XCTAssertEqual(zhMatch.customInputNodeIndex, 6)
+    XCTAssertEqual(zhMatch.submitNodeIndex, 7)
+    XCTAssertEqual(zhMatch.dismissNodeIndex, 1)
+    XCTAssertTrue(zhMatch.formattedPrompt.contains("1. 在新目录完整执行全部 5 项交付"))
+
+    // 2. Parse English question card where numbered labels sit in sibling AXStaticText nodes and custom input is AXTextField.
+    let enQuestionNodes = [
+      QuestionNodeSnapshot(
+        role: kAXHeadingRole, identifier: "",
+        label: "Which branch strategy should I use?", value: "",
+        placeholder: "", pressable: false, index: 0),
+      QuestionNodeSnapshot(
+        role: kAXStaticTextRole, identifier: "", label: "1", value: "1",
+        placeholder: "", pressable: false, index: 1),
+      QuestionNodeSnapshot(
+        role: kAXButtonRole, identifier: "", label: "Create a new feature branch", value: "",
+        placeholder: "", pressable: false, index: 2),
+      QuestionNodeSnapshot(
+        role: kAXStaticTextRole, identifier: "", label: "2", value: "2",
+        placeholder: "", pressable: false, index: 3),
+      QuestionNodeSnapshot(
+        role: kAXButtonRole, identifier: "", label: "Stop and report back", value: "",
+        placeholder: "", pressable: false, index: 4),
+      QuestionNodeSnapshot(
+        role: kAXTextFieldRole, identifier: "", label: "", value: "",
+        placeholder: "Add another answer", pressable: false, index: 5),
+      QuestionNodeSnapshot(
+        role: kAXButtonRole, identifier: "", label: "Submit ⌘↵", value: "",
+        placeholder: "", pressable: false, index: 6),
+    ]
+    let enMatch = try XCTUnwrap(matchInteractiveQuestionCard(nodes: enQuestionNodes))
+    XCTAssertEqual(enMatch.question, "Which branch strategy should I use?")
+    XCTAssertEqual(enMatch.options.map(\.text), ["Create a new feature branch", "Stop and report back"])
+    XCTAssertEqual(enMatch.customInputNodeIndex, 5)
+    XCTAssertEqual(enMatch.submitNodeIndex, 6)
+
+    // 3. Reject normal composer / reply / sheet containers.
+    XCTAssertNil(
+      matchInteractiveQuestionCard(
+        nodes: enQuestionNodes + [
+          QuestionNodeSnapshot(
+            role: kAXButtonRole, identifier: "send_button", label: "Send", value: "",
+            placeholder: "", pressable: false, index: 7)
+        ]))
+    XCTAssertNil(
+      matchInteractiveQuestionCard(
+        nodes: enQuestionNodes + [
+          QuestionNodeSnapshot(
+            role: kAXButtonRole, identifier: "copy-button", label: "Copy", value: "",
+            placeholder: "", pressable: false, index: 7)
+        ]))
+
+    // 4. projectPrompt (Way C) instructs Gemini not to open interactive question cards in both zh & en.
+    let dir = try makeTempDir("question-card")
+    let cfg = dir.appendingPathComponent("settings.json")
+    WorkerPaths.ensureDefaultSettingsIfNeeded(at: cfg)
+    let lockFD = Darwin.open(
+      dir.appendingPathComponent("runner.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+    XCTAssertGreaterThanOrEqual(lockFD, 0)
+    XCTAssertEqual(flock(lockFD, LOCK_EX | LOCK_NB), 0)
+    defer {
+      flock(lockFD, LOCK_UN)
+      close(lockFD)
+    }
+    let client = WorkerClient(dataDir: dir, configURL: cfg, allowLaunch: false)
+    let zhWrapped = try client.projectPrompt("检查代码变更", project: "/tmp/sample-repo", language: .zh)
+    let enWrapped = try client.projectPrompt("Inspect code changes", project: "/tmp/sample-repo", language: .en)
+    XCTAssertTrue(zhWrapped.contains("请勿弹出交互式提问卡片"))
+    XCTAssertTrue(enWrapped.contains("do not open an interactive question card"))
+
+    // 5. awaiting_question telemetry surfaces through status, watch(question_required), and MCPAppUI.
+    let submitted = try client.enqueue(
+      request: try client.plan(prompt: "question watch test"), requestID: "question-watch-1")
+    let jobID = try XCTUnwrap(submitted["job_id"] as? String)
+    let db = try QueueStore(inDataDir: dir)
+    try db.exec("UPDATE jobs SET state='running', conversation='conv-q1' WHERE id=?", [.text(jobID)])
+
+    let readyPayload: [String: Any] = [
+      "state": "busy",
+      "running": 1,
+      "queued": 0,
+      "version": workerAppVersion,
+      "awaiting_approval_jobs": [jobID],
+      "awaiting_question_jobs": [jobID],
+      "active_jobs": [
+        jobID: [
+          "idle_s": 12,
+          "last_activity_at": Date().timeIntervalSince1970 - 12,
+          "awaiting_approval": true,
+          "awaiting_question": true,
+          "awaiting_input_kind": "question",
+          "approval_prompt": zhMatch.formattedPrompt,
+          "question": zhMatch.question,
+          "question_options": zhMatch.formattedOptions,
+          "question_allows_custom_answer": true,
+        ]
+      ],
+    ]
+    try JSONSerialization.data(withJSONObject: readyPayload).write(
+      to: dir.appendingPathComponent("ready.json"))
+
+    let st = try client.result(jobID: jobID, waitSeconds: 0, includeAnswer: false)
+    XCTAssertEqual(st["awaiting_question"] as? Bool, true)
+    XCTAssertEqual(st["question"] as? String, zhMatch.question)
+    XCTAssertEqual((st["question_options"] as? [String])?.count, 4)
+    XCTAssertEqual(st["client_action"] as? String, "answer_question_in_gemini")
+    XCTAssertTrue((st["next_step"] as? String ?? "").contains("answer_question"))
+
+    let watchEvt = try client.watch(
+      jobIDs: [jobID], pollSeconds: 0.1, maxWait: 2.0, blockerGrace: 0.15)
+    XCTAssertEqual(watchEvt["event"] as? String, "question_required")
+    XCTAssertEqual(watchEvt["triggered_ids"] as? [String], [jobID])
+    XCTAssertEqual(watchEvt["client_action"] as? String, "answer_question_in_gemini")
+    let qMap = try XCTUnwrap(watchEvt["questions"] as? [String: [String: Any]])
+    XCTAssertEqual(qMap[jobID]?["question"] as? String, zhMatch.question)
+    XCTAssertEqual((qMap[jobID]?["options"] as? [String])?.count, 4)
+
+    // 6. MCP answer_question strict validation and read-only token rejection.
+    let server = MCPServer(client: client)
+    XCTAssertFalse(MCPServer.readOnlyToolNames.contains("answer_question"))
+    let roBlocked = server.handleRequest(
+      id: 90, method: "tools/call",
+      params: ["name": "answer_question", "arguments": ["job_id": jobID, "choice": 1]],
+      readOnlyOnly: true)
+    XCTAssertEqual((roBlocked["error"] as? [String: Any])?["code"] as? Int, -32003)
+
+    let bothArgs = server.handleRequest(
+      id: 91, method: "tools/call",
+      params: [
+        "name": "answer_question",
+        "arguments": ["job_id": jobID, "choice": 1, "text": "custom"],
+      ])
+    XCTAssertEqual((bothArgs["result"] as? [String: Any])?["isError"] as? Bool, true)
+
+    let badChoice = server.handleRequest(
+      id: 92, method: "tools/call",
+      params: ["name": "answer_question", "arguments": ["job_id": jobID, "choice": 0]])
+    XCTAssertEqual((badChoice["result"] as? [String: Any])?["isError"] as? Bool, true)
+
+    let html = MCPAppUI.renderHTML(version: workerAppVersion)
+    XCTAssertTrue(html.contains("awaiting_question"))
   }
 }
