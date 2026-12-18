@@ -2174,4 +2174,79 @@ final class GeminiWorkerTests: XCTestCase {
     XCTAssertFalse(isRestoreMainWindowMenuItemTitle("设置…", inWindowMenu: true))
     XCTAssertFalse(isRestoreMainWindowMenuItemTitle("进入全屏幕", inWindowMenu: true))
   }
+
+  func testResilientModelAndThinkingPopoverDiscovery() {
+    // 1. Checkmark-prefixed & split title+subtitle labels parse cleanly (Issue #16).
+    XCTAssertEqual(modelName("✓ 代码和复杂工作 4 Carbon"), "carbon")
+    XCTAssertEqual(modelName("日常帮助 4 Hydrogen"), "hydrogen")
+    XCTAssertEqual(modelName("更深入的分析 新 4 Neon"), "neon")
+    XCTAssertEqual(modelName("✓ 自动 根据需求调整回答"), "auto")
+    XCTAssertEqual(levelName("✓ 高"), "high")
+    XCTAssertEqual(levelName("✓ High"), "high")
+    XCTAssertEqual(levelName("中"), "medium")
+    XCTAssertEqual(levelName("低"), "low")
+
+    // 2. Deeply nested macOS 26 SwiftUI popover (AXPopover -> AXGroup -> AXScrollArea -> AXGroup -> AXButton)
+    // is extracted completely (whereas hardcoded 2-level flatMap previously returned []).
+    let deepPopover = PopoverNodeSnapshot(
+      role: "AXPopover", identifier: "", label: "", pressable: false, index: 0,
+      children: [
+        PopoverNodeSnapshot(
+          role: kAXGroupRole, identifier: "", label: "", pressable: false, index: 1,
+          children: [
+            PopoverNodeSnapshot(
+              role: kAXScrollAreaRole, identifier: "", label: "", pressable: false, index: 2,
+              children: [
+                PopoverNodeSnapshot(
+                  role: kAXGroupRole, identifier: "", label: "", pressable: false, index: 3,
+                  children: [
+                    PopoverNodeSnapshot(
+                      role: kAXButtonRole, identifier: "", label: "自动 根据需求调整回答", pressable: false,
+                      index: 4, children: []),
+                    PopoverNodeSnapshot(
+                      role: kAXButtonRole, identifier: "", label: "日常帮助 4 Hydrogen", pressable: false,
+                      index: 5, children: []),
+                    PopoverNodeSnapshot(
+                      role: kAXButtonRole, identifier: "", label: "更深入的分析 新 4 Neon", pressable: false,
+                      index: 6, children: []),
+                    PopoverNodeSnapshot(
+                      role: kAXButtonRole, identifier: "", label: "✓ 代码和复杂工作 4 Carbon", pressable: false,
+                      index: 7, children: []),
+                    PopoverNodeSnapshot(
+                      role: kAXButtonRole, identifier: "", label: "思考等级", pressable: false,
+                      index: 8, children: []),
+                  ])
+              ])
+          ])
+      ])
+    XCTAssertEqual(extractMenuOptionIndices(from: [deepPopover]), [4, 5, 6, 7, 8])
+
+    // 3. AXMenu -> AXMenuItem and clickable AXGroup fallbacks also extract cleanly.
+    let nsMenu = PopoverNodeSnapshot(
+      role: "AXMenu", identifier: "", label: "", pressable: false, index: 0,
+      children: [
+        PopoverNodeSnapshot(role: kAXMenuItemRole, identifier: "", label: "低", pressable: false, index: 1, children: []),
+        PopoverNodeSnapshot(role: kAXMenuItemRole, identifier: "", label: "中", pressable: false, index: 2, children: []),
+        PopoverNodeSnapshot(role: kAXMenuItemRole, identifier: "", label: "高", pressable: false, index: 3, children: []),
+      ])
+    XCTAssertEqual(extractMenuOptionIndices(from: [nsMenu]), [1, 2, 3])
+
+    let pressableGroupPopover = PopoverNodeSnapshot(
+      role: "AXPopover", identifier: "", label: "", pressable: false, index: 0,
+      children: [
+        PopoverNodeSnapshot(role: kAXGroupRole, identifier: "", label: "4 Hydrogen", pressable: true, index: 10, children: []),
+        PopoverNodeSnapshot(role: kAXGroupRole, identifier: "", label: "4 Carbon", pressable: true, index: 11, children: []),
+      ])
+    XCTAssertEqual(extractMenuOptionIndices(from: [pressableGroupPopover]), [10, 11])
+
+    // 4. Semantic container selection cleanly distinguishes model popover vs thinking submenu vs unrelated popover
+    // even when popovers are attached to window/app instead of selector.children.
+    let containers: [(optionLabels: [String], isDirectAnchorChild: Bool)] = [
+      (optionLabels: ["关闭", "帮助"], isDirectAnchorChild: false),
+      (optionLabels: ["自动", "日常帮助 4 Hydrogen", "更深入的分析 4 Neon", "代码和复杂工作 4 Carbon", "思考等级"], isDirectAnchorChild: false),
+      (optionLabels: ["低", "中", "高"], isDirectAnchorChild: false),
+    ]
+    XCTAssertEqual(selectMatchingMenuContainerIndex(containers: containers, kind: .model), 1)
+    XCTAssertEqual(selectMatchingMenuContainerIndex(containers: containers, kind: .thinking), 2)
+  }
 }

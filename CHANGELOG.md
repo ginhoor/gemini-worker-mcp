@@ -2,6 +2,14 @@
 
 All notable changes to **Gemini Worker MCP** are documented in this file.
 
+## [3.5.4] - 2026-12-18
+
+### Fixed
+- **Fix `model_menu_missing` / `thinking_menu_missing` when Gemini's model picker popover opens on macOS 26 (#16) (`App/Desktop.swift`)**:
+  - Replaced the brittle 2-level hardcoded `AXPopover -> child -> child -> AXButton` lookup in `choices(_:)` / `selectModel(...)` with recursive bounded option extraction (`extractMenuOptionIndices` / `collectMenuOptions`) supporting arbitrary SwiftUI popover nesting depths, `AXMenuItem` / `AXRadioButton` / `AXCheckBox` / clickable `AXGroup` rows, and combined title + subtitle child text (`menuOptionLabel`, e.g., `"代码和复杂工作 4 Carbon"`).
+  - Expanded open-popover discovery (`candidatePopoverContainers`) across `anchor.children`, `composer`, `pane`, `window.children`, auxiliary `NSPopoverWindow`s on `app.AXWindows`, and `kAXFocusedUIElementAttribute` parent climb — with semantic disambiguation (`selectMatchingMenuContainerIndex`) between the model popover and thinking-level submenu.
+  - Reuses an already-open model popover instead of toggling it closed on retry, strips leading checkmark glyphs (`✓`) in `modelName` / `levelName`, cleanly cancels open popovers on errors, and applies the same multi-container lookup to the Task folder menu (`attach`) and `clearComposer`.
+
 ## [3.5.3] - 2026-12-17
 
 ### Added

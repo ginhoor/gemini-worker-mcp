@@ -307,6 +307,7 @@ func resolveComposerPanel(in right: AX) -> (panel: AX, box: AX)? {
 }
 
 struct Screen {
+  let window: AX
   let pane: AX
   let composer: AX?
   let box: AX?
@@ -378,6 +379,7 @@ struct Screen {
     // Check for an interactive multiple-choice question overlay BEFORE resolving the composer,
     // so a conversation asking a clarifying question never triggers `composer_not_ready` or blocks other jobs.
     if findInteractiveQuestionCard(in: right) != nil {
+      self.window = w
       self.outline = outline
       self.newChatButton = newChat
       self.knownButtons = cached
@@ -392,6 +394,7 @@ struct Screen {
     guard let resolved = resolveComposerPanel(in: right) else {
       throw Problem("composer_not_ready")
     }
+    self.window = w
     self.outline = outline
     self.newChatButton = newChat
     self.knownButtons = cached
@@ -566,8 +569,17 @@ func normalizeModelSlug(_ raw: String) -> String {
   return v
 }
 
+func stripLeadingSelectionMark(_ raw: String) -> String {
+  var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+  while let first = s.first, ["✓", "✔", "☑", "•", "·"].contains(first) {
+    s.removeFirst()
+    s = s.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+  return s
+}
+
 func modelName(_ s: String, extraModels: [String] = []) -> String? {
-  let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+  let trimmed = stripLeadingSelectionMark(s)
   guard !trimmed.isEmpty, !isThinkingSubmenuLabel(trimmed) else { return nil }
   let v = trimmed.lowercased()
   if v.hasPrefix("自动") || v.hasPrefix("自動") || v.hasPrefix("auto") { return "auto" }
@@ -581,65 +593,331 @@ func modelName(_ s: String, extraModels: [String] = []) -> String? {
   return slug
 }
 func levelName(_ s: String) -> String? {
-  let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+  let trimmed = stripLeadingSelectionMark(s)
   let lower = trimmed.lowercased()
   for (name, cns) in [("low", ["低"]), ("medium", ["中"]), ("high", ["高"])] {
     if cns.contains(where: { trimmed.hasPrefix($0) }) || lower.hasPrefix(name) { return name }
   }
   return nil
 }
-func choices(_ btn: AX) -> [AX] {
-  btn.children.filter { $0.role == "AXPopover" }.flatMap { $0.children }.flatMap { $0.children }
-    .filter { $0.role == "AXButton" }
+
+// MARK: - Resilient Popover & Menu Discovery (macOS 14 / 15 / 26 / 27)
+
+struct PopoverNodeSnapshot {
+  let role: String
+  let identifier: String
+  let label: String
+  let pressable: Bool
+  let index: Int
+  let children: [PopoverNodeSnapshot]
 }
-func selectModel(_ s: Screen, _ model: String, _ level: String?, extraModels: [String] = []) throws {
+
+enum PopoverMenuKind: Equatable {
+  case model
+  case thinking
+}
+
+private let menuOptionRoles: Set<String> = [
+  kAXButtonRole, kAXMenuItemRole, kAXRadioButtonRole, kAXCheckBoxRole,
+]
+
+func isRecognizedModelMenuOptionLabel(_ rawLabel: String, extraModels: [String] = []) -> Bool {
+  let trimmed = stripLeadingSelectionMark(rawLabel)
+  guard !trimmed.isEmpty else { return false }
+  if isThinkingSubmenuLabel(trimmed) { return true }
+  let lower = trimmed.lowercased()
+  if lower.hasPrefix("自动") || lower.hasPrefix("自動") || lower.hasPrefix("auto") { return true }
+  let known = extraModels.map(normalizeModelSlug).filter { !$0.isEmpty } + builtInModelNames
+  return known.contains { lower.contains($0) }
+}
+
+func extractMenuOptionIndices(from roots: [PopoverNodeSnapshot], maxDepth: Int = 8) -> [Int] {
+  var primary: [Int] = []
+  var fallbackPressable: [Int] = []
+  func visit(_ node: PopoverNodeSnapshot, depth: Int) {
+    if node.role == kAXOutlineRole || node.role == kAXTextAreaRole || node.role == kAXSheetRole {
+      return
+    }
+    if menuOptionRoles.contains(node.role) {
+      if node.identifier != "tab_stop_model_selector" {
+        primary.append(node.index)
+      }
+      // Treat interactive buttons / menu items as leaves.
+      return
+    }
+    if node.pressable
+      && (node.role == kAXGroupRole || node.role == kAXRowRole || node.role == kAXCellRole)
+      && !node.label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    {
+      fallbackPressable.append(node.index)
+    }
+    guard depth < maxDepth else { return }
+    for child in node.children {
+      visit(child, depth: depth + 1)
+    }
+  }
+  for root in roots {
+    visit(root, depth: 0)
+  }
+  return primary.isEmpty ? fallbackPressable : primary
+}
+
+func selectMatchingMenuContainerIndex(
+  containers: [(optionLabels: [String], isDirectAnchorChild: Bool)],
+  kind: PopoverMenuKind,
+  extraModels: [String] = []
+) -> Int? {
+  // Pass 1: semantic match (strongest signal, works even when popovers attach to window/app on macOS 26).
+  for (idx, container) in containers.enumerated() where !container.optionLabels.isEmpty {
+    switch kind {
+    case .model:
+      let hits = container.optionLabels.filter {
+        isRecognizedModelMenuOptionLabel($0, extraModels: extraModels)
+      }.count
+      if hits >= 2 || (container.isDirectAnchorChild && hits >= 1) {
+        return idx
+      }
+    case .thinking:
+      let hits = container.optionLabels.filter { levelName($0) != nil }.count
+      if hits >= 2 || (container.isDirectAnchorChild && hits >= 1) {
+        return idx
+      }
+    }
+  }
+  // Pass 2: direct anchor child fallback (preserves custom/localized labels attached directly to selector/sub).
+  if let directIdx = containers.firstIndex(where: {
+    $0.isDirectAnchorChild && !$0.optionLabels.isEmpty
+  }) {
+    return directIdx
+  }
+  return nil
+}
+
+func menuOptionLabel(_ element: AX) -> String {
+  let direct = element.label.trimmingCharacters(in: .whitespacesAndNewlines)
+  var parts: [String] = []
+  if !direct.isEmpty { parts.append(direct) }
+  let childTexts = collectAXButtonTexts(from: element.children, maxDepth: 3, limit: 12)
+  for text in childTexts {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { continue }
+    if !parts.contains(where: { $0.contains(trimmed) }) {
+      parts.append(trimmed)
+    }
+  }
+  return parts.joined(separator: " ")
+}
+
+private func collectMenuOptions(in container: AX, maxDepth: Int = 8, limit: Int = 240) -> [AX] {
+  var primary: [AX] = []
+  var fallbackPressable: [AX] = []
+  var visited = 0
+  func visit(_ node: AX, depth: Int) {
+    guard visited < limit else { return }
+    visited += 1
+    let role = node.role
+    if role == kAXOutlineRole || role == kAXTextAreaRole || role == kAXSheetRole { return }
+    if menuOptionRoles.contains(role) {
+      if node.id != "tab_stop_model_selector" {
+        primary.append(node)
+      }
+      return
+    }
+    if (role == kAXGroupRole || role == kAXRowRole || role == kAXCellRole)
+      && axElementSupportsPress(node)
+    {
+      let lbl = menuOptionLabel(node)
+      if !lbl.isEmpty {
+        fallbackPressable.append(node)
+      }
+    }
+    guard depth < maxDepth else { return }
+    for child in node.children.prefix(40) {
+      visit(child, depth: depth + 1)
+    }
+  }
+  visit(container, depth: 0)
+  return primary.isEmpty ? fallbackPressable : primary
+}
+
+func choices(_ btn: AX) -> [AX] {
+  var collected: [AX] = []
+  for child in btn.children where child.role == "AXPopover" || child.role == "AXMenu" {
+    collected.append(contentsOf: collectMenuOptions(in: child))
+  }
+  return collected
+}
+
+private func candidatePopoverContainers(
+  app: AX, screen: Screen, anchor: AX
+) -> [(container: AX, isDirectAnchorChild: Bool)] {
+  var result: [(AX, Bool)] = []
+  func appendUnique(_ el: AX, direct: Bool) {
+    if !result.contains(where: { CFEqual($0.0, el) }) {
+      result.append((el, direct))
+    }
+  }
+  // 1. Direct children of the anchor button (macOS 27 standard SwiftUI popover path).
+  for child in anchor.children where child.role == "AXPopover" || child.role == "AXMenu" {
+    appendUnique(child, direct: true)
+  }
+  // 2. Composer and right-pane children.
+  for child in screen.controls where child.role == "AXPopover" || child.role == "AXMenu" {
+    appendUnique(child, direct: false)
+  }
+  for child in screen.pane.children where child.role == "AXPopover" || child.role == "AXMenu" {
+    appendUnique(child, direct: false)
+  }
+  // 3. Main window children (macOS 26 often attaches NSPopover / AXMenu to the parent window).
+  for child in screen.window.children {
+    let r = child.role
+    if r == "AXPopover" || r == "AXMenu" {
+      appendUnique(child, direct: false)
+    } else if r == kAXGroupRole {
+      for grand in child.children where grand.role == "AXPopover" || grand.role == "AXMenu" {
+        appendUnique(grand, direct: false)
+      }
+    }
+  }
+  // 4. Separate auxiliary popover windows & top-level app popovers/menus (macOS 26 NSPopoverWindow).
+  if let appWindows = ax(app, "AXWindows") as? [AX] {
+    for w in appWindows {
+      if CFEqual(w, screen.window) || w.id == "open-panel" || isGeminiSettingsWindow(w) {
+        continue
+      }
+      let subrole = ax(w, kAXSubroleAttribute) as? String ?? ""
+      if subrole != kAXStandardWindowSubrole {
+        appendUnique(w, direct: false)
+      }
+    }
+  }
+  if let appChildren = ax(app, kAXChildrenAttribute) as? [AX] {
+    for child in appChildren where child.role == "AXPopover" || child.role == "AXMenu" {
+      appendUnique(child, direct: false)
+    }
+  }
+  // 5. Focused UI element parent climb (universal fallback: macOS focuses the first item when a popover opens).
+  if let focused = asAXElement(ax(app, kAXFocusedUIElementAttribute)) {
+    var cursor: AX? = focused
+    for _ in 0..<10 {
+      guard let el = cursor else { break }
+      let r = el.role
+      if r == "AXPopover" || r == "AXMenu" {
+        appendUnique(el, direct: false)
+        break
+      }
+      if r == kAXWindowRole {
+        if !CFEqual(el, screen.window) && !isGeminiSettingsWindow(el) && el.id != "open-panel" {
+          appendUnique(el, direct: false)
+        }
+        break
+      }
+      cursor = asAXElement(ax(el, kAXParentAttribute))
+    }
+  }
+  return result
+}
+
+private func findMenuPopover(
+  app: AX, screen: Screen, anchor: AX, kind: PopoverMenuKind, extraModels: [String] = []
+) -> (container: AX, options: [AX])? {
+  let rawContainers = candidatePopoverContainers(app: app, screen: screen, anchor: anchor)
+  guard !rawContainers.isEmpty else { return nil }
+  var optionsPerContainer: [[AX]] = []
+  var descriptors: [(optionLabels: [String], isDirectAnchorChild: Bool)] = []
+  for entry in rawContainers {
+    let opts = collectMenuOptions(in: entry.container)
+    optionsPerContainer.append(opts)
+    descriptors.append((opts.map(menuOptionLabel), entry.isDirectAnchorChild))
+  }
+  guard
+    let chosenIdx = selectMatchingMenuContainerIndex(
+      containers: descriptors, kind: kind, extraModels: extraModels)
+  else { return nil }
+  return (rawContainers[chosenIdx].container, optionsPerContainer[chosenIdx])
+}
+
+private func dismissMenuPopover(_ container: AX, options: [AX], anchor: AX) {
+  AXUIElementPerformAction(container, "AXCancel" as CFString)
+  AXUIElementPerformAction(anchor, "AXCancel" as CFString)
+  if let selected = options.first(where: { $0.selected }) {
+    selected.press(0.5)
+  }
+}
+
+func selectModel(
+  _ app: AX, _ s: Screen, _ model: String, _ level: String?, extraModels: [String] = []
+) throws {
   let selector = try need(s.selector, "model_picker_missing")
   let wanted = normalizeModelSlug(model)
-  func models() throws -> [AX] {
+  func openModelMenu() throws -> (container: AX, options: [AX]) {
+    if let existing = findMenuPopover(
+      app: app, screen: s, anchor: selector, kind: .model, extraModels: extraModels),
+      !existing.options.isEmpty
+    {
+      return existing
+    }
     selector.press()
-    return try until(2, "model_menu_missing") {
-      let m = choices(selector)
-      return m.isEmpty ? nil : m
+    return try until(3, "model_menu_missing") {
+      findMenuPopover(app: app, screen: s, anchor: selector, kind: .model, extraModels: extraModels)
+    }
+  }
+  func waitPopoverClosed(_ errorCode: String) throws {
+    try until(2.5, errorCode) {
+      let directClosed = selector.children.filter {
+        $0.role == "AXPopover" || $0.role == "AXMenu"
+      }.isEmpty
+      let stillOpen =
+        findMenuPopover(
+          app: app, screen: s, anchor: selector, kind: .model, extraModels: extraModels) != nil
+      return (directClosed && !stillOpen) ? true : nil
     }
   }
   if modelName(selector.label, extraModels: extraModels) != wanted {
-    let options = try models()
+    let (container, options) = try openModelMenu()
     guard let option = options.first(where: {
-      modelName($0.label, extraModels: extraModels) == wanted
-        || normalizeModelSlug($0.label) == wanted
-        || $0.label.lowercased().contains(wanted)
+      let lbl = menuOptionLabel($0)
+      return modelName(lbl, extraModels: extraModels) == wanted
+        || normalizeModelSlug(lbl) == wanted
+        || lbl.lowercased().contains(wanted)
     }) else {
-      options.first { $0.selected }?.press()
+      dismissMenuPopover(container, options: options, anchor: selector)
       throw Problem("model_unavailable")
     }
     option.press()
     try until(3, "model_not_applied") {
       let current = modelName(selector.label, extraModels: extraModels)
-      return (current == wanted || selector.label.lowercased().contains(wanted))
-        && selector.children.isEmpty ? true : nil
+      let matches = current == wanted || selector.label.lowercased().contains(wanted)
+      let directClosed = selector.children.filter {
+        $0.role == "AXPopover" || $0.role == "AXMenu"
+      }.isEmpty
+      let stillOpen =
+        findMenuPopover(
+          app: app, screen: s, anchor: selector, kind: .model, extraModels: extraModels) != nil
+      return (matches && directClosed && !stillOpen) ? true : nil
     }
   }
   if let level {
     for pass in 0...1 {
-      let options = try models()
+      let (modelContainer, options) = try openModelMenu()
       guard
-        let sub = options.first(where: { isThinkingSubmenuLabel($0.label) })
+        let sub = options.first(where: { isThinkingSubmenuLabel(menuOptionLabel($0)) })
       else {
-        options.first { $0.selected }?.press()
+        dismissMenuPopover(modelContainer, options: options, anchor: selector)
         throw Problem("thinking_unavailable")
       }
       sub.press()
-      let levels: [AX] = try until(2, "thinking_menu_missing") {
-        let c = choices(sub)
-        return c.isEmpty ? nil : c
+      let (thinkingContainer, levels): (AX, [AX]) = try until(3, "thinking_menu_missing") {
+        findMenuPopover(app: app, screen: s, anchor: sub, kind: .thinking)
       }
-      guard let option = levels.first(where: { levelName($0.label) == level }) else {
-        levels.first { $0.selected }?.press()
+      guard let option = levels.first(where: { levelName(menuOptionLabel($0)) == level }) else {
+        dismissMenuPopover(thinkingContainer, options: levels, anchor: sub)
+        dismissMenuPopover(modelContainer, options: options, anchor: selector)
         throw Problem("thinking_unavailable")
       }
       let already = option.selected
       option.press()
-      try until(2, "thinking_menu_still_open") { selector.children.isEmpty ? true : nil }
+      try waitPopoverClosed("thinking_menu_still_open")
       if already { return }
       try require(pass == 0, "thinking_not_applied")
     }
@@ -667,11 +945,20 @@ func connectedFolderPath(_ item: String) -> String? {
 func attach(_ app: AX, _ s: Screen, _ path: String) throws {
   let btn = try need(folderButton(s), "folder_button_missing")
   btn.press(0.35)
-  let menu: AX = try until(3, "folder_menu_missing") { s.controls.first { $0.role == "AXMenu" } }
+  let menu: AX = try until(3, "folder_menu_missing") {
+    if let direct = s.controls.first(where: { $0.role == "AXMenu" }) { return direct }
+    let candidates = candidatePopoverContainers(app: app, screen: s, anchor: btn)
+    return candidates.first(where: {
+      !collectMenuOptions(in: $0.container).isEmpty
+    })?.container
+  }
   var matches: [AX] = []
-  for item in menu.walk(5, limit: 1500) where item.role == "AXMenuItem" {
-    let paths = item.children.filter { $0.role == "AXStaticText" }.map { $0.text }
-    if paths.contains(where: { connectedFolderPath($0) == path }) {
+  for item in menu.walk(6, limit: 1500) where menuOptionRoles.contains(item.role) {
+    var pathCandidates = item.children.filter { $0.role == "AXStaticText" }.map { $0.text }
+    pathCandidates.append(contentsOf: collectAXButtonTexts(from: item.children, maxDepth: 2, limit: 8))
+    let directLabel = item.label
+    if !directLabel.isEmpty { pathCandidates.append(directLabel) }
+    if pathCandidates.contains(where: { connectedFolderPath($0) == path }) {
       matches.append(item)
     }
   }
@@ -1063,7 +1350,7 @@ func dispatchTurn(
     }
     s = try ensureIdleScreen(app, s, recentWorkerPrompts: recentWorkerPrompts)
     try require(!containsSelection(s), "existing_attachment")
-    try selectModel(s, model, r.thinking, extraModels: extraModels)
+    try selectModel(app, s, model, r.thinking, extraModels: extraModels)
     if let folder = r.folder {
       let live = try Screen(app)
       try require(
@@ -2112,13 +2399,17 @@ func clearComposer(_ app: AX) throws -> ClearReport {
   }
   var s = try Screen(app)
   report.current = s.current
-  for menu in s.controls where menu.role == "AXMenu" {
+  for menu in s.controls where menu.role == "AXMenu" || menu.role == "AXPopover" {
     AXUIElementPerformAction(menu, "AXCancel" as CFString)
+    report.closedMenus += 1
+  }
+  for child in s.window.children where child.role == "AXMenu" || child.role == "AXPopover" {
+    AXUIElementPerformAction(child, "AXCancel" as CFString)
     report.closedMenus += 1
   }
   if let selector = s.selector, !selector.children.isEmpty {
     AXUIElementPerformAction(selector, "AXCancel" as CFString)
-    for pop in selector.children where pop.role == "AXPopover" {
+    for pop in selector.children where pop.role == "AXPopover" || pop.role == "AXMenu" {
       AXUIElementPerformAction(pop, "AXCancel" as CFString)
     }
     report.closedMenus += 1
