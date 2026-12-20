@@ -12,7 +12,7 @@
 
 ## 项目状态与功能概览
 
-**维护状态：活跃维护中。** 当前稳定版为 [v3.5.4](https://github.com/ginhoor/gemini-worker-mcp/releases/tag/v3.5.4)。主分支会运行 GitHub Actions CI，稳定版本通过 [GitHub Releases](https://github.com/ginhoor/gemini-worker-mcp/releases) 发布。欢迎通过 [Issues](https://github.com/ginhoor/gemini-worker-mcp/issues) 报告问题或提出功能建议，也欢迎按 [CONTRIBUTING.md](CONTRIBUTING.md) 提交 Pull Request。
+**维护状态：活跃维护中。** 当前稳定版为 [v3.5.5](https://github.com/ginhoor/gemini-worker-mcp/releases/tag/v3.5.5)。主分支会运行 GitHub Actions CI，稳定版本通过 [GitHub Releases](https://github.com/ginhoor/gemini-worker-mcp/releases) 发布。欢迎通过 [Issues](https://github.com/ginhoor/gemini-worker-mcp/issues) 报告问题或提出功能建议，也欢迎按 [CONTRIBUTING.md](CONTRIBUTING.md) 提交 Pull Request。
 
 | 能力 | 说明 |
 | --- | --- |
