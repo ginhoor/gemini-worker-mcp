@@ -631,6 +631,29 @@ func isRecognizedModelMenuOptionLabel(_ rawLabel: String, extraModels: [String] 
   return known.contains { lower.contains($0) }
 }
 
+private func isNestedMenuOptionContainer(_ node: PopoverNodeSnapshot) -> Bool {
+  guard node.role == kAXMenuItemRole else { return false }
+  return node.children.contains { child in
+    child.role == kAXScrollAreaRole
+      || menuOptionRoles.contains(child.role)
+      || child.children.contains { menuOptionRoles.contains($0.role) }
+  }
+}
+
+func isNestedMenuOptionContainer(_ element: AX) -> Bool {
+  guard element.role == kAXMenuItemRole else { return false }
+  for child in element.children.prefix(8) {
+    let childRole = child.role
+    if childRole == kAXScrollAreaRole || menuOptionRoles.contains(childRole) {
+      return true
+    }
+    if child.children.prefix(8).contains(where: { menuOptionRoles.contains($0.role) }) {
+      return true
+    }
+  }
+  return false
+}
+
 func extractMenuOptionIndices(from roots: [PopoverNodeSnapshot], maxDepth: Int = 8) -> [Int] {
   var primary: [Int] = []
   var fallbackPressable: [Int] = []
@@ -638,7 +661,7 @@ func extractMenuOptionIndices(from roots: [PopoverNodeSnapshot], maxDepth: Int =
     if node.role == kAXOutlineRole || node.role == kAXTextAreaRole || node.role == kAXSheetRole {
       return
     }
-    if menuOptionRoles.contains(node.role) {
+    if menuOptionRoles.contains(node.role) && !isNestedMenuOptionContainer(node) {
       if node.identifier != "tab_stop_model_selector" {
         primary.append(node.index)
       }
@@ -717,7 +740,7 @@ private func collectMenuOptions(in container: AX, maxDepth: Int = 8, limit: Int 
     visited += 1
     let role = node.role
     if role == kAXOutlineRole || role == kAXTextAreaRole || role == kAXSheetRole { return }
-    if menuOptionRoles.contains(role) {
+    if menuOptionRoles.contains(role) && !isNestedMenuOptionContainer(node) {
       if node.id != "tab_stop_model_selector" {
         primary.append(node)
       }
@@ -953,11 +976,15 @@ func attach(_ app: AX, _ s: Screen, _ path: String) throws {
     })?.container
   }
   var matches: [AX] = []
-  for item in menu.walk(6, limit: 1500) where menuOptionRoles.contains(item.role) {
+  for item in menu.walk(6, limit: 1500)
+  where menuOptionRoles.contains(item.role) && !isNestedMenuOptionContainer(item) {
     var pathCandidates = item.children.filter { $0.role == "AXStaticText" }.map { $0.text }
     pathCandidates.append(contentsOf: collectAXButtonTexts(from: item.children, maxDepth: 2, limit: 8))
     let directLabel = item.label
     if !directLabel.isEmpty { pathCandidates.append(directLabel) }
+    let directValue = (axValue(item, kAXValueAttribute) as? String)?
+      .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if !directValue.isEmpty { pathCandidates.append(directValue) }
     if pathCandidates.contains(where: { connectedFolderPath($0) == path }) {
       matches.append(item)
     }
