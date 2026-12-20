@@ -1,7 +1,7 @@
 # Template Homebrew Cask for publishing in a tap (e.g. homebrew-tap/Casks/gemini-worker.rb).
 # Update `version` and `sha256` from SHA256SUMS.txt on each GitHub Release.
 cask "gemini-worker" do
-  version "3.5.4"
+  version "3.5.5"
   sha256 :no_check # Replace with SHA-256 from Gemini-Worker-v#{version}-macos.zip / SHA256SUMS.txt
 
   url "https://github.com/ginhoor/gemini-worker-mcp/releases/download/v#{version}/Gemini-Worker-v#{version}-macos.zip"

@@ -2,6 +2,13 @@
 
 All notable changes to **Gemini Worker MCP** are documented in this file.
 
+## [3.5.5] - 2026-12-20
+
+### Fixed
+- **Fix false `folder_not_connected` on Gemini `1.159.4+` scrollable/searchable Task folder menu (#30, thanks @550934135-lgtm) (`App/Desktop.swift`)**:
+  - Detected and skipped outer container `AXMenuItem` wrappers (`ConnectedFolderScrollMenuItem`: `AXMenu -> AXMenuItem -> AXScrollArea -> AXMenuItem`) via `isNestedMenuOptionContainer` so `attach(_:_:_:)` matches only the leaf folder item instead of double-matching both container and leaf.
+  - Added direct `kAXValueAttribute` inspection (`~/...`) on leaf folder items in `attach(_:_:_:)` and updated `collectMenuOptions` / `extractMenuOptionIndices` to traverse through nested container `AXMenuItem`s.
+
 ## [3.5.4] - 2026-12-18
 
 ### Fixed
