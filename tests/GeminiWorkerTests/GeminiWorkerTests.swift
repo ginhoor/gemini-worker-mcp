@@ -2248,5 +2248,37 @@ final class GeminiWorkerTests: XCTestCase {
     ]
     XCTAssertEqual(selectMatchingMenuContainerIndex(containers: containers, kind: .model), 1)
     XCTAssertEqual(selectMatchingMenuContainerIndex(containers: containers, kind: .thinking), 2)
+
+    // 5. Gemini ConnectedFolderScrollMenuItem wraps leaf AXMenuItems inside AXMenuItem -> AXScrollArea.
+    // The outer container AXMenuItem must be traversed rather than returned as a selectable option.
+    let scrollableFolderMenu = PopoverNodeSnapshot(
+      role: "AXMenu", identifier: "", label: "", pressable: false, index: 0,
+      children: [
+        PopoverNodeSnapshot(
+          role: kAXMenuItemRole, identifier: "", label: "", pressable: false, index: 1,
+          children: [
+            PopoverNodeSnapshot(
+              role: kAXGroupRole, identifier: "", label: "搜索文件夹", pressable: false, index: 2,
+              children: [])
+          ]),
+        PopoverNodeSnapshot(
+          role: kAXMenuItemRole, identifier: "", label: "", pressable: false, index: 3,
+          children: [
+            PopoverNodeSnapshot(
+              role: kAXScrollAreaRole, identifier: "", label: "", pressable: false, index: 4,
+              children: [
+                PopoverNodeSnapshot(
+                  role: kAXMenuItemRole, identifier: "", label: "vibcoding", pressable: true,
+                  index: 5, children: []),
+                PopoverNodeSnapshot(
+                  role: kAXMenuItemRole, identifier: "", label: "a1234", pressable: true,
+                  index: 6, children: []),
+              ])
+          ]),
+        PopoverNodeSnapshot(
+          role: kAXMenuItemRole, identifier: "performAction", label: "添加新文件夹…", pressable: true,
+          index: 7, children: []),
+      ])
+    XCTAssertEqual(extractMenuOptionIndices(from: [scrollableFolderMenu]), [1, 5, 6, 7])
   }
 }
