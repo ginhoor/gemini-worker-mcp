@@ -31,6 +31,7 @@ struct Preferences: Equatable {
   var customModels: [String] = []
   var fixedHome = false
   var folders = [String: String]()
+  var mcpGenerateImageEnabled = true
 
   var availableTaskModels: [String] {
     var out = Self.models
@@ -105,6 +106,8 @@ struct Preferences: Equatable {
     let queueExpireSeconds = json["queue_expire_seconds"] as? Int ?? Self.defaultQueueExpireSeconds
     let checkForUpdates = json["check_for_updates"] as? Bool ?? Self.defaultCheckForUpdates
     let language = AppLanguage.parse(json["language"] as? String)
+    let mcpTools = json["mcp_tools"] as? [String: Any]
+    let mcpGenerateImageEnabled = mcpTools?["generate_image"] as? Bool ?? true
     try require(
       Self.maxRunningRange.contains(limit)
         && (restartMB == 0 || Self.autoRestartGeminiRange.contains(restartMB))
@@ -127,7 +130,8 @@ struct Preferences: Equatable {
       checkForUpdates: checkForUpdates,
       customModels: customModels,
       fixedHome: t["fixed_home"] as? Bool ?? false,
-      folders: json["folders"] as? [String: String] ?? [:]
+      folders: json["folders"] as? [String: String] ?? [:],
+      mcpGenerateImageEnabled: mcpGenerateImageEnabled
     )
   }
 
@@ -190,6 +194,9 @@ struct Preferences: Equatable {
     json["queue_expire_seconds"] = queueExpireSeconds
     json["check_for_updates"] = checkForUpdates
     json["custom_models"] = Self.parseCustomModels(customModels)
+    var mcpTools = (json["mcp_tools"] as? [String: Any]) ?? [:]
+    mcpTools["generate_image"] = mcpGenerateImageEnabled
+    json["mcp_tools"] = mcpTools
     let data = try JSONSerialization.data(
       withJSONObject: json, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
     guard try Data(contentsOf: file) == old else {

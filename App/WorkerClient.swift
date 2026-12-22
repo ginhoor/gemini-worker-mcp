@@ -91,6 +91,63 @@ struct WorkerClient {
     }
   }
 
+  static func isModelDowngraded(requested: String?, actual: String?) -> Bool {
+    guard let reqRaw = requested?.trimmingCharacters(in: .whitespacesAndNewlines), !reqRaw.isEmpty,
+      let actRaw = actual?.trimmingCharacters(in: .whitespacesAndNewlines), !actRaw.isEmpty
+    else { return false }
+    let req = normalizeModelSlug(reqRaw)
+    let act = normalizeModelSlug(actRaw)
+    guard !req.isEmpty, req != "auto", !act.isEmpty, act != "unknown" else { return false }
+    return req != act
+  }
+
+  static func structuredErrorInfo(
+    state: String,
+    error: String?,
+    workerState: String?,
+    awaitingApproval: Bool,
+    awaitingQuestion: Bool,
+    modelDowngraded: Bool
+  ) -> (code: String, responsibility: String)? {
+    if let ws = workerState, !ws.isEmpty, !Self.normalStates.contains(ws) {
+      return ("WINDOW_BLOCKED", "operator")
+    }
+    if awaitingQuestion {
+      return ("QUESTION_PENDING", "caller")
+    }
+    if awaitingApproval {
+      return ("APPROVAL_REQUIRED", "operator")
+    }
+    switch state {
+    case "done":
+      return modelDowngraded ? ("MODEL_DOWNGRADED", "upstream") : nil
+    case "unconfirmed":
+      if error == "gemini_failed_turn" { return ("GENERATION_FAILED", "upstream") }
+      return ("UNCONFIRMED_SEND", "operator")
+    case "canceled":
+      return ("JOB_CANCELED", "caller")
+    case "error":
+      switch error {
+      case "stalled_timeout":
+        return ("STALLED_TIMEOUT", "upstream")
+      case "gemini_session_ended":
+        return ("SESSION_ENDED", "upstream")
+      case "gemini_server_error", "gemini_failed_turn":
+        return ("GENERATION_FAILED", "upstream")
+      case "queue_expired":
+        return ("QUEUE_EXPIRED", "operator")
+      case "folder_not_connected", "folder_or_project_moved_or_missing":
+        return ("FOLDER_NOT_CONNECTED", "operator")
+      case "model_unavailable", "thinking_unavailable", "model_not_applied":
+        return ("MODEL_UNAVAILABLE", "operator")
+      default:
+        return ("EXECUTION_ERROR", "worker")
+      }
+    default:
+      return nil
+    }
+  }
+
   let dataDir: URL
   let configURL: URL
   let allowLaunch: Bool
@@ -379,7 +436,8 @@ struct WorkerClient {
     thinking: String? = nil,
     folder: String? = nil,
     timeout: Int = 600,
-    project: String? = nil
+    project: String? = nil,
+    attachments: [String]? = nil
   ) throws -> [String: Any] {
     let message = try validatePrompt(prompt, timeout: timeout)
     guard mode == "chat" || mode == "task" else {
@@ -430,6 +488,13 @@ struct WorkerClient {
       }
     }
 
+    let validatedAttachments: [String]
+    if let attachments, !attachments.isEmpty {
+      validatedAttachments = try SafeAttachmentReader.validatePaths(attachments)
+    } else {
+      validatedAttachments = []
+    }
+
     var req: [String: Any] = [
       "op": "submit",
       "mode": mode,
@@ -442,11 +507,16 @@ struct WorkerClient {
     if let proj = resolvedProject {
       req["project"] = proj
     }
+    if !validatedAttachments.isEmpty {
+      req["attachments"] = validatedAttachments
+    }
     return req
   }
 
-  func planImage(prompt: String, model: String?, aspectRatio: String?, outputDir: String?,
-    timeout: Int) throws -> [String: Any]
+  func planImage(
+    prompt: String, model: String?, aspectRatio: String?, outputDir: String?,
+    timeout: Int, attachments: [String]? = nil
+  ) throws -> [String: Any]
   {
     let description = try validatePrompt(prompt, timeout: timeout).prompt
     var instruction = "Use Gemini's built-in image generation to create and display the requested image."
@@ -456,7 +526,9 @@ struct WorkerClient {
       instruction += " Requested aspect ratio: \(ratio)."
     }
     instruction += " Include a short caption outside the image. If image generation is unavailable, say so."
-    var request = try plan(prompt: instruction + "\n\n" + description, model: model, timeout: timeout)
+    var request = try plan(
+      prompt: instruction + "\n\n" + description, model: model, timeout: timeout,
+      attachments: attachments)
     request["expectImage"] = true
     if let outputDir {
       request["imageOutputDirectory"] = try resolveDirectory(outputDir, aliases: [:])
@@ -800,6 +872,7 @@ struct WorkerClient {
     if row.state == "done" {
       out["restored"] = row.restored
       if includeAnswer {
+        out["incomplete"] = false
         out["answer"] = row.answer ?? NSNull()
         if let json = row.imageManifest {
           let store = ReplyImageStore(dataDir: dataDir, jobID: row.id)
@@ -810,6 +883,28 @@ struct WorkerClient {
           }
         }
       }
+    } else if !Self.busyStates.contains(row.state) {
+      let partial = row.answer?.trimmingCharacters(in: .whitespacesAndNewlines)
+      let hasPartial = row.incomplete || (partial != nil && !(partial!.isEmpty))
+      if hasPartial {
+        out["incomplete"] = true
+        if includeAnswer, let partial, !partial.isEmpty {
+          out["partial_answer"] = partial
+        }
+      }
+    }
+    let requestedModel = req["model"] as? String
+    if let actual = row.actualModel, !actual.isEmpty {
+      out["actual_model"] = actual
+    }
+    let modelDowngraded = Self.isModelDowngraded(requested: requestedModel, actual: row.actualModel)
+    if modelDowngraded {
+      out["model_downgraded"] = true
+      let lang = configuredLanguage(from: try? loadSettings())
+      out["model_downgrade_reason"] = L(
+        "请求模型为 \(requestedModel ?? "-")，但 Gemini 实际生效模型为 \(row.actualModel ?? "-")（可能因 Gemini 历史记录未开启或对应模型额度受限而被回退）。",
+        "Requested model '\(requestedModel ?? "-")' resolved to '\(row.actualModel ?? "-")' in Gemini (often caused by disabled Gemini History or model quota limits).",
+        lang: lang)
     }
     let cancelRequested = Self.busyStates.contains(row.state) && isCancelRequested(row.id)
     if cancelRequested {
@@ -818,6 +913,17 @@ struct WorkerClient {
     let awaitingApproval = (out["awaiting_approval"] as? Bool) == true
     let awaitingQuestion = (out["awaiting_question"] as? Bool) == true
     let approvalPrompt = out["approval_prompt"] as? String
+    if let errInfo = Self.structuredErrorInfo(
+      state: row.state,
+      error: row.error,
+      workerState: out["worker_state"] as? String,
+      awaitingApproval: awaitingApproval,
+      awaitingQuestion: awaitingQuestion,
+      modelDowngraded: modelDowngraded
+    ) {
+      out["error_code"] = errInfo.code
+      out["error_responsibility"] = errInfo.responsibility
+    }
     let action = Self.recommendedClientAction(
       state: row.state,
       error: row.error,
@@ -847,6 +953,138 @@ struct WorkerClient {
     return out
   }
 
+  func mcpGenerateImageEnabled() -> Bool {
+    guard let config = try? loadSettings(),
+      let mcpTools = config["mcp_tools"] as? [String: Any],
+      let enabled = mcpTools["generate_image"] as? Bool
+    else { return true }
+    return enabled
+  }
+
+  func isPaused() -> Bool {
+    FileManager.default.fileExists(atPath: dataDir.appendingPathComponent("paused").path)
+  }
+
+  func controlsSnapshot() throws -> [String: Any] {
+    let config = try loadSettings()
+    let chatCfg = (config["chat"] as? [String: Any]) ?? [:]
+    let taskCfg = (config["task"] as? [String: Any]) ?? [:]
+    let customModels = (config["custom_models"] as? [String]) ?? []
+    let maxRunning = (config["max_running"] as? Int) ?? Preferences.defaultMaxRunning
+    let genImgEnabled = mcpGenerateImageEnabled()
+    let taskModels = Preferences.models + customModels.filter { !Preferences.models.contains($0) }
+    let chatModels = ["auto"] + taskModels
+    return [
+      "paused": isPaused(),
+      "max_running": maxRunning,
+      "defaults": [
+        "chat": chatCfg,
+        "task": taskCfg,
+      ],
+      "custom_models": customModels,
+      "available_models": [
+        "chat": chatModels,
+        "task": taskModels,
+      ],
+      "mcp_tools": [
+        "generate_image": genImgEnabled,
+      ],
+    ]
+  }
+
+  func updateControls(
+    chatModel: String? = nil,
+    chatThinking: String? = nil,
+    taskModel: String? = nil,
+    maxRunning: Int? = nil,
+    generateImageEnabled: Bool? = nil,
+    paused: Bool? = nil
+  ) throws -> (payload: [String: Any], toolsChanged: Bool) {
+    let beforeGenImg = mcpGenerateImageEnabled()
+    let needsSettingsWrite =
+      chatModel != nil || chatThinking != nil || taskModel != nil || maxRunning != nil
+      || generateImageEnabled != nil
+
+    if needsSettingsWrite {
+      var config = try loadSettings()
+      var chatCfg = (config["chat"] as? [String: Any]) ?? [:]
+      var taskCfg = (config["task"] as? [String: Any]) ?? [:]
+      let validSet = allowedModels(config: config)
+
+      if let rawChat = chatModel {
+        let slug = normalizeModelSlug(rawChat)
+        guard validSet.contains(slug) else {
+          throw Problem("Invalid chat_model '\(rawChat)'.")
+        }
+        chatCfg["model"] = slug
+        if slug == "auto" {
+          chatCfg["thinking"] = NSNull()
+        }
+      }
+      if let rawThinking = chatThinking {
+        let trimmed = rawThinking.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let effectiveChat = normalizeModelSlug((chatCfg["model"] as? String) ?? "carbon")
+        if trimmed.isEmpty || trimmed == "default" || trimmed == "none" || effectiveChat == "auto" {
+          chatCfg["thinking"] = NSNull()
+        } else {
+          guard Self.validThinking.contains(trimmed) else {
+            throw Problem("Invalid chat_thinking '\(rawThinking)'. Choose low, medium, high, or default.")
+          }
+          chatCfg["thinking"] = trimmed
+        }
+      }
+      if let rawTask = taskModel {
+        let slug = normalizeModelSlug(rawTask)
+        guard validSet.contains(slug), slug != "auto" else {
+          throw Problem("Invalid task_model '\(rawTask)'. Auto is chat-only.")
+        }
+        taskCfg["model"] = slug
+      }
+      if let limit = maxRunning {
+        guard Preferences.maxRunningRange.contains(limit) else {
+          throw Problem(
+            "max_running must be between \(Preferences.maxRunningRange.lowerBound) and \(Preferences.maxRunningRange.upperBound)."
+          )
+        }
+        config["max_running"] = limit
+      }
+      if let genImg = generateImageEnabled {
+        var mcpTools = (config["mcp_tools"] as? [String: Any]) ?? [:]
+        mcpTools["generate_image"] = genImg
+        config["mcp_tools"] = mcpTools
+      }
+      config["chat"] = chatCfg
+      config["task"] = taskCfg
+
+      let encoded = try JSONSerialization.data(
+        withJSONObject: config, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+      var bytes = encoded
+      bytes.append(0x0A)
+      try bytes.write(to: configURL, options: .atomic)
+      try? FileManager.default.setAttributes(
+        [.posixPermissions: 0o600], ofItemAtPath: configURL.path)
+      // Read-back verification ensures the persisted settings remain valid.
+      _ = try Preferences.load(configURL)
+    }
+
+    if let paused {
+      let pauseURL = dataDir.appendingPathComponent("paused")
+      if paused {
+        try FileManager.default.createDirectory(
+          at: dataDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try Data().write(to: pauseURL, options: .atomic)
+      } else {
+        try? FileManager.default.removeItem(at: pauseURL)
+      }
+    }
+
+    QueueNotify.postQueueChanged()
+    let afterGenImg = mcpGenerateImageEnabled()
+    var payload = try controlsSnapshot()
+    payload["tools_changed"] = (beforeGenImg != afterGenImg)
+    return (payload, beforeGenImg != afterGenImg)
+  }
+
   // MARK: - Core Operations
 
   func health(isCancelled: () -> Bool = { false }) throws -> [String: Any] {
@@ -857,6 +1095,7 @@ struct WorkerClient {
     let chatCfg = (config["chat"] as? [String: Any]) ?? [:]
     let aliases = Array(((config["folders"] as? [String: String]) ?? [:]).keys).sorted()
     let customModels = (config["custom_models"] as? [String]) ?? []
+    let taskModels = Preferences.models + customModels.filter { !Preferences.models.contains($0) }
     let fixedRoot: Any =
       (taskCfg["fixed_home"] as? Bool) == true
       ? FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath().path
@@ -864,8 +1103,11 @@ struct WorkerClient {
     let extra: [String: Any] = [
       "client_version": clientVersion,
       "config_path": configURL.path,
+      "paused": isPaused(),
       "defaults": ["chat": chatCfg, "task": taskCfg],
       "custom_models": customModels,
+      "available_models": ["chat": ["auto"] + taskModels, "task": taskModels],
+      "mcp_tools": ["generate_image": mcpGenerateImageEnabled()],
       "fixed_root": fixedRoot,
       "aliases": aliases,
       "usage": usageSnapshot() ?? NSNull(),
@@ -972,9 +1214,13 @@ struct WorkerClient {
         throw Problem("Rephrase repeated prompts for unambiguous answer matching.")
       }
       var merged = old
-      // Export and image expectations apply to a single call, never inherit them on a followup.
+      // Export, image expectations, and per-turn attachments apply to a single call, never inherit them on followup.
       merged.removeValue(forKey: "imageOutputDirectory")
       merged.removeValue(forKey: "expectImage")
+      merged.removeValue(forKey: "attachments")
+      if let newAtts = req["attachments"] as? [String], !newAtts.isEmpty {
+        merged["attachments"] = newAtts
+      }
       merged["prompt"] = combinedPrompt
       merged["timeout"] = newTimeout
       merged["conversation"] = conv
@@ -1022,12 +1268,18 @@ struct WorkerClient {
     return try summarize(try db.getJob(key), includeAnswer: false, db: db)
   }
 
-  func followup(jobID: String, prompt: String, timeout: Int = 600, requestID: String? = nil) throws
+  func followup(
+    jobID: String, prompt: String, timeout: Int = 600, requestID: String? = nil,
+    attachments: [String]? = nil
+  ) throws
     -> [String: Any]
   {
     let msg = try validatePrompt(prompt, timeout: timeout)
-    return try enqueue(
-      request: ["prompt": msg.prompt, "timeout": msg.timeout], parent: jobID, requestID: requestID)
+    var payload: [String: Any] = ["prompt": msg.prompt, "timeout": msg.timeout]
+    if let attachments, !attachments.isEmpty {
+      payload["attachments"] = try SafeAttachmentReader.validatePaths(attachments)
+    }
+    return try enqueue(request: payload, parent: jobID, requestID: requestID)
   }
 
   func result(
@@ -1672,10 +1924,70 @@ struct WorkerClient {
         if let parent = row.parent, !parent.isEmpty { item["parent"] = parent }
         if let conv = row.conversation, !conv.isEmpty { item["conversation"] = conv }
         if let err = row.error, !err.isEmpty { item["error"] = err }
+        if let actual = row.actualModel, !actual.isEmpty {
+          item["actual_model"] = actual
+          if Self.isModelDowngraded(requested: req["model"] as? String, actual: actual) {
+            item["model_downgraded"] = true
+          }
+        }
+        if row.incomplete { item["incomplete"] = true }
         return item
       }
     }
     return out
+  }
+
+  func managedConversations(staleHours: Int = 24, limit: Int = 100) throws -> [String: Any] {
+    guard staleHours >= 0 else { throw CLIUsageError("Choose --stale-hours >= 0.") }
+    let clampedLimit = max(1, min(limit, 500))
+    let db = try openStore()
+    let rows = try db.query(
+      """
+      SELECT * FROM jobs
+      WHERE conversation IS NOT NULL AND conversation != ''
+      ORDER BY COALESCE(changed, created, 0) DESC, rowid DESC
+      """
+    ).map(db.parseJob)
+
+    let nowTS = Date().timeIntervalSince1970
+    let staleCutoff = TimeInterval(staleHours) * 3600.0
+    var seen = Set<String>()
+    var countsByConv: [String: Int] = [:]
+    for row in rows {
+      if let cid = row.conversation { countsByConv[cid, default: 0] += 1 }
+    }
+    var items: [[String: Any]] = []
+    var staleCount = 0
+    for row in rows {
+      guard let cid = row.conversation, seen.insert(cid).inserted else { continue }
+      let req = decodeJSONDict(row.request)
+      let ageSec = max(0, Int(nowTS - row.changed))
+      let isActive = Self.busyStates.contains(row.state)
+      let isStale = !isActive && staleHours > 0 && (nowTS - row.changed) >= staleCutoff
+      if isStale { staleCount += 1 }
+      if items.count < clampedLimit {
+        var entry: [String: Any] = [
+          "conversation": cid,
+          "latest_job_id": row.id,
+          "latest_state": row.state,
+          "job_count": countsByConv[cid] ?? 1,
+          "mode": req["mode"] ?? NSNull(),
+          "model": req["model"] ?? NSNull(),
+          "project": req["project"] ?? NSNull(),
+          "age_s": ageSec,
+          "stale": isStale,
+        ]
+        if let actual = row.actualModel, !actual.isEmpty { entry["actual_model"] = actual }
+        if row.incomplete { entry["incomplete"] = true }
+        items.append(entry)
+      }
+    }
+    return [
+      "total_managed_conversations": seen.count,
+      "stale_hours": staleHours,
+      "stale_count": staleCount,
+      "conversations": items,
+    ]
   }
 
   func prune(
@@ -1734,6 +2046,8 @@ struct WorkerClient {
       home.appendingPathComponent(".cursor/skills"),
       home.appendingPathComponent(".windsurf/skills"),
       home.appendingPathComponent(".opencode/skills"),
+      home.appendingPathComponent(".openclaw/skills"),
+      home.appendingPathComponent(".pi/agent/skills"),
       home.appendingPathComponent(".dsh/skills"),
     ]
     for root in targets {
@@ -1788,7 +2102,7 @@ func formatWorkerJSON(_ value: Any, pretty: Bool = true) throws -> String {
 }
 
 func runWorkerCLI(_ args: [String]) throws -> Int32 {
-  guard let cmd = args.first else { return 64 }
+  guard let cmd = args.first else { return 2 }
   let rest = Array(args.dropFirst())
   let client = WorkerClient()
 
@@ -1797,7 +2111,7 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
   }
 
   func nextValue(_ i: inout Int, _ flag: String) throws -> String {
-    guard i + 1 < rest.count else { throw Problem("Missing value for \(flag)") }
+    guard i + 1 < rest.count else { throw CLIUsageError("Missing value for \(flag)") }
     i += 1
     return rest[i]
   }
@@ -1857,15 +2171,22 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
       case "--write": writeCfg = true
       case "--remove": removeCfg = true
       default:
-        if a.hasPrefix("--") { throw Problem("Unknown option: \(a)") }
-        if targetClient == nil { targetClient = a } else { throw Problem("Unexpected argument: \(a)") }
+        if a.hasPrefix("--") { throw CLIUsageError("Unknown option: \(a)") }
+        if targetClient == nil {
+          targetClient = a
+        } else {
+          throw CLIUsageError("Unexpected argument: \(a)")
+        }
       }
     }
     guard let targetClient else {
-      throw Problem("Usage: GeminiWorker connect <agy|codex|claude|cursor|opencode|dsh> [--write|--remove]")
+      throw CLIUsageError(
+        "Usage: GeminiWorker connect <agy|codex|claude|cursor|opencode|openclaw|pi|dsh|status> [--write|--remove]"
+      )
     }
     try printResult(
-      try ClientIntegration.connect(client: targetClient, write: writeCfg, remove: removeCfg))
+      try ClientIntegration.connect(
+        client: targetClient, write: writeCfg, remove: removeCfg, dataDir: client.dataDir))
     return 0
   case "install-plugin":
     var target = "all"
@@ -2153,23 +2474,117 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
   case "result":
     var jobID: String?
     var wait = 0
+    var schemaArg: String?
     var i = 0
     while i < rest.count {
       let a = rest[i]
       if a == "--wait" {
-        guard let v = Int(try nextValue(&i, a)) else { throw Problem("Invalid --wait value") }
+        guard let v = Int(try nextValue(&i, a)) else { throw CLIUsageError("Invalid --wait value") }
         wait = v
+      } else if a == "--schema" {
+        schemaArg = try nextValue(&i, a)
       } else if a.hasPrefix("--") {
-        throw Problem("Unknown option: \(a)")
+        throw CLIUsageError("Unknown option: \(a)")
       } else if jobID == nil {
         jobID = a
       } else {
-        throw Problem("Unexpected argument: \(a)")
+        throw CLIUsageError("Unexpected argument: \(a)")
       }
       i += 1
     }
-    guard let jobID else { throw Problem("Usage: GeminiWorker result <job_id> [--wait N]") }
-    try printResult(try client.result(jobID: jobID, waitSeconds: wait, includeAnswer: true))
+    guard let jobID else {
+      throw CLIUsageError("Usage: GeminiWorker result <job_id> [--wait N] [--schema PATH|JSON]")
+    }
+    let loadedSchema = try schemaArg.map { try JSONSchemaValidator.loadSchema(from: $0) }
+    var res = try client.result(jobID: jobID, waitSeconds: wait, includeAnswer: true)
+    if let schema = loadedSchema {
+      let state = res["state"] as? String ?? ""
+      if state == "done", let answer = res["answer"] as? String {
+        let check = JSONSchemaValidator.validateReplyText(answer, against: schema)
+        res["schema_valid"] = check.valid
+        if let src = check.source { res["schema_source"] = src }
+        if check.valid, let parsed = check.parsed {
+          res["parsed_json"] = parsed
+        } else {
+          res["schema_errors"] = check.errors
+        }
+        try printResult(res)
+        return check.valid ? 0 : 1
+      } else {
+        res["schema_valid"] = false
+        res["schema_errors"] = ["$: job is not in 'done' state (state=\(state))"]
+        try printResult(res)
+        return 1
+      }
+    }
+    try printResult(res)
+    return 0
+  case "validate-schema":
+    var schemaArg: String?
+    var inputPath: String?
+    var i = 0
+    while i < rest.count {
+      let a = rest[i]
+      switch a {
+      case "--schema": schemaArg = try nextValue(&i, a)
+      case "--input": inputPath = try nextValue(&i, a)
+      default: throw CLIUsageError("Unknown option: \(a)")
+      }
+      i += 1
+    }
+    guard let schemaArg else {
+      throw CLIUsageError("Usage: GeminiWorker validate-schema --schema PATH|JSON [--input PATH]")
+    }
+    let schema = try JSONSchemaValidator.loadSchema(from: schemaArg)
+    let rawText: String
+    if let inputPath {
+      let expanded = (inputPath as NSString).expandingTildeInPath
+      let resolved = expanded.hasPrefix("/")
+        ? expanded
+        : URL(
+          fileURLWithPath: expanded,
+          relativeTo: URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+        ).standardizedFileURL.path
+      let data = try SafeAttachmentReader.readRegularFileBounded(
+        path: resolved, maxBytes: 4 * 1024 * 1024, allowSecretPaths: false
+      ).data
+      rawText = String(decoding: data, as: UTF8.self)
+    } else {
+      rawText = readStdinIfNeeded(nil)
+    }
+    let check = JSONSchemaValidator.validateReplyText(rawText, against: schema)
+    var out: [String: Any] = ["schema_valid": check.valid]
+    if let src = check.source { out["schema_source"] = src }
+    if check.valid, let parsed = check.parsed {
+      out["parsed_json"] = parsed
+    } else {
+      out["schema_errors"] = check.errors
+    }
+    try printResult(out)
+    return check.valid ? 0 : 1
+  case "conversations":
+    var staleHours = 24
+    var limit = 100
+    var i = 0
+    while i < rest.count {
+      let a = rest[i]
+      switch a {
+      case "--stale-hours":
+        guard let v = Int(try nextValue(&i, a)), v >= 0 else {
+          throw CLIUsageError("Invalid --stale-hours value")
+        }
+        staleHours = v
+      case "--limit":
+        guard let v = Int(try nextValue(&i, a)), v >= 1 else {
+          throw CLIUsageError("Invalid --limit value")
+        }
+        limit = v
+      default:
+        throw CLIUsageError("Unknown option: \(a)")
+      }
+      i += 1
+    }
+    try printResult(try client.managedConversations(staleHours: staleHours, limit: limit))
     return 0
   case "recover":
     var jobID: String?
@@ -2313,6 +2728,7 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
     var project: String?
     var timeout = 600
     var requestID: String?
+    var attachments: [String] = []
     var i = 0
     while i < rest.count {
       let a = rest[i]
@@ -2324,18 +2740,19 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
       case "--folder": folder = try nextValue(&i, a)
       case "--project": project = try nextValue(&i, a)
       case "--request-id": requestID = try nextValue(&i, a)
+      case "--attach", "--image": attachments.append(try nextValue(&i, a))
       case "--timeout":
-        guard let v = Int(try nextValue(&i, a)) else { throw Problem("Invalid --timeout") }
+        guard let v = Int(try nextValue(&i, a)) else { throw CLIUsageError("Invalid --timeout") }
         timeout = v
       default:
-        throw Problem("Unknown option: \(a)")
+        throw CLIUsageError("Unknown option: \(a)")
       }
       i += 1
     }
     let text = readStdinIfNeeded(promptArg)
     let req = try client.plan(
       prompt: text, mode: mode, model: model, thinking: thinking, folder: folder, timeout: timeout,
-      project: project)
+      project: project, attachments: attachments.isEmpty ? nil : attachments)
     try printResult(try client.enqueue(request: req, requestID: requestID))
     return 0
   case "followup":
@@ -2343,25 +2760,31 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
     var promptArg: String?
     var timeout = 600
     var requestID: String?
+    var attachments: [String] = []
     var i = 0
     while i < rest.count {
       let a = rest[i]
       switch a {
       case "--prompt": promptArg = try nextValue(&i, a)
       case "--request-id": requestID = try nextValue(&i, a)
+      case "--attach", "--image": attachments.append(try nextValue(&i, a))
       case "--timeout":
-        guard let v = Int(try nextValue(&i, a)) else { throw Problem("Invalid --timeout") }
+        guard let v = Int(try nextValue(&i, a)) else { throw CLIUsageError("Invalid --timeout") }
         timeout = v
       default:
-        if a.hasPrefix("--") { throw Problem("Unknown option: \(a)") }
-        if jobID == nil { jobID = a } else { throw Problem("Unexpected argument: \(a)") }
+        if a.hasPrefix("--") { throw CLIUsageError("Unknown option: \(a)") }
+        if jobID == nil { jobID = a } else { throw CLIUsageError("Unexpected argument: \(a)") }
       }
       i += 1
     }
-    guard let jobID else { throw Problem("Usage: GeminiWorker followup <job_id> [--prompt TEXT]") }
+    guard let jobID else {
+      throw CLIUsageError("Usage: GeminiWorker followup <job_id> [--attach FILE]... [--prompt TEXT]")
+    }
     let text = readStdinIfNeeded(promptArg)
     try printResult(
-      try client.followup(jobID: jobID, prompt: text, timeout: timeout, requestID: requestID))
+      try client.followup(
+        jobID: jobID, prompt: text, timeout: timeout, requestID: requestID,
+        attachments: attachments.isEmpty ? nil : attachments))
     return 0
   case "answer":
     var jobID: String?
@@ -2393,6 +2816,6 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
       try client.answerQuestion(jobID: jobID, choice: choice, text: textArg, dismiss: dismiss))
     return 0
   default:
-    return 64
+    return 2
   }
 }

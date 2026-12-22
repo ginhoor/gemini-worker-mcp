@@ -89,6 +89,7 @@ struct WorkerPaths {
       "retention_max_jobs": Preferences.defaultRetentionMaxJobs,
       "queue_expire_seconds": Preferences.defaultQueueExpireSeconds,
       "check_for_updates": Preferences.defaultCheckForUpdates,
+      "mcp_tools": ["generate_image": true],
       "custom_models": [String](),
       "folders": [String: String](),
     ]
@@ -454,7 +455,7 @@ final class DesktopQueue {
       info["mode"] = screen.mode ?? "conversation"
       snap.state = paused ? "paused" : (active.isEmpty ? "ready" : "busy")
       if let retry {
-        try recover(jobs, app, retry, active: active)
+        try recover(jobs, app, retry, active: active, extraModels: extraModels)
       } else {
         do {
           if active.isEmpty { try screen.idle() }
@@ -708,7 +709,8 @@ final class DesktopQueue {
         managedRunningConversations: managedRunning,
         previousFingerprint: lastFingerprint[id],
         stopIfStalled: stallCandidate,
-        allowAutoApprove: true
+        allowAutoApprove: true,
+        extraModels: extraModels
       ) {
       case .complete(let reply):
         lastActivity.removeValue(forKey: id)
@@ -717,20 +719,33 @@ final class DesktopQueue {
         awaitingInput.removeValue(forKey: id)
         attentionCooldown.removeValue(forKey: id)
         try jobs.finishReply(id, reply, exportTo: r.imageOutputDirectory, from: ["running"])
-      case .canceled:
+      case .canceled(let partialText):
         lastActivity.removeValue(forKey: id)
         lastActivityWall.removeValue(forKey: id)
         lastFingerprint.removeValue(forKey: id)
         awaitingInput.removeValue(forKey: id)
         attentionCooldown.removeValue(forKey: id)
-        try jobs.finish(id, "canceled", onlyFromStates: ["running"])
-      case .stalledStopped:
+        try jobs.finish(
+          id, "canceled", answer: partialText, incomplete: partialText != nil,
+          onlyFromStates: ["running"])
+      case .stalledStopped(let partialText):
         lastActivity.removeValue(forKey: id)
         lastActivityWall.removeValue(forKey: id)
         lastFingerprint.removeValue(forKey: id)
         awaitingInput.removeValue(forKey: id)
         attentionCooldown.removeValue(forKey: id)
-        try jobs.finish(id, "error", error: "stalled_timeout", onlyFromStates: ["running"])
+        try jobs.finish(
+          id, "error", error: "stalled_timeout", answer: partialText,
+          incomplete: partialText != nil, onlyFromStates: ["running"])
+      case .failed(let err, let unconfirmed, let partialText):
+        lastActivity.removeValue(forKey: id)
+        lastActivityWall.removeValue(forKey: id)
+        lastFingerprint.removeValue(forKey: id)
+        awaitingInput.removeValue(forKey: id)
+        attentionCooldown.removeValue(forKey: id)
+        try jobs.finish(
+          id, unconfirmed ? "unconfirmed" : "error", error: err, answer: partialText,
+          incomplete: partialText != nil, onlyFromStates: ["running"])
       case .waiting(let fp, _, let pendingInput):
         if let pendingInput {
           awaitingInput[id] = pendingInput
@@ -796,7 +811,7 @@ final class DesktopQueue {
       {
         knownPrompts.append(prev)
       }
-      let cid = try dispatchTurn(
+      let dispatched = try dispatchTurn(
         r, app, screen, leavingRunning: leavingRunning,
         extraModels: extraModels, recentWorkerPrompts: knownPrompts
       ) {
@@ -807,9 +822,12 @@ final class DesktopQueue {
         try require(jobs.changes == 1, "job_changed")
         pressed = true
       }
+      let cid = dispatched.conversation
+      let actualModelVal: SQLValue =
+        dispatched.actualModel.map(SQLValue.text) ?? .null
       try jobs.exec(
-        "UPDATE jobs SET state='running',changed=?,conversation=? WHERE id=?",
-        [.double(Date().timeIntervalSince1970), .text(cid), .text(id)])
+        "UPDATE jobs SET state='running',changed=?,conversation=?,actual_model=? WHERE id=?",
+        [.double(Date().timeIntervalSince1970), .text(cid), actualModelVal, .text(id)])
       QueueNotify.postQueueChanged()
       nextPoll[id] = now + 3
       lastActivity[id] = now
@@ -971,7 +989,9 @@ final class DesktopQueue {
     }
   }
 
-  private func recover(_ jobs: QueueStore, _ app: AX, _ job: Record, active: [Record]) throws {
+  private func recover(
+    _ jobs: QueueStore, _ app: AX, _ job: Record, active: [Record], extraModels: [String] = []
+  ) throws {
     guard let id = job["id"], let cid = job["conversation"] else { return }
     do {
       let allowFollowing = job["state"] == "done"
@@ -984,7 +1004,8 @@ final class DesktopQueue {
           cid,
           currentOnly: !allowSwitch,
           allowFollowingTurns: allowFollowing,
-          managedRunningConversations: managedRunning
+          managedRunningConversations: managedRunning,
+          extraModels: extraModels
         )
       else { throw Problem("no_complete_answer") }
       try jobs.finishReply(id, reply, from: ["done", "unconfirmed"])

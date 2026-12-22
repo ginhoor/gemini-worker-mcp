@@ -77,6 +77,7 @@ struct Request: Decodable {
   var cancelFile: String?
   var expectImage: Bool?
   var imageOutputDirectory: String?
+  var attachments: [String]?
 }
 func checkAX() throws -> AX {
   try require(AXIsProcessTrusted(), "accessibility_required")
@@ -544,6 +545,13 @@ struct Screen {
 }
 
 let builtInModelNames = ["hydrogen", "neon", "carbon"]
+let builtInModelAliases: [String: String] = [
+  "helium": "hydrogen",
+  "argon": "neon",
+  "flash-lite": "auto",
+  "flash_lite": "auto",
+  "helium-low": "auto",
+]
 
 func isNewChatButtonLabel(_ label: String) -> Bool {
   let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -561,12 +569,17 @@ func isThinkingSubmenuLabel(_ label: String) -> Bool {
 
 func normalizeModelSlug(_ raw: String) -> String {
   var v = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-  for prefix in ["gemini ", "4 ", "3 "] {
-    if v.hasPrefix(prefix) {
-      v = String(v.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+  var stripped = true
+  while stripped {
+    stripped = false
+    for prefix in ["gemini-", "gemini ", "4 ", "3 "] {
+      if v.hasPrefix(prefix) {
+        v = String(v.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        stripped = true
+      }
     }
   }
-  return v
+  return builtInModelAliases[v] ?? v
 }
 
 func stripLeadingSelectionMark(_ raw: String) -> String {
@@ -586,6 +599,9 @@ func modelName(_ s: String, extraModels: [String] = []) -> String? {
   let candidates = extraModels.map(normalizeModelSlug).filter { !$0.isEmpty } + builtInModelNames
   if let known = candidates.first(where: { v.contains($0) }) {
     return known
+  }
+  for (alias, canonical) in builtInModelAliases where v.contains(alias) {
+    return canonical
   }
   // Fallback for future/custom Gemini models not yet in the built-in list.
   let slug = normalizeModelSlug(trimmed)
@@ -627,7 +643,9 @@ func isRecognizedModelMenuOptionLabel(_ rawLabel: String, extraModels: [String] 
   if isThinkingSubmenuLabel(trimmed) { return true }
   let lower = trimmed.lowercased()
   if lower.hasPrefix("自动") || lower.hasPrefix("自動") || lower.hasPrefix("auto") { return true }
-  let known = extraModels.map(normalizeModelSlug).filter { !$0.isEmpty } + builtInModelNames
+  let known =
+    extraModels.map(normalizeModelSlug).filter { !$0.isEmpty } + builtInModelNames
+    + Array(builtInModelAliases.keys)
   return known.contains { lower.contains($0) }
 }
 
@@ -956,8 +974,73 @@ func folderButton(_ s: Screen) -> AX? {
 func isRemoveSelectionLabel(_ label: String) -> Bool {
   ["移除", "Remove", "移除此选择", "移除此選擇", "Remove selection", "削除", "제거"].contains(label)
 }
+func removeSelectionCount(_ s: Screen) -> Int {
+  s.controls.filter { isRemoveSelectionLabel($0.label) }.count
+}
 func containsSelection(_ s: Screen) -> Bool {
-  s.controls.contains { isRemoveSelectionLabel($0.label) }
+  removeSelectionCount(s) > 0
+}
+private func findEditPasteMenuItem(_ app: AX) -> AX? {
+  guard let menuBar = asAXElement(ax(app, kAXMenuBarAttribute)) else { return nil }
+  let editTitles: Set<String> = [
+    "编辑", "編輯", "Edit", "編集", "편집", "Bearbeiten", "Édition", "Editar",
+  ]
+  let pasteTitles: Set<String> = [
+    "粘贴", "貼上", "Paste", "ペースト", "붙여넣기", "Einsetzen", "Coller", "Pegar",
+  ]
+  for top in menuBar.children {
+    let topTitle = (ax(top, kAXTitleAttribute) as? String ?? "")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    guard editTitles.contains(topTitle) else { continue }
+    for sub in top.children {
+      for item in sub.children {
+        let itemTitle = (ax(item, kAXTitleAttribute) as? String ?? "")
+          .trimmingCharacters(in: .whitespacesAndNewlines)
+        if pasteTitles.contains(itemTitle) { return item }
+      }
+    }
+  }
+  return nil
+}
+/// Safely attach validated local images/PDFs to Gemini's composer via Accessibility Edit -> Paste,
+/// preserving and restoring the user's NSPasteboard snapshot afterwards.
+func attachLocalFiles(_ app: AX, _ s: Screen, paths: [String]) throws {
+  guard !paths.isEmpty else { return }
+  let validated = try SafeAttachmentReader.readAttachments(paths: paths)
+  let pb = NSPasteboard.general
+  let snapshot = PasteboardSnapshot.capture(pb)
+  var expectedChangeCount: Int?
+  defer {
+    if let expectedChangeCount {
+      _ = snapshot.restore(ifChangeCountEquals: expectedChangeCount, to: pb)
+    }
+  }
+  for item in validated {
+    let liveBefore = try Screen(app)
+    let box = try liveBefore.requireBox()
+    let beforeCount = removeSelectionCount(liveBefore)
+    _ = AXUIElementSetAttributeValue(box, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    nap(0.12)
+    let pasteItem = try need(findEditPasteMenuItem(app), "paste_menu_unavailable")
+    let countAfterWrite: Int = onMain {
+      pb.clearContents()
+      let fileURL = NSURL(fileURLWithPath: item.path)
+      if item.isImage, let img = NSImage(data: item.bytes) {
+        pb.writeObjects([img, fileURL])
+      } else {
+        pb.writeObjects([fileURL])
+      }
+      return pb.changeCount
+    }
+    expectedChangeCount = countAfterWrite
+    nap(0.12)
+    pasteItem.press(0.6)
+    let _: Bool = try until(4.5, "attachment_paste_failed") {
+      guard let after = try? Screen(app), after.current == liveBefore.current else { return nil }
+      return removeSelectionCount(after) > beforeCount ? true : nil
+    }
+    nap(0.15)
+  }
 }
 func connectedFolderPath(_ item: String) -> String? {
   guard item == "~" || item.hasPrefix("~/") || item.hasPrefix("/") else { return nil }
@@ -1094,6 +1177,51 @@ func extractAnswerText(from nodes: [AnswerNode]) -> String? {
   }
   let value = texts.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
   return value.isEmpty ? nil : value
+}
+
+private let partialNoiseExactLabels: Set<String> = [
+  "正在思考", "思考中", "显示思考过程", "顯示思考過程", "正在等待输入", "正在等待輸入",
+  "需要输入内容", "需要輸入內容", "thinking", "show thinking", "waiting for input", "needs input",
+  "not now", "continue", "继续", "繼續", "允许", "允許", "不允许", "不允許", "始终允许", "始終允許",
+]
+
+private let partialNoiseSubstrings: [String] = [
+  "gemini 是一款 ai 工具",
+  "gemini 是一款ai工具",
+  "gemini is an ai tool",
+  "gemini can make mistakes",
+  "选择允许 gemini 在此应用上执行操作",
+  "選擇允許 gemini 在此應用程式上執行操作",
+  "choose to allow gemini to perform actions",
+]
+
+/// Extract best-effort partial assistant output from an interrupted/stopped/failed turn so callers
+/// receive preserved progress (`incomplete: true`, `partial_answer`) instead of losing generated work.
+func extractPartialAssistantText(from nodes: [AnswerNode]) -> String? {
+  if let completed = extractAnswerText(from: nodes), !completed.isEmpty {
+    return completed
+  }
+  var lines: [String] = []
+  for node in nodes {
+    if node.id.hasPrefix("chat.failedTurnErr") || node.id == "copy-button" { continue }
+    let rich =
+      node.role == "AXButton" && (node.id.contains("code-widget") || node.text.contains("\u{fffc}"))
+    guard rich || ["AXStaticText", "AXTextArea", "AXHeading", "AXLink"].contains(node.role) else {
+      continue
+    }
+    let raw = (node.label.isEmpty ? node.text : node.label)
+      .replacingOccurrences(of: "\u{fffc}", with: "")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !raw.isEmpty else { continue }
+    let lower = raw.lowercased()
+    if partialNoiseExactLabels.contains(lower) { continue }
+    if partialNoiseSubstrings.contains(where: { lower.contains($0) }) { continue }
+    if lines.last != raw {
+      lines.append(raw)
+    }
+  }
+  let joined = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+  return joined.isEmpty ? nil : joined
 }
 
 func isPromptBoundaryRow(_ nodes: [AnswerNode]) -> Bool {
@@ -1342,13 +1470,18 @@ func ensureIdleScreen(
   }
 }
 
+struct DispatchResult: Equatable {
+  let conversation: String
+  let actualModel: String?
+}
+
 func dispatchTurn(
   _ r: Request, _ app: AX, _ start: Screen, leavingRunning: Bool = false,
   extraModels: [String] = [],
   recentWorkerPrompts: [String] = [],
   sending: () throws -> Void
 ) throws
-  -> String
+  -> DispatchResult
 {
   let prompt = try need(r.prompt, "prompt_required")
   try require(canDrive(app), "user_interacting")
@@ -1397,6 +1530,13 @@ func dispatchTurn(
     }
     try require(last.map { matchesPrompt($0.walk(6), p) } == true, "conversation_modified")
   }
+  let attachments = r.attachments ?? []
+  var pastedAttachments = false
+  if !attachments.isEmpty {
+    let liveForAttach = try Screen(app)
+    try attachLocalFiles(app, liveForAttach, paths: attachments)
+    pastedAttachments = true
+  }
   func validate(_ screen: Screen) throws {
     try require(screen.current == dest && (dest != "new" || screen.mode == mode), "context_changed")
     let currentLabel = screen.selector?.label ?? ""
@@ -1405,8 +1545,12 @@ func dispatchTurn(
       currentModel == model || currentLabel.lowercased().contains(model), "model_changed")
     if let f = r.folder {
       try require(hasFolder(screen, f), "folder_changed")
-    } else {
+    } else if attachments.isEmpty {
       try require(!containsSelection(screen), "unexpected_attachment")
+    }
+    if !attachments.isEmpty {
+      let minChips = (r.folder != nil ? 1 : 0) + attachments.count
+      try require(removeSelectionCount(screen) >= minChips, "attachment_missing")
     }
     try require(!canceled(r), "canceled_before_send")
   }
@@ -1418,9 +1562,10 @@ func dispatchTurn(
   var wrotePrompt = false
   var didPressSend = false
   defer {
-    if wrotePrompt && !didPressSend {
+    if (wrotePrompt || pastedAttachments) && !didPressSend {
       clearExactWorkerDraft(
-        app, expectedPrompt: prompt, removeAttachment: dest == "new" && r.folder != nil)
+        app, expectedPrompt: prompt,
+        removeAttachment: pastedAttachments || (dest == "new" && r.folder != nil))
     }
   }
   try require(
@@ -1450,7 +1595,8 @@ func dispatchTurn(
     else { return nil }
     return live
   }
-  return active.current
+  let observedModel = modelName(active.selector?.label ?? "", extraModels: extraModels)
+  return DispatchResult(conversation: active.current, actualModel: observedModel)
 }
 
 struct PendingUserInput: Equatable {
@@ -1485,8 +1631,9 @@ struct PendingUserInput: Equatable {
 
 enum Inspection {
   case waiting(fingerprint: UInt64?, hasStop: Bool, pendingInput: PendingUserInput? = nil)
-  case canceled
-  case stalledStopped
+  case canceled(partialText: String? = nil)
+  case stalledStopped(partialText: String? = nil)
+  case failed(error: String, unconfirmed: Bool, partialText: String? = nil)
   case complete(CollectedReply)
 }
 
@@ -3248,7 +3395,7 @@ func inspectTurn(
   _ app: AX, _ r: Request, _ cid: String, currentOnly: Bool = false,
   allowFollowingTurns: Bool = false, managedRunningConversations: Set<String> = [],
   previousFingerprint: UInt64? = nil, stopIfStalled: Bool = false,
-  allowAutoApprove: Bool = false
+  allowAutoApprove: Bool = false, extraModels: [String] = []
 ) throws -> Inspection {
   let start = try Screen(app)
   guard !currentOnly || start.current == cid else {
@@ -3274,7 +3421,7 @@ func inspectTurn(
   guard let i = promptIndex else {
     let hasStop = live.button("stop_button") != nil
     if !currentOnly && !hasStop && canceled(r) {
-      return .canceled
+      return .canceled(partialText: nil)
     }
     if !currentOnly && stopIfStalled {
       throw Problem(hasStop ? "stalled_timeout_stop_unconfirmed" : "stalled_timeout_check_gemini")
@@ -3293,10 +3440,13 @@ func inspectTurn(
     tail = rawTail
   }
   let tailRoots = Array(rawTailRoots.prefix(tail.count))
-  if tail.joined().contains(where: { $0.id.hasPrefix("chat.failedTurnErr") }) {
-    throw Problem("gemini_failed_turn")
-  }
   let tailNodes = tail.joined().map(makeAnswerNode)
+  if tail.joined().contains(where: { $0.id.hasPrefix("chat.failedTurnErr") }) {
+    return .failed(
+      error: "gemini_failed_turn",
+      unconfirmed: true,
+      partialText: extractPartialAssistantText(from: tailNodes))
+  }
   var pendingInput: PendingUserInput? = nil
   if let questionCard = findInteractiveQuestionCard(in: live.pane) {
     // Interactive multiple-choice / custom-answer question card: NEVER auto-click even in YOLO mode.
@@ -3357,23 +3507,24 @@ func inspectTurn(
     return true
   }
 
+  let partialOutput = extractPartialAssistantText(from: tailNodes)
   if let stop = live.button("stop_button") {
     if !currentOnly && canceled(r) {
       if try pressVerifiedStop(stop, failureError: "stop_unconfirmed") {
-        return .canceled
+        return .canceled(partialText: partialOutput)
       }
       return .waiting(fingerprint: fp, hasStop: true, pendingInput: pendingInput)
     }
     if !currentOnly && stopIfStalled && !progressed {
       if try pressVerifiedStop(stop, failureError: "stalled_timeout_stop_unconfirmed") {
-        return .stalledStopped
+        return .stalledStopped(partialText: partialOutput)
       }
       return .waiting(fingerprint: fp, hasStop: true, pendingInput: pendingInput)
     }
     return .waiting(fingerprint: fp, hasStop: true, pendingInput: pendingInput)
   }
   if pendingInput?.kind != .question && isGeminiSessionEndedCard(nodes: tailNodes) {
-    throw Problem("gemini_session_ended")
+    return .failed(error: "gemini_session_ended", unconfirmed: false, partialText: partialOutput)
   }
   if pendingInput?.kind == .question {
     switch inspectIdleTurnDisposition(
@@ -3383,16 +3534,16 @@ func inspectTurn(
       progressed: progressed
     ) {
     case .canceled:
-      return .canceled
+      return .canceled(partialText: partialOutput)
     case .stalledStopped:
-      return .stalledStopped
+      return .stalledStopped(partialText: partialOutput)
     case .waiting:
       return .waiting(fingerprint: fp, hasStop: false, pendingInput: pendingInput)
     }
   }
   guard try findCompletedAnswerRow(live, prompt, allowFollowingTurns: allowFollowingTurns) != nil else {
     if pendingInput == nil && isGeminiSessionEndedCard(nodes: paneOverlayAnswerNodes(live)) {
-      throw Problem("gemini_session_ended")
+      return .failed(error: "gemini_session_ended", unconfirmed: false, partialText: partialOutput)
     }
     switch inspectIdleTurnDisposition(
       currentOnly: currentOnly,
@@ -3401,9 +3552,9 @@ func inspectTurn(
       progressed: progressed
     ) {
     case .canceled:
-      return .canceled
+      return .canceled(partialText: partialOutput)
     case .stalledStopped:
-      return .stalledStopped
+      return .stalledStopped(partialText: partialOutput)
     case .waiting:
       return .waiting(fingerprint: fp, hasStop: false, pendingInput: pendingInput)
     }
@@ -3415,6 +3566,7 @@ func inspectTurn(
   else {
     return .waiting(fingerprint: fp, hasStop: false, pendingInput: pendingInput)
   }
+  reply.actualModel = modelName(final.selector?.label ?? "", extraModels: extraModels)
   if isGeminiServerErrorReply(reply.text) {
     throw Problem("gemini_server_error")
   }

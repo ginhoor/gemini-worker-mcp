@@ -27,6 +27,7 @@ final class MCPServer {
   private let cancelLock = NSLock()
   private var inflightTokens: [String: CancelToken] = [:]
   private let concurrencyGate = DispatchSemaphore(value: 16)
+  var onToolsChanged: (() -> Void)?
   private let supportedProtocolVersions = [
     "2025-11-25",
     "2025-06-18",
@@ -34,9 +35,10 @@ final class MCPServer {
     "2024-11-05",
   ]
 
-  init(client: WorkerClient, allowLocalExport: Bool = true) {
+  init(client: WorkerClient, allowLocalExport: Bool = true, onToolsChanged: (() -> Void)? = nil) {
     self.client = client
     self.allowLocalExport = allowLocalExport
+    self.onToolsChanged = onToolsChanged
   }
 
   private func idKey(_ id: Any) -> String {
@@ -72,6 +74,14 @@ final class MCPServer {
   func run() {
     let group = DispatchGroup()
     let workQueue = DispatchQueue(label: "GeminiWorker.mcp", attributes: .concurrent)
+    if onToolsChanged == nil {
+      onToolsChanged = { [weak self] in
+        self?.writeJSON([
+          "jsonrpc": "2.0",
+          "method": "notifications/tools/list_changed",
+        ])
+      }
+    }
 
     while let line = readLine(strippingNewline: true) {
       let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -145,6 +155,7 @@ final class MCPServer {
     "clear_blocker",
     "cancel_job",
     "answer_question",
+    "worker_ui_action",
   ]
 
   static let serverInstructions: String =
@@ -177,7 +188,7 @@ final class MCPServer {
         "result": [
           "protocolVersion": chosen,
           "capabilities": [
-            "tools": ["listChanged": false],
+            "tools": ["listChanged": true],
             "resources": ["listChanged": false],
           ],
           "instructions": Self.serverInstructions,
@@ -192,13 +203,17 @@ final class MCPServer {
       return ["jsonrpc": "2.0", "id": id, "result": [String: Any]()]
 
     case "tools/list":
-      let tools =
-        readOnlyOnly
-        ? Self.toolDefinitions.filter {
-          guard let name = $0["name"] as? String else { return false }
+      let genImgEnabled = client.mcpGenerateImageEnabled()
+      let tools = Self.toolDefinitions.filter { def in
+        guard let name = def["name"] as? String else { return false }
+        if readOnlyOnly {
           return Self.readOnlyToolNames.contains(name)
         }
-        : Self.toolDefinitions
+        if name == "generate_image" && !genImgEnabled {
+          return false
+        }
+        return true
+      }
       return [
         "jsonrpc": "2.0",
         "id": id,
@@ -318,6 +333,21 @@ final class MCPServer {
     CFGetTypeID(val as CFTypeRef) == CFBooleanGetTypeID()
   }
 
+  private func optStringArray(_ args: [String: Any], _ key: String) throws -> [String]? {
+    guard let val = args[key], !(val is NSNull) else { return nil }
+    guard let raw = val as? [Any] else {
+      throw Problem("Invalid string array parameter: \(key)")
+    }
+    var out: [String] = []
+    for item in raw {
+      guard let s = item as? String else {
+        throw Problem("Invalid string array element in parameter: \(key)")
+      }
+      out.append(s)
+    }
+    return out
+  }
+
   private func optString(_ args: [String: Any], _ key: String) throws -> String? {
     guard let val = args[key], !(val is NSNull) else { return nil }
     guard let s = val as? String else {
@@ -370,14 +400,21 @@ final class MCPServer {
       return try client.health(isCancelled: isCancelled)
 
     case "generate_image":
+      guard client.mcpGenerateImageEnabled() else {
+        throw Problem(
+          "[FEATURE_DISABLED] generate_image is disabled in Gemini Worker settings. Re-enable it in the Gemini Worker panel or settings.json."
+        )
+      }
       let outputDir = try optString(args, "output_dir")
       try require(allowLocalExport || outputDir == nil, "output_dir requires local stdio MCP")
+      let attachments = try optStringArray(args, "attachments")
+      try require(allowLocalExport || attachments == nil, "attachments require local stdio MCP")
       let format = try optString(args, "format") ?? "png"
       try require(format == "png", "Use format png.")
       let req = try client.planImage(
         prompt: reqString(args, "prompt"), model: optString(args, "model"),
         aspectRatio: optString(args, "aspect_ratio"), outputDir: outputDir,
-        timeout: optInt(args, "timeout", default: 600))
+        timeout: optInt(args, "timeout", default: 600), attachments: attachments)
       return try client.enqueue(request: req, requestID: optString(args, "request_id"))
 
     case "submit":
@@ -389,9 +426,11 @@ final class MCPServer {
       let timeout = try optInt(args, "timeout", default: 600)
       let requestID = try optString(args, "request_id")
       let project = try optString(args, "project")
+      let attachments = try optStringArray(args, "attachments")
+      try require(allowLocalExport || attachments == nil, "attachments require local stdio MCP")
       let req = try client.plan(
         prompt: prompt, mode: mode, model: model, thinking: thinking, folder: folder,
-        timeout: timeout, project: project)
+        timeout: timeout, project: project, attachments: attachments)
       return try client.enqueue(request: req, requestID: requestID)
 
     case "followup":
@@ -399,8 +438,11 @@ final class MCPServer {
       let prompt = try reqString(args, "prompt")
       let timeout = try optInt(args, "timeout", default: 600)
       let requestID = try optString(args, "request_id")
+      let attachments = try optStringArray(args, "attachments")
+      try require(allowLocalExport || attachments == nil, "attachments require local stdio MCP")
       return try client.followup(
-        jobID: jobID, prompt: prompt, timeout: timeout, requestID: requestID)
+        jobID: jobID, prompt: prompt, timeout: timeout, requestID: requestID,
+        attachments: attachments)
 
     case "status":
       let jobID = try reqString(args, "job_id")
@@ -454,6 +496,65 @@ final class MCPServer {
       let statsOnly = try optBool(args, "stats_only", default: false)
       return try client.history(limit: limit, state: state, statsOnly: statsOnly)
 
+    case "worker_ui_action":
+      let action = try reqString(args, "action")
+      switch action {
+      case "get_controls":
+        return try client.controlsSnapshot()
+      case "set_defaults":
+        let chatModel = try optString(args, "chat_model")
+        let chatThinking = try optString(args, "chat_thinking")
+        let taskModel = try optString(args, "task_model")
+        let maxRunning: Int?
+        if let val = args["max_running"], !(val is NSNull) {
+          maxRunning = try optInt(args, "max_running", default: Preferences.defaultMaxRunning)
+        } else {
+          maxRunning = nil
+        }
+        let genImgEnabled: Bool?
+        if let val = args["generate_image_enabled"], !(val is NSNull) {
+          genImgEnabled = try optBool(args, "generate_image_enabled", default: true)
+        } else {
+          genImgEnabled = nil
+        }
+        let res = try client.updateControls(
+          chatModel: chatModel,
+          chatThinking: chatThinking,
+          taskModel: taskModel,
+          maxRunning: maxRunning,
+          generateImageEnabled: genImgEnabled
+        )
+        if res.toolsChanged {
+          onToolsChanged?()
+        }
+        return res.payload
+      case "toggle_pause":
+        let paused = try reqBool(args, "paused")
+        let res = try client.updateControls(paused: paused)
+        return res.payload
+      case "answer_question":
+        let jobID = try reqString(args, "job_id")
+        let choice: Int?
+        if let val = args["choice"], !(val is NSNull) {
+          choice = try optInt(args, "choice", default: 0)
+        } else {
+          choice = nil
+        }
+        let text = try optString(args, "text")
+        let dismiss = try optBool(args, "dismiss", default: false)
+        return try client.answerQuestion(
+          jobID: jobID, choice: choice, text: text, dismiss: dismiss, isCancelled: isCancelled)
+      case "clear_blocker":
+        let confirmClear = try reqBool(args, "confirm_clear")
+        let clearDraft = try optBool(args, "clear_draft", default: true)
+        let cancelQueued = try optBool(args, "cancel_queued", default: false)
+        return try client.clearBlocker(
+          confirmClear: confirmClear, clearDraft: clearDraft, cancelQueued: cancelQueued,
+          isCancelled: isCancelled)
+      default:
+        throw Problem("Unsupported worker_ui_action: \(action)")
+      }
+
     default:
       throw Problem("Unknown tool: \(name)")
     }
@@ -471,7 +572,7 @@ final class MCPServer {
     FileHandle.standardOutput.write(bytes)
   }
 
-  // MARK: - Tool Schemas (11 MCP Tools with MCP Tool Annotations)
+  // MARK: - Tool Schemas (13 MCP Tools: 12 Model-Facing + 1 App-Only UI Control)
 
   private static func annotations(
     title: String,
@@ -488,6 +589,14 @@ final class MCPServer {
       "openWorldHint": openWorld,
     ]
   }
+
+  private static let attachmentsSchema: [String: Any] = [
+    "type": "array",
+    "items": ["type": "string"],
+    "maxItems": SafeAttachmentReader.maxAttachments,
+    "description":
+      "Up to 4 existing local PNG/JPEG/WebP/GIF/PDF paths to attach (local stdio only; symlinks and secret files rejected).",
+  ]
 
   private static let imageModeSchema: [String: Any] = [
     "type": "string", "enum": ImageMode.allCases.map(\.rawValue), "default": "file",
@@ -524,6 +633,7 @@ final class MCPServer {
           "prompt": ["type": "string"],
           "aspect_ratio": ["type": "string", "pattern": "^[1-9][0-9]{0,2}:[1-9][0-9]{0,2}$"],
           "output_dir": ["type": "string", "description": "Existing local directory for extra PNG copies."],
+          "attachments": attachmentsSchema,
           "format": ["type": "string", "enum": ["png"], "default": "png"],
           "model": ["type": "string"],
           "timeout": ["type": "integer", "default": 600],
@@ -563,6 +673,7 @@ final class MCPServer {
           "timeout": ["type": "integer", "default": 600],
           "request_id": ["type": "string"],
           "project": ["type": "string"],
+          "attachments": attachmentsSchema,
         ],
         "required": ["prompt"],
       ],
@@ -584,6 +695,7 @@ final class MCPServer {
           "prompt": ["type": "string"],
           "timeout": ["type": "integer", "default": 600],
           "request_id": ["type": "string"],
+          "attachments": attachmentsSchema,
         ],
         "required": ["job_id", "prompt"],
       ],
@@ -751,6 +863,41 @@ final class MCPServer {
           ],
           "stats_only": ["type": "boolean", "default": false],
         ],
+      ],
+    ],
+    [
+      "name": "worker_ui_action",
+      "description":
+        "App-only control action for the Gemini Worker SEP-1865 MCP App panel (read/update defaults, toggle dispatch pause, toggle generate_image tool routing, answer interactive questions, or run confirmed UI blocker recovery).",
+      "annotations": annotations(
+        title: "Worker Panel Control", readOnly: false, destructive: false, idempotent: false,
+        openWorld: false),
+      "_meta": MCPAppUI.appOnlyMeta,
+      "inputSchema": [
+        "type": "object",
+        "properties": [
+          "action": [
+            "type": "string",
+            "enum": [
+              "get_controls", "set_defaults", "toggle_pause", "answer_question", "clear_blocker",
+            ],
+          ],
+          "chat_model": ["type": "string"],
+          "chat_thinking": ["type": "string"],
+          "task_model": ["type": "string"],
+          "max_running": ["type": "integer", "minimum": 1, "maximum": 50],
+          "generate_image_enabled": ["type": "boolean"],
+          "paused": ["type": "boolean"],
+          "job_id": ["type": "string"],
+          "choice": ["type": "integer", "minimum": 1, "maximum": 20],
+          "text": ["type": "string"],
+          "dismiss": ["type": "boolean"],
+          "confirm_clear": ["type": "boolean"],
+          "clear_draft": ["type": "boolean"],
+          "cancel_queued": ["type": "boolean"],
+        ],
+        "required": ["action"],
+        "additionalProperties": false,
       ],
     ],
   ]

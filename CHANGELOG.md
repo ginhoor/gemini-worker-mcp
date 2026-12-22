@@ -2,6 +2,29 @@
 
 All notable changes to **Gemini Worker MCP** are documented in this file.
 
+## [3.6.0] - 2026-12-22
+
+### Added
+- **App-only MCP App controls (`worker_ui_action`) & dynamic `notifications/tools/list_changed` (`App/MCPServer.swift`, `App/MCPAppUI.swift`, `App/WorkerClient.swift`, `App/Settings.swift`)**:
+  - Added app-only `worker_ui_action` (`_meta.ui.visibility: ["app"]`, blocked under read-only remote scopes) supporting `get_controls`, `set_defaults`, `toggle_pause`, `answer_question`, and confirmed `clear_blocker`.
+  - Advertised `capabilities.tools.listChanged: true` and added live `mcp_tools.generate_image` toggle: disabling it hides `generate_image` from `tools/list`, emits JSON-RPC `notifications/tools/list_changed` over stdio, and returns `[FEATURE_DISABLED]` if called directly.
+  - Upgraded the SEP-1865 MCP App side panel with `hostContext.locale` detection + `简/EN` switch, Quick Controls card (Pause/Resume Dispatch, Chat/Task model & thinking defaults, Image Tool routing toggle), inline interactive Question Card answer/custom-text/dismiss controls, `model_downgraded` / `incomplete` job pills, and a dismissible Gemini History/Memory hygiene tip.
+- **Explicit Completion Contract: `actual_model` downgrade detection, `partial_answer` preservation, and structured `error_code` (`App/Desktop.swift`, `App/Queue.swift`, `App/QueueStore.swift`, `App/WorkerClient.swift`)**:
+  - Recorded `actual_model` and `incomplete` columns in `queue.sqlite` (rolling-upgrade safe `ALTER TABLE` migration).
+  - Captured `actual_model` after dispatch and on completion, surfacing `model_downgraded: true`, `model_downgrade_reason`, and `error_code: "MODEL_DOWNGRADED"` when Gemini resolves an explicit non-auto model to a different model.
+  - Preserved mid-turn partial assistant text (`extractPartialAssistantText`) on `stalled_timeout`, `canceled`, `gemini_session_ended`, and `gemini_failed_turn` under `incomplete: true` + `partial_answer` (distinct from verified complete `answer`).
+  - Added machine-readable `error_code` and `error_responsibility` (`caller` / `operator` / `worker` / `upstream`) fields on job summaries.
+- **Safe multimodal local attachments & secret path protection (`App/SafeAttachments.swift`, `App/ApprovalRules.swift`, `App/Desktop.swift`, `App/MCPServer.swift`)**:
+  - Added `attachments` (up to 4 local PNG/JPEG/WebP/GIF/PDF files) on local stdio MCP (`submit` / `followup` / `generate_image`, blocked over remote HTTP MCP) and CLI (`--attach` / `--image`), delivered via Accessibility `Edit -> Paste` with full `NSPasteboard` snapshot restoration.
+  - Enforced POSIX `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` bounded single-fd reads (`20 MiB` per file / `32 MiB` total), strict magic-byte MIME sniffing, and a secret/credential path denylist (`.env*` excluding templates, `*.pem`/`*.key`, SSH keys, `.git/`, Keychains, worker secret configs) also applied to non-YOLO `ApprovalRules`.
+- **Hardened `connect` transactions, `openclaw`/`pi` adapters, and drift/override diagnostics (`App/RelayPlugin.swift`, `App/Doctor.swift`)**:
+  - Added `openclaw` (`~/.openclaw/mcp.json`) and `pi` (`~/.pi/agent/mcp.json`) client support plus `GeminiWorker connect status` and skill sync targets.
+  - Added exclusive `flock` locking (`connect.lock`), two-phase ownership tracking (`connect-state.json` with SHA-256 managed entry fingerprints), post-write read-back verification (`[CONFIG_VERIFY_FAILED]`), drift detection, and higher-precedence env/MDM/duplicate-server override detection surfaced in `doctor`.
+- **Zero-dependency JSON Schema validation, standardized CLI exit codes, model aliases, and conversation auditing (`App/SchemaValidator.swift`, `App/WorkerClient.swift`, `App/AppEntry.swift`, `App/Desktop.swift`, `App/Doctor.swift`)**:
+  - Added `--schema <path|json>` on `GeminiWorker result` and standalone `GeminiWorker validate-schema` (raw JSON and fenced ```` ```json ```` extraction) with standardized exit codes (`0` success, `1` runtime/schema mismatch, `2` CLI usage/invalid schema, `130` SIGINT).
+  - Added `GeminiWorker conversations [--stale-hours N]` read-only Worker-managed conversation lifecycle audit.
+  - Added `builtInModelAliases` (`helium` → `hydrogen`, `argon` → `neon`, `flash-lite` / `helium-low` → `auto`, plus `gemini-` prefix stripping) and `gemini_hygiene` check (`History ON` / `Memory OFF`) in `doctor`.
+
 ## [3.5.5] - 2026-12-20
 
 ### Fixed

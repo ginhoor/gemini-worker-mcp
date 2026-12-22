@@ -34,6 +34,7 @@ EXPECTED_TOOLS = {
     "clear_blocker",
     "usage_limits",
     "list_jobs",
+    "worker_ui_action",
 }
 
 
@@ -680,7 +681,69 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
         )
         html_text = res_read["result"]["contents"][0]["text"]
         self.assertIn("ui/initialize", html_text)
+        self.assertIn("worker_ui_action", html_text)
         self.assertEqual(res_read["result"]["contents"][0]["mimeType"], "text/html;profile=mcp-app")
+
+        # App-only worker_ui_action toggles generate_image and emits notifications/tools/list_changed over stdio.
+        proc.stdin.write(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 83,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "worker_ui_action",
+                        "arguments": {"action": "set_defaults", "generate_image_enabled": False},
+                    },
+                }
+            )
+            + "\n"
+        )
+        proc.stdin.flush()
+        received = []
+        for _ in range(2):
+            ready, _, _ = select.select([proc.stdout], [], [], 5.0)
+            self.assertTrue(ready, "Timed out waiting for tools/list_changed and response")
+            received.append(json.loads(proc.stdout.readline()))
+        notifications = [m for m in received if "id" not in m]
+        responses = [m for m in received if m.get("id") == 83]
+        self.assertEqual(len(notifications), 1)
+        self.assertEqual(notifications[0]["method"], "notifications/tools/list_changed")
+        self.assertEqual(len(responses), 1)
+        self.assertFalse(responses[0]["result"]["isError"])
+
+        listed_after_disable = rpc({"jsonrpc": "2.0", "id": 84, "method": "tools/list", "params": {}})
+        disabled_names = {t["name"] for t in listed_after_disable["result"]["tools"]}
+        self.assertNotIn("generate_image", disabled_names)
+
+        blocked_img = call_image(85, "generate_image", prompt="disabled test")
+        self.assertTrue(blocked_img["isError"])
+        self.assertIn("[FEATURE_DISABLED]", blocked_img["content"][0]["text"])
+
+        # Re-enable generate_image and verify notification + restoration.
+        proc.stdin.write(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 86,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "worker_ui_action",
+                        "arguments": {"action": "set_defaults", "generate_image_enabled": True},
+                    },
+                }
+            )
+            + "\n"
+        )
+        proc.stdin.flush()
+        received2 = []
+        for _ in range(2):
+            ready, _, _ = select.select([proc.stdout], [], [], 5.0)
+            self.assertTrue(ready, "Timed out waiting for second tools/list_changed and response")
+            received2.append(json.loads(proc.stdout.readline()))
+        self.assertTrue(any(m.get("method") == "notifications/tools/list_changed" for m in received2))
+        listed_restored = rpc({"jsonrpc": "2.0", "id": 87, "method": "tools/list", "params": {}})
+        self.assertEqual({t["name"] for t in listed_restored["result"]["tools"]}, EXPECTED_TOOLS)
 
         # Cancel an in-flight long wait via notifications/cancelled so shutdown doesn't block 15s.
         proc.stdin.write(
@@ -925,6 +988,112 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
         self.assertEqual(health["installed_daemon_version"], "9.8.0")
         self.assertTrue(health["update"]["update_available"])
         self.assertEqual(health["update"]["latest_version"], "9.9.0")
+
+    def test_v360_schema_validator_attachments_connect_and_conversations(self) -> None:
+        # 1. --schema validation on result + validate-schema CLI with standardized exit codes (0 / 1 / 2).
+        schema = json.dumps(
+            {
+                "type": "object",
+                "required": ["status", "score"],
+                "additionalProperties": False,
+                "properties": {
+                    "status": {"type": "string", "enum": ["pass", "fail"]},
+                    "score": {"type": "integer", "minimum": 0, "maximum": 100},
+                },
+            }
+        )
+        job = json.loads(
+            self._run_cli("submit", "--mode", "chat", "--prompt", "return json").stdout
+        )
+        jid = job["job_id"]
+        conn = self._db()
+        conn.execute(
+            "UPDATE jobs SET state='done', conversation='conv-schema', actual_model='auto', answer=? WHERE id=?",
+            ('Result:\n```json\n{"status":"pass","score":95}\n```', jid),
+        )
+        conn.commit()
+
+        ok_res = self._run_cli("result", jid, "--schema", schema)
+        self.assertEqual(ok_res.returncode, 0)
+        ok_doc = json.loads(ok_res.stdout)
+        self.assertTrue(ok_doc["schema_valid"])
+        self.assertEqual(ok_doc["parsed_json"], {"status": "pass", "score": 95})
+        self.assertEqual(ok_doc["actual_model"], "auto")
+        self.assertTrue(ok_doc["model_downgraded"])
+        self.assertEqual(ok_doc["error_code"], "MODEL_DOWNGRADED")
+
+        # Schema mismatch exits with code 1.
+        conn.execute(
+            "UPDATE jobs SET answer=? WHERE id=?",
+            ('{"status":"pass","score":"not-int"}', jid),
+        )
+        conn.commit()
+        bad_res = self._run_cli("result", jid, "--schema", schema, expect_ok=False)
+        self.assertEqual(bad_res.returncode, 1)
+        bad_doc = json.loads(bad_res.stdout)
+        self.assertFalse(bad_doc["schema_valid"])
+        self.assertTrue(len(bad_doc["schema_errors"]) >= 1)
+
+        # Invalid schema argument exits with standard CLI usage code 2.
+        bad_schema = self._run_cli("result", jid, "--schema", "{broken", expect_ok=False)
+        self.assertEqual(bad_schema.returncode, 2)
+
+        # Standalone validate-schema on stdin.
+        val_ok = self._run_cli(
+            "validate-schema", "--schema", schema, stdin_text='{"status":"fail","score":10}'
+        )
+        self.assertEqual(val_ok.returncode, 0)
+        self.assertTrue(json.loads(val_ok.stdout)["schema_valid"])
+
+        # 2. Safe attachments via CLI (--attach): valid PNG accepted; symlink & .env rejected.
+        png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        )
+        png_path = Path(self.tmp.name) / "ref.png"
+        png_path.write_bytes(png)
+        att_job = json.loads(
+            self._run_cli(
+                "submit", "--mode", "chat", "--attach", str(png_path), "--prompt", "edit image"
+            ).stdout
+        )
+        self.assertEqual(att_job["state"], "queued")
+
+        secret_env = Path(self.tmp.name) / ".env"
+        secret_env.write_bytes(png)
+        blocked_secret = self._run_cli(
+            "submit", "--mode", "chat", "--attach", str(secret_env), "--prompt", "leak", expect_ok=False
+        )
+        self.assertEqual(blocked_secret.returncode, 1)
+        self.assertIn("SECRET_PATH_BLOCKED", blocked_secret.stderr)
+
+        symlink_png = Path(self.tmp.name) / "link.png"
+        symlink_png.symlink_to(png_path)
+        blocked_link = self._run_cli(
+            "submit", "--mode", "chat", "--attach", str(symlink_png), "--prompt", "link", expect_ok=False
+        )
+        self.assertEqual(blocked_link.returncode, 1)
+
+        # 3. Managed conversations audit CLI.
+        convs = json.loads(self._run_cli("conversations", "--stale-hours", "0").stdout)
+        self.assertEqual(convs["total_managed_conversations"], 1)
+        self.assertEqual(convs["conversations"][0]["conversation"], "conv-schema")
+
+        # 4. Hardened connect transactions for openclaw & pi with isolated HOME.
+        fake_home = Path(self.tmp.name) / "fake_home"
+        fake_home.mkdir()
+        home_env = {"HOME": str(fake_home)}
+        oc = json.loads(self._run_cli("connect", "openclaw", "--write", extra_env=home_env).stdout)
+        self.assertTrue(oc["written"])
+        self.assertTrue(oc["verified"])
+        pi = json.loads(self._run_cli("connect", "pi", "--write", extra_env=home_env).stdout)
+        self.assertTrue(pi["written"])
+        self.assertTrue(pi["verified"])
+        st = json.loads(self._run_cli("connect", "status", extra_env=home_env).stdout)
+        self.assertEqual(len(st["targets"]), 2)
+        self.assertEqual(st["drifted_clients"], [])
+        rm = json.loads(self._run_cli("connect", "openclaw", "--remove", extra_env=home_env).stdout)
+        self.assertTrue(rm["removed"])
+        self.assertTrue(rm["verified"])
 
 
 if __name__ == "__main__":

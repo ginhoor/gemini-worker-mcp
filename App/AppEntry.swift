@@ -28,11 +28,12 @@ public func runGeminiWorkerMain() -> Never {
                                                    Optional opt-in hardened remote HTTP MCP (off by default)
         GeminiWorker health                        Check worker health, queue and usage
         GeminiWorker doctor [--ax]                 Run diagnostics (optional redacted AX tree)
-        GeminiWorker submit [--mode chat|task] [--model ...] [--project DIR] [--prompt TEXT]
-        GeminiWorker followup <job_id> [--prompt TEXT]
+        GeminiWorker submit [--mode chat|task] [--model ...] [--project DIR] [--attach FILE]... [--prompt TEXT]
+        GeminiWorker followup <job_id> [--attach FILE]... [--prompt TEXT]
         GeminiWorker answer <job_id> (--choice <1..N> | --text TEXT | --dismiss)
         GeminiWorker status <job_id>
-        GeminiWorker result <job_id> [--wait N]
+        GeminiWorker result <job_id> [--wait N] [--schema PATH|JSON]
+        GeminiWorker validate-schema --schema PATH|JSON [--input PATH]
         GeminiWorker watch [job_ids...] [--all-active] [--poll SEC] [--max-wait SEC] [--idle-alert SEC]
         GeminiWorker recover <job_id> [--current-only]
         GeminiWorker cancel <job_id> [--force]
@@ -40,9 +41,11 @@ public func runGeminiWorkerMain() -> Never {
         GeminiWorker usage [--refresh]
         GeminiWorker check-update [--cached]       Check GitHub Releases for newer versions (read-only)
         GeminiWorker history [--limit N] [--state STATE] [--stats]
+        GeminiWorker conversations [--stale-hours N] [--limit N]
+                                                   Audit Worker-created Gemini conversations
         GeminiWorker prune [--days N] [--keep N] [--dry-run] [--vacuum]
-        GeminiWorker connect <agy|codex|claude|cursor|opencode|dsh> [--write|--remove]
-                                                   Print or safely write/remove client MCP config
+        GeminiWorker connect <agy|codex|claude|cursor|opencode|openclaw|pi|dsh|status> [--write|--remove]
+                                                   Print, verify, or atomically write/remove client MCP config
         GeminiWorker install-plugin [--target antigravity|claude|all] [--uninstall]
                                                    Install quota-saving flash_lite/haiku relay plugin
         GeminiWorker relay-state <get|set|off|list> [--session KEY] [...]
@@ -70,9 +73,13 @@ public func runGeminiWorkerMain() -> Never {
     }
   default:
     umask(0o077)
+    signal(SIGINT) { _ in _exit(130) }
     do {
       let code = try runWorkerCLI(arguments)
       exit(code)
+    } catch let e as CLIUsageError {
+      fputs("Usage error: \(e.message)\n", stderr)
+      exit(2)
     } catch let e as Problem {
       fputs("Error: \(e.message)\n", stderr)
       exit(1)
@@ -102,10 +109,11 @@ private func runLightweightSelfCheck() throws {
   let listResp = server.handleRequest(id: 1, method: "tools/list", params: [:])
   let tools = (listResp["result"] as? [String: Any])?["tools"] as? [[String: Any]] ?? []
   try require(
-    tools.count == 12
+    tools.count == 13
       && tools.contains { $0["name"] as? String == "generate_image" }
-      && tools.contains { $0["name"] as? String == "answer_question" },
-    "expected_12_mcp_tools_including_generate_image_and_answer_question")
+      && tools.contains { $0["name"] as? String == "answer_question" }
+      && tools.contains { $0["name"] as? String == "worker_ui_action" },
+    "expected_13_mcp_tools_including_generate_image_answer_question_and_worker_ui_action")
   let resResp = server.handleRequest(id: 2, method: "resources/list", params: [:])
   let resources = (resResp["result"] as? [String: Any])?["resources"] as? [[String: Any]] ?? []
   try require(
