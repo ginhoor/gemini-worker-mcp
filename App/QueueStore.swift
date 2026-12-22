@@ -92,6 +92,8 @@ struct JobRow {
   let parent: String?
   let restored: Bool
   let dedup: String?
+  let actualModel: String?
+  let incomplete: Bool
 }
 
 struct QueuePruneReport {
@@ -155,13 +157,19 @@ final class QueueStore {
       CREATE TABLE IF NOT EXISTS jobs (
         id TEXT PRIMARY KEY, created REAL, changed REAL, state TEXT, request TEXT,
         conversation TEXT, answer TEXT, error TEXT, parent TEXT UNIQUE, restored INTEGER,
-        dedup TEXT UNIQUE, image_manifest TEXT)
+        dedup TEXT UNIQUE, image_manifest TEXT, actual_model TEXT, incomplete INTEGER)
       """)
     // Older CLI/daemon processes may still share this queue during a rolling upgrade.
-    if !(try query("PRAGMA table_info(jobs)").contains { $0["name"] as? String == "image_manifest" }) {
-      do { try exec("ALTER TABLE jobs ADD COLUMN image_manifest TEXT") }
+    let jobColumns = Set(
+      try query("PRAGMA table_info(jobs)").compactMap { $0["name"] as? String })
+    for (col, typeName) in [
+      ("image_manifest", "TEXT"),
+      ("actual_model", "TEXT"),
+      ("incomplete", "INTEGER"),
+    ] where !jobColumns.contains(col) {
+      do { try exec("ALTER TABLE jobs ADD COLUMN \(col) \(typeName)") }
       catch {
-        if !(try query("PRAGMA table_info(jobs)").contains { $0["name"] as? String == "image_manifest" }) {
+        if !(try query("PRAGMA table_info(jobs)").contains { $0["name"] as? String == col }) {
           throw error
         }
       }
@@ -321,7 +329,9 @@ final class QueueStore {
       error: raw["error"] as? String,
       parent: raw["parent"] as? String,
       restored: Self.intValue(raw["restored"]) != 0,
-      dedup: raw["dedup"] as? String
+      dedup: raw["dedup"] as? String,
+      actualModel: raw["actual_model"] as? String,
+      incomplete: Self.intValue(raw["incomplete"]) != 0
     )
   }
 
@@ -444,7 +454,9 @@ final class QueueStore {
     _ id: String, _ reply: CollectedReply, exportTo: String? = nil, from states: [String]
   ) throws {
     if reply.images.isEmpty && reply.imageError == nil {
-      try finish(id, "done", answer: reply.text, onlyFromStates: states)
+      try finish(
+        id, "done", answer: reply.text, actualModel: reply.actualModel, incomplete: false,
+        onlyFromStates: states)
       return
     }
     // Serialize the terminal transition with cancellation and prune. No AX work in this transaction.
@@ -458,7 +470,9 @@ final class QueueStore {
     let manifest = store.save(reply, previous: previous, exportTo: exportTo)
     let json = String(decoding: try JSONEncoder().encode(manifest), as: UTF8.self)
     try exec("UPDATE jobs SET image_manifest=? WHERE id=?", [.text(json), .text(id)])
-    try finish(id, "done", answer: reply.text, onlyFromStates: states)
+    try finish(
+      id, "done", answer: reply.text, actualModel: reply.actualModel, incomplete: false,
+      onlyFromStates: states)
     try exec("COMMIT")
     committed = true
     QueueNotify.postQueueChanged()
@@ -469,10 +483,16 @@ final class QueueStore {
     _ state: String,
     error: String? = nil,
     answer: String? = nil,
+    actualModel: String? = nil,
+    incomplete: Bool = false,
     onlyFromStates: [String]? = nil
   ) throws {
+    let trimmedActual = actualModel?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let actualVal: SQLValue =
+      (trimmedActual != nil && !(trimmedActual!.isEmpty)) ? .text(trimmedActual!) : .null
     var sql = """
-      UPDATE jobs SET state=?, changed=?, answer=?, error=?, parent=CASE
+      UPDATE jobs SET state=?, changed=?, answer=?, error=?,
+      actual_model=COALESCE(?, actual_model), incomplete=?, parent=CASE
       WHEN (state='starting' AND ? IN ('error','canceled')) OR ?='canceled' THEN NULL ELSE parent END
       WHERE id=?
       """
@@ -481,6 +501,8 @@ final class QueueStore {
       .double(Date().timeIntervalSince1970),
       answer.map(SQLValue.text) ?? .null,
       error.map(SQLValue.text) ?? .null,
+      actualVal,
+      .bool(incomplete),
       .text(state),
       .text(state),
       .text(id),

@@ -16,5 +16,8 @@
   "retention_days": 30,
   "retention_max_jobs": 1000,
   "queue_expire_seconds": 3600,
-  "check_for_updates": true
+  "check_for_updates": true,
+  "mcp_tools": {
+    "generate_image": true
+  }
 }

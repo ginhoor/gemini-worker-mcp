@@ -547,7 +547,7 @@ final class GeminiWorkerTests: XCTestCase {
     let initResult = initResp["result"] as? [String: Any]
     XCTAssertEqual(initResult?["protocolVersion"] as? String, "2025-11-25")
 
-    // Verify all 12 tools & MCP Tool Annotations.
+    // Verify all 13 tools (12 model-facing + 1 app-only worker_ui_action) & MCP Tool Annotations.
     let listResp = server.handleRequest(id: 2, method: "tools/list", params: [:])
     let tools = (listResp["result"] as? [String: Any])?["tools"] as? [[String: Any]] ?? []
     let names = Set(tools.compactMap { $0["name"] as? String })
@@ -556,7 +556,7 @@ final class GeminiWorkerTests: XCTestCase {
       Set([
         "health_check", "submit", "generate_image", "followup", "status", "result_by_id",
         "recover_answer", "cancel_job", "answer_question", "clear_blocker", "usage_limits",
-        "list_jobs",
+        "list_jobs", "worker_ui_action",
       ]))
     for tool in tools {
       let ann = tool["annotations"] as? [String: Any]
@@ -2280,5 +2280,375 @@ final class GeminiWorkerTests: XCTestCase {
           index: 7, children: []),
       ])
     XCTAssertEqual(extractMenuOptionIndices(from: [scrollableFolderMenu]), [1, 5, 6, 7])
+  }
+
+  // MARK: - Model Aliases, Completion Contract & App-Only MCP Controls
+
+  func testModelAliasesCompletionContractAndPartialOutput() throws {
+    // 1. Model alias normalization (helium -> hydrogen, argon -> neon, flash-lite -> auto).
+    XCTAssertEqual(normalizeModelSlug("gemini-helium"), "hydrogen")
+    XCTAssertEqual(normalizeModelSlug("4 Helium"), "hydrogen")
+    XCTAssertEqual(normalizeModelSlug("Gemini 4 Argon"), "neon")
+    XCTAssertEqual(normalizeModelSlug("gemini-flash-lite"), "auto")
+    XCTAssertEqual(normalizeModelSlug("gemini-carbon"), "carbon")
+    XCTAssertEqual(modelName("✓ 日常帮助 4 Helium"), "hydrogen")
+    XCTAssertTrue(isRecognizedModelMenuOptionLabel("4 Helium"))
+    XCTAssertTrue(isRecognizedModelMenuOptionLabel("4 Argon"))
+
+    // 2. Partial assistant output extraction skips UI chrome and preserves real text.
+    let noiseOnly: [AnswerNode] = [
+      AnswerNode(role: "AXStaticText", id: "", label: "正在思考", text: ""),
+      AnswerNode(role: "AXStaticText", id: "", label: "Gemini 是一款 AI 工具，其回答未必正确无误。", text: ""),
+      AnswerNode(role: "AXButton", id: "", label: "继续", text: ""),
+    ]
+    XCTAssertNil(extractPartialAssistantText(from: noiseOnly))
+
+    let partialNodes: [AnswerNode] = [
+      AnswerNode(role: "AXStaticText", id: "", label: "Thinking", text: ""),
+      AnswerNode(role: "AXStaticText", id: "", label: "Step 1: Analyzed module layout.", text: ""),
+      AnswerNode(role: "AXStaticText", id: "", label: "Step 2: Found 2 issues.", text: ""),
+      AnswerNode(role: "AXStaticText", id: "", label: "Gemini is an AI tool and can make mistakes.", text: ""),
+    ]
+    XCTAssertEqual(
+      extractPartialAssistantText(from: partialNodes),
+      "Step 1: Analyzed module layout.\nStep 2: Found 2 issues.")
+
+    // 3. Completion contract in SQLite + WorkerClient.result / history.
+    let dir = try makeTempDir("completion-contract")
+    let cfg = dir.appendingPathComponent("settings.json")
+    WorkerPaths.ensureDefaultSettingsIfNeeded(at: cfg)
+    let client = WorkerClient(dataDir: dir, configURL: cfg, allowLaunch: false)
+    let db = try QueueStore(inDataDir: dir)
+
+    // Alias resolves cleanly in plan().
+    let aliasPlan = try client.plan(prompt: "alias test", mode: "chat", model: "gemini-helium")
+    XCTAssertEqual(aliasPlan["model"] as? String, "hydrogen")
+
+    // Job A: requested carbon, Gemini silently downgraded to auto.
+    let jobA = try client.enqueue(
+      request: try client.plan(prompt: "downgrade test", mode: "chat", model: "carbon"),
+      requestID: "cc-downgrade")
+    let idA = try XCTUnwrap(jobA["job_id"] as? String)
+    try db.exec("UPDATE jobs SET state='running', conversation='conv-a', actual_model='auto' WHERE id=?", [.text(idA)])
+    try db.finish(idA, "done", answer: "final text", actualModel: nil, incomplete: false, onlyFromStates: ["running"])
+
+    let resA = try client.result(jobID: idA, waitSeconds: 0, includeAnswer: true)
+    XCTAssertEqual(resA["state"] as? String, "done")
+    XCTAssertEqual(resA["model"] as? String, "carbon")
+    XCTAssertEqual(resA["actual_model"] as? String, "auto")
+    XCTAssertEqual(resA["model_downgraded"] as? Bool, true)
+    XCTAssertNotNil(resA["model_downgrade_reason"] as? String)
+    XCTAssertEqual(resA["error_code"] as? String, "MODEL_DOWNGRADED")
+    XCTAssertEqual(resA["error_responsibility"] as? String, "upstream")
+    XCTAssertEqual(resA["incomplete"] as? Bool, false)
+    XCTAssertEqual(resA["answer"] as? String, "final text")
+
+    // Job B: stalled timeout with preserved partial output (must expose partial_answer, NOT answer).
+    let jobB = try client.enqueue(
+      request: try client.plan(prompt: "partial test", mode: "chat", model: "carbon"),
+      requestID: "cc-partial")
+    let idB = try XCTUnwrap(jobB["job_id"] as? String)
+    try db.exec("UPDATE jobs SET state='running', conversation='conv-b', actual_model='carbon' WHERE id=?", [.text(idB)])
+    try db.finish(
+      idB, "error", error: "stalled_timeout", answer: "Draft section 1 completed.",
+      incomplete: true, onlyFromStates: ["running"])
+
+    let resB = try client.result(jobID: idB, waitSeconds: 0, includeAnswer: true)
+    XCTAssertEqual(resB["state"] as? String, "error")
+    XCTAssertEqual(resB["error"] as? String, "stalled_timeout")
+    XCTAssertEqual(resB["error_code"] as? String, "STALLED_TIMEOUT")
+    XCTAssertEqual(resB["error_responsibility"] as? String, "upstream")
+    XCTAssertEqual(resB["incomplete"] as? Bool, true)
+    XCTAssertEqual(resB["partial_answer"] as? String, "Draft section 1 completed.")
+    XCTAssertNil(resB["answer"])
+    XCTAssertNil(resB["model_downgraded"])
+
+    // History surfaces actual_model, model_downgraded, and incomplete badges.
+    let hist = try client.history(limit: 10)
+    let jobs = try XCTUnwrap(hist["jobs"] as? [[String: Any]])
+    let histA = try XCTUnwrap(jobs.first(where: { ($0["job_id"] as? String) == idA }))
+    XCTAssertEqual(histA["actual_model"] as? String, "auto")
+    XCTAssertEqual(histA["model_downgraded"] as? Bool, true)
+    let histB = try XCTUnwrap(jobs.first(where: { ($0["job_id"] as? String) == idB }))
+    XCTAssertEqual(histB["incomplete"] as? Bool, true)
+  }
+
+  func testAppOnlyWorkerUIActionAndDynamicToolsListChanged() throws {
+    let dir = try makeTempDir("mcp-controls")
+    let cfg = dir.appendingPathComponent("settings.json")
+    WorkerPaths.ensureDefaultSettingsIfNeeded(at: cfg)
+    let client = WorkerClient(dataDir: dir, configURL: cfg, allowLaunch: false)
+    var toolsChangedCount = 0
+    let server = MCPServer(client: client) {
+      toolsChangedCount += 1
+    }
+
+    // initialize advertises tools.listChanged = true.
+    let initResp = server.handleRequest(
+      id: 1, method: "initialize", params: ["protocolVersion": "2025-11-25"])
+    let caps = (initResp["result"] as? [String: Any])?["capabilities"] as? [String: Any]
+    XCTAssertEqual((caps?["tools"] as? [String: Any])?["listChanged"] as? Bool, true)
+
+    // worker_ui_action has app-only visibility metadata and is blocked in read-only scope.
+    let listResp = server.handleRequest(id: 2, method: "tools/list", params: [:])
+    let tools = (listResp["result"] as? [String: Any])?["tools"] as? [[String: Any]] ?? []
+    let uiTool = try XCTUnwrap(tools.first { ($0["name"] as? String) == "worker_ui_action" })
+    let uiMeta = (uiTool["_meta"] as? [String: Any])?["ui"] as? [String: Any]
+    XCTAssertEqual(uiMeta?["visibility"] as? [String], ["app"])
+
+    let roBlocked = server.handleRequest(
+      id: 3, method: "tools/call",
+      params: ["name": "worker_ui_action", "arguments": ["action": "get_controls"]],
+      readOnlyOnly: true)
+    XCTAssertEqual((roBlocked["error"] as? [String: Any])?["code"] as? Int, -32003)
+
+    // Disabling generate_image updates settings.json, fires tools/list_changed, hides tool, and blocks calls.
+    let disableResp = server.handleRequest(
+      id: 4, method: "tools/call",
+      params: [
+        "name": "worker_ui_action",
+        "arguments": [
+          "action": "set_defaults",
+          "chat_model": "neon",
+          "chat_thinking": "medium",
+          "task_model": "hydrogen",
+          "generate_image_enabled": false,
+        ],
+      ])
+    let disableRes = disableResp["result"] as? [String: Any]
+    XCTAssertEqual(disableRes?["isError"] as? Bool, false)
+    XCTAssertEqual(toolsChangedCount, 1)
+    let sc = disableRes?["structuredContent"] as? [String: Any]
+    XCTAssertEqual((sc?["mcp_tools"] as? [String: Any])?["generate_image"] as? Bool, false)
+    let reloaded = try Preferences.load(cfg)
+    XCTAssertEqual(reloaded.chat, "neon")
+    XCTAssertEqual(reloaded.level, "medium")
+    XCTAssertEqual(reloaded.task, "hydrogen")
+    XCTAssertEqual(reloaded.mcpGenerateImageEnabled, false)
+
+    let hiddenList = server.handleRequest(id: 5, method: "tools/list", params: [:])
+    let hiddenNames = Set(
+      ((hiddenList["result"] as? [String: Any])?["tools"] as? [[String: Any]] ?? [])
+        .compactMap { $0["name"] as? String })
+    XCTAssertFalse(hiddenNames.contains("generate_image"))
+
+    let blockedImg = server.handleRequest(
+      id: 6, method: "tools/call",
+      params: ["name": "generate_image", "arguments": ["prompt": "a cat"]])
+    let blockedImgRes = blockedImg["result"] as? [String: Any]
+    XCTAssertEqual(blockedImgRes?["isError"] as? Bool, true)
+    let blockedText = ((blockedImgRes?["content"] as? [[String: Any]])?.first?["text"] as? String) ?? ""
+    XCTAssertTrue(blockedText.contains("[FEATURE_DISABLED]"))
+
+    // Re-enabling generate_image restores it and fires tools/list_changed again.
+    let enableResp = server.handleRequest(
+      id: 7, method: "tools/call",
+      params: [
+        "name": "worker_ui_action",
+        "arguments": ["action": "set_defaults", "generate_image_enabled": true],
+      ])
+    XCTAssertEqual((enableResp["result"] as? [String: Any])?["isError"] as? Bool, false)
+    XCTAssertEqual(toolsChangedCount, 2)
+    let restoredList = server.handleRequest(id: 8, method: "tools/list", params: [:])
+    let restoredNames = Set(
+      ((restoredList["result"] as? [String: Any])?["tools"] as? [[String: Any]] ?? [])
+        .compactMap { $0["name"] as? String })
+    XCTAssertTrue(restoredNames.contains("generate_image"))
+
+    // toggle_pause creates and removes the paused marker file cleanly.
+    let pauseOn = server.handleRequest(
+      id: 9, method: "tools/call",
+      params: ["name": "worker_ui_action", "arguments": ["action": "toggle_pause", "paused": true]])
+    XCTAssertEqual((pauseOn["result"] as? [String: Any])?["isError"] as? Bool, false)
+    XCTAssertTrue(client.isPaused())
+    let pauseOff = server.handleRequest(
+      id: 10, method: "tools/call",
+      params: ["name": "worker_ui_action", "arguments": ["action": "toggle_pause", "paused": false]])
+    XCTAssertEqual((pauseOff["result"] as? [String: Any])?["isError"] as? Bool, false)
+    XCTAssertFalse(client.isPaused())
+
+    // Doctor includes gemini_hygiene advisory check and mcp_tools/model_aliases metadata.
+    let doc = WorkerDoctor.run(client: client, includeAX: false)
+    let checks = doc["checks"] as? [[String: Any]] ?? []
+    XCTAssertTrue(checks.contains(where: { ($0["id"] as? String) == "gemini_hygiene" }))
+    XCTAssertEqual((doc["mcp_tools"] as? [String: Any])?["generate_image"] as? Bool, true)
+    XCTAssertNotNil((doc["model_aliases"] as? [String: String])?["helium"])
+
+    // MCPAppUI renders interactive controls, locale handling, question box, and downgrade/incomplete badges.
+    let html = MCPAppUI.renderHTML(version: workerAppVersion)
+    XCTAssertTrue(html.contains("worker_ui_action"))
+    XCTAssertTrue(html.contains("ctx.locale"))
+    XCTAssertTrue(html.contains("toggle_pause"))
+    XCTAssertTrue(html.contains("generate_image_enabled"))
+    XCTAssertTrue(html.contains("model_downgraded"))
+  }
+
+  func testSafeAttachmentsSecretBlockingAndApprovalHardening() throws {
+    let dir = try makeTempDir("safe-attach")
+    let cfg = dir.appendingPathComponent("settings.json")
+    WorkerPaths.ensureDefaultSettingsIfNeeded(at: cfg)
+
+    // 1. Valid PNG and PDF pass magic-byte detection and bounded fd reads.
+    let pngBytes = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")!
+    let pngURL = dir.appendingPathComponent("sample.png")
+    try pngBytes.write(to: pngURL)
+    let pdfURL = dir.appendingPathComponent("spec.pdf")
+    try Data("%PDF-1.7\n%%EOF\n".utf8).write(to: pdfURL)
+
+    let validated = try SafeAttachmentReader.readAttachments(paths: [pngURL.path, pdfURL.path])
+    XCTAssertEqual(validated.count, 2)
+    XCTAssertEqual(validated[0].mimeType, "image/png")
+    XCTAssertTrue(validated[0].isImage)
+    XCTAssertEqual(validated[1].mimeType, "application/pdf")
+    XCTAssertFalse(validated[1].isImage)
+
+    // 2. Spoofed extension (plain text named .png) is rejected.
+    let fakePNG = dir.appendingPathComponent("fake.png")
+    try Data("not really a png".utf8).write(to: fakePNG)
+    XCTAssertThrowsError(try SafeAttachmentReader.readAttachment(path: fakePNG.path))
+
+    // 3. Symlinks are refused via O_NOFOLLOW.
+    let linkURL = dir.appendingPathComponent("link.png")
+    try FileManager.default.createSymbolicLink(at: linkURL, withDestinationURL: pngURL)
+    XCTAssertThrowsError(try SafeAttachmentReader.readAttachment(path: linkURL.path))
+
+    // 4. Protected secret paths are blocked before opening (even if containing valid PNG bytes).
+    let envFile = dir.appendingPathComponent(".env")
+    try pngBytes.write(to: envFile)
+    XCTAssertThrowsError(try SafeAttachmentReader.readAttachment(path: envFile.path))
+    XCTAssertTrue(SafeAttachmentReader.isProtectedSecretPath("/tmp/app/.env.production"))
+    XCTAssertFalse(SafeAttachmentReader.isProtectedSecretPath("/tmp/app/.env.example"))
+    XCTAssertTrue(SafeAttachmentReader.isProtectedSecretPath("/tmp/id_rsa"))
+    XCTAssertTrue(SafeAttachmentReader.isProtectedSecretPath("/tmp/cert.pem"))
+    XCTAssertTrue(SafeAttachmentReader.isProtectedSecretPath("/tmp/.git/config"))
+
+    // 5. > maxAttachments (5 paths) is rejected.
+    XCTAssertThrowsError(
+      try SafeAttachmentReader.readAttachments(paths: Array(repeating: pngURL.path, count: 5)))
+
+    // 6. Remote MCP (allowLocalExport: false) forbids attachments.
+    let client = WorkerClient(dataDir: dir, configURL: cfg, allowLaunch: false)
+    let remoteServer = MCPServer(client: client, allowLocalExport: false)
+    let remoteBlocked = remoteServer.handleRequest(
+      id: 1, method: "tools/call",
+      params: [
+        "name": "submit",
+        "arguments": ["prompt": "inspect", "attachments": [pngURL.path]],
+      ])
+    XCTAssertEqual((remoteBlocked["result"] as? [String: Any])?["isError"] as? Bool, true)
+
+    // 7. Local stdio MCP accepts valid attachments and stores them on the planned request.
+    let localServer = MCPServer(client: client, allowLocalExport: true)
+    let localOK = localServer.handleRequest(
+      id: 2, method: "tools/call",
+      params: [
+        "name": "submit",
+        "arguments": ["prompt": "inspect", "attachments": [pngURL.path]],
+      ])
+    XCTAssertEqual((localOK["result"] as? [String: Any])?["isError"] as? Bool, false)
+
+    // 8. Non-YOLO ApprovalRules refuses auto-approving commands referencing secret paths.
+    var rules = ApprovalRules()
+    rules.allowedCommands = ["cat .env"]
+    XCTAssertFalse(rules.allows("cat .env"))
+    XCTAssertTrue(commandReferencesProtectedSecretPath("head -n 5 ~/.ssh/id_rsa"))
+    XCTAssertFalse(commandReferencesProtectedSecretPath("cat .env.example"))
+  }
+
+  func testHardenedConnectTransactionsOpenClawPiAndDriftDetection() throws {
+    let dir = try makeTempDir("connect-tx")
+    let home = dir.appendingPathComponent("home", isDirectory: true)
+    let dataDir = dir.appendingPathComponent("data", isDirectory: true)
+    try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+    let fakeBin = "/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker"
+
+    // Pre-populate unrelated server to verify preservation.
+    let ocDir = home.appendingPathComponent(".openclaw", isDirectory: true)
+    try FileManager.default.createDirectory(at: ocDir, withIntermediateDirectories: true)
+    let ocCfg = ocDir.appendingPathComponent("mcp.json")
+    try Data(#"{"mcpServers":{"other":{"command":"echo"}}}"#.utf8).write(to: ocCfg)
+
+    let ocWrite = try ClientIntegration.connect(
+      client: "openclaw", write: true, executablePath: fakeBin, homeDir: home, dataDir: dataDir)
+    XCTAssertEqual(ocWrite["written"] as? Bool, true)
+    XCTAssertEqual(ocWrite["verified"] as? Bool, true)
+    XCTAssertNotNil(ocWrite["managed_fingerprint"] as? String)
+
+    let piWrite = try ClientIntegration.connect(
+      client: "pi", write: true, executablePath: fakeBin, homeDir: home, dataDir: dataDir)
+    XCTAssertEqual(piWrite["written"] as? Bool, true)
+    XCTAssertEqual(piWrite["verified"] as? Bool, true)
+
+    // Ownership status reports both synced.
+    let synced = ClientIntegration.inspectStatus(
+      dataDir: dataDir, homeDir: home, env: ["GEMINI_WORKER_CONFIG": "/tmp/override.json"])
+    let targets = try XCTUnwrap(synced["targets"] as? [[String: Any]])
+    XCTAssertEqual(targets.count, 2)
+    XCTAssertTrue(targets.allSatisfy { ($0["state"] as? String) == "synced" })
+    XCTAssertEqual((synced["drifted_clients"] as? [String])?.count, 0)
+    let overrides = try XCTUnwrap(synced["overrides"] as? [[String: Any]])
+    XCTAssertTrue(overrides.contains(where: { ($0["key"] as? String) == "GEMINI_WORKER_CONFIG" }))
+
+    // Externally mutating managed entry triggers drift detection.
+    try Data(#"{"mcpServers":{"other":{"command":"echo"},"gemini_worker":{"command":"tampered","args":[]}}}"#.utf8)
+      .write(to: ocCfg)
+    let drifted = ClientIntegration.inspectStatus(dataDir: dataDir, homeDir: home, env: [:])
+    XCTAssertEqual(drifted["drifted_clients"] as? [String], ["openclaw"])
+
+    // Removing openclaw preserves unrelated "other" server and clears ownership entry.
+    let ocRemove = try ClientIntegration.connect(
+      client: "openclaw", remove: true, executablePath: fakeBin, homeDir: home, dataDir: dataDir)
+    XCTAssertEqual(ocRemove["removed"] as? Bool, true)
+    XCTAssertEqual(ocRemove["verified"] as? Bool, true)
+    let afterDoc = try JSONSerialization.jsonObject(with: Data(contentsOf: ocCfg)) as? [String: Any]
+    let afterServers = afterDoc?["mcpServers"] as? [String: Any]
+    XCTAssertNil(afterServers?["gemini_worker"])
+    XCTAssertNotNil(afterServers?["other"])
+  }
+
+  func testJSONSchemaValidatorAndManagedConversationsAudit() throws {
+    let schema = try JSONSchemaValidator.loadSchema(
+      from: #"{"type":"object","required":["ok","count"],"additionalProperties":false,"properties":{"ok":{"type":"boolean"},"count":{"type":"integer","minimum":1},"tags":{"type":"array","items":{"type":"string"},"minItems":1}}}"#
+    )
+
+    // Extracts fenced JSON and validates strictly.
+    let goodReply = "Here is the summary:\n```json\n{\"ok\": true, \"count\": 3, \"tags\": [\"swift\"]}\n```"
+    let good = JSONSchemaValidator.validateReplyText(goodReply, against: schema)
+    XCTAssertTrue(good.valid)
+    XCTAssertEqual(good.source, "code_fence")
+    XCTAssertTrue(good.errors.isEmpty)
+
+    // Strict Bool vs Int separation + additionalProperties: false.
+    let badReply = #"{"ok": 1, "count": true, "extra": "nope"}"#
+    let bad = JSONSchemaValidator.validateReplyText(badReply, against: schema)
+    XCTAssertFalse(bad.valid)
+    XCTAssertGreaterThanOrEqual(bad.errors.count, 3)
+
+    // Invalid schema string throws CLIUsageError.
+    XCTAssertThrowsError(try JSONSchemaValidator.loadSchema(from: "{not-json")) { err in
+      XCTAssertTrue(err is CLIUsageError)
+    }
+
+    // Managed conversations audit groups Worker-created conversations accurately.
+    let dir = try makeTempDir("managed-convs")
+    let cfg = dir.appendingPathComponent("settings.json")
+    WorkerPaths.ensureDefaultSettingsIfNeeded(at: cfg)
+    let client = WorkerClient(dataDir: dir, configURL: cfg, allowLaunch: false)
+    let db = try QueueStore(inDataDir: dir)
+    let j1 = try client.enqueue(request: try client.plan(prompt: "old conv"), requestID: "conv-1")
+    let j2 = try client.enqueue(request: try client.plan(prompt: "fresh conv"), requestID: "conv-2")
+    let id1 = try XCTUnwrap(j1["job_id"] as? String)
+    let id2 = try XCTUnwrap(j2["job_id"] as? String)
+    let oldTS = Date().timeIntervalSince1970 - 48 * 3600
+    try db.exec(
+      "UPDATE jobs SET state='done', conversation='c-old', changed=? WHERE id=?",
+      [.double(oldTS), .text(id1)])
+    try db.exec(
+      "UPDATE jobs SET state='running', conversation='c-active' WHERE id=?",
+      [.text(id2)])
+
+    let audit = try client.managedConversations(staleHours: 24, limit: 20)
+    XCTAssertEqual(audit["total_managed_conversations"] as? Int, 2)
+    XCTAssertEqual(audit["stale_count"] as? Int, 1)
   }
 }

@@ -271,7 +271,21 @@ enum RelayHook {
   }
 }
 
-// MARK: - Client Config Connect (`--write` / `--remove`) & Plugin Installer
+// MARK: - Client Config Connect (`--write` / `--remove` / `status`) & Plugin Installer
+
+struct ConnectOwnershipRecord: Codable, Equatable {
+  var client: String
+  var config_path: String
+  var managed_fingerprint: String
+  var tx_state: String
+  var backup_path: String?
+  var updated_at: Double
+}
+
+struct ConnectOwnershipState: Codable, Equatable {
+  var version: Int = 1
+  var targets: [String: ConnectOwnershipRecord] = [:]
+}
 
 enum ClientIntegration {
   static let codexStartMarker = "# >>> gemini-worker-mcp >>>"
@@ -288,6 +302,67 @@ enum ClientIntegration {
       return WorkerPaths.defaultInstalledExecutablePath
     }
     return WorkerPaths.defaultInstalledExecutablePath
+  }
+
+  private static func ownershipStateURL(in dataDir: URL) -> URL {
+    dataDir.appendingPathComponent("connect-state.json")
+  }
+
+  private static func loadOwnershipState(in dataDir: URL) -> ConnectOwnershipState {
+    let url = ownershipStateURL(in: dataDir)
+    guard let data = try? Data(contentsOf: url),
+      let decoded = try? JSONDecoder().decode(ConnectOwnershipState.self, from: data),
+      decoded.version == 1
+    else { return ConnectOwnershipState() }
+    return decoded
+  }
+
+  private static func saveOwnershipState(_ state: ConnectOwnershipState, in dataDir: URL) throws {
+    let fm = FileManager.default
+    try fm.createDirectory(
+      at: dataDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    let enc = JSONEncoder()
+    enc.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+    var data = try enc.encode(state)
+    data.append(0x0A)
+    let url = ownershipStateURL(in: dataDir)
+    try data.write(to: url, options: .atomic)
+    try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+  }
+
+  private static func withConnectLock<T>(in dataDir: URL, _ body: () throws -> T) throws -> T {
+    let fm = FileManager.default
+    try fm.createDirectory(
+      at: dataDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    let lockPath = dataDir.appendingPathComponent("connect.lock").path
+    let fd = Darwin.open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+    guard fd >= 0 else {
+      throw Problem("[CONNECT_LOCK_FAILED] Unable to open connect lock file.")
+    }
+    defer {
+      flock(fd, LOCK_UN)
+      close(fd)
+    }
+    let deadline = ProcessInfo.processInfo.systemUptime + 5.0
+    while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+      if ProcessInfo.processInfo.systemUptime >= deadline {
+        throw Problem("[CONNECT_LOCK_TIMEOUT] Another connect operation is in progress.")
+      }
+      Thread.sleep(forTimeInterval: 0.05)
+    }
+    return try body()
+  }
+
+  static func fingerprintJSON(_ value: Any) -> String {
+    guard
+      let data = try? JSONSerialization.data(
+        withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes])
+    else { return "" }
+    return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+  }
+
+  static func fingerprintText(_ text: String) -> String {
+    SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
   }
 
   private static func backupFile0600(_ url: URL) throws -> String? {
@@ -323,14 +398,183 @@ enum ClientIntegration {
     return obj
   }
 
+  private static func writeAndVerifyJSONManagedEntry(
+    clientName: String,
+    cfgURL: URL,
+    sectionKey: String,
+    serverKey: String,
+    entry: [String: Any],
+    remove: Bool,
+    dataDir: URL
+  ) throws -> [String: Any] {
+    try withConnectLock(in: dataDir) {
+      var doc = try loadOrEmptyJSONObject(cfgURL)
+      var section = (doc[sectionKey] as? [String: Any]) ?? [:]
+      let backup = try backupFile0600(cfgURL)
+      var ownership = loadOwnershipState(in: dataDir)
+      let nowTS = Date().timeIntervalSince1970
+
+      if remove {
+        let existed = section.removeValue(forKey: serverKey) != nil
+        doc[sectionKey] = section
+        if existed {
+          try atomicWriteJSON(doc, to: cfgURL)
+          let readBack = try loadOrEmptyJSONObject(cfgURL)
+          let rbSection = (readBack[sectionKey] as? [String: Any]) ?? [:]
+          guard rbSection[serverKey] == nil else {
+            throw Problem("[CONFIG_VERIFY_FAILED] Read-back verification failed after removing \(serverKey).")
+          }
+        }
+        ownership.targets.removeValue(forKey: clientName)
+        try? saveOwnershipState(ownership, in: dataDir)
+        return [
+          "client": clientName,
+          "config_path": cfgURL.path,
+          "removed": existed,
+          "verified": true,
+          "backup_path": backup ?? NSNull(),
+        ]
+      }
+
+      let expectedFP = fingerprintJSON(entry)
+      ownership.targets[clientName] = ConnectOwnershipRecord(
+        client: clientName,
+        config_path: cfgURL.path,
+        managed_fingerprint: expectedFP,
+        tx_state: "pending",
+        backup_path: backup,
+        updated_at: nowTS
+      )
+      try? saveOwnershipState(ownership, in: dataDir)
+
+      section[serverKey] = entry
+      doc[sectionKey] = section
+      try atomicWriteJSON(doc, to: cfgURL)
+
+      let readBack = try loadOrEmptyJSONObject(cfgURL)
+      guard let rbSection = readBack[sectionKey] as? [String: Any],
+        let rbEntry = rbSection[serverKey],
+        fingerprintJSON(rbEntry) == expectedFP
+      else {
+        throw Problem("[CONFIG_VERIFY_FAILED] Read-back verification failed for \(cfgURL.path).")
+      }
+
+      ownership.targets[clientName]?.tx_state = "committed"
+      ownership.targets[clientName]?.updated_at = Date().timeIntervalSince1970
+      try? saveOwnershipState(ownership, in: dataDir)
+
+      return [
+        "client": clientName,
+        "config_path": cfgURL.path,
+        "written": true,
+        "verified": true,
+        "managed_fingerprint": expectedFP,
+        "backup_path": backup ?? NSNull(),
+      ]
+    }
+  }
+
+  private static func extractManagedTOMLBlock(from text: String) -> String? {
+    guard let startRange = text.range(of: codexStartMarker),
+      let endRange = text.range(of: codexEndMarker, range: startRange.upperBound..<text.endIndex)
+    else { return nil }
+    return String(text[startRange.lowerBound..<endRange.upperBound])
+  }
+
+  static func inspectStatus(
+    dataDir: URL = WorkerPaths.resolvedClientData(),
+    homeDir: URL = FileManager.default.homeDirectoryForCurrentUser,
+    env: [String: String] = ProcessInfo.processInfo.environment
+  ) -> [String: Any] {
+    let ownership = loadOwnershipState(in: dataDir)
+    var targetReports: [[String: Any]] = []
+    var driftedClients: [String] = []
+
+    for key in ownership.targets.keys.sorted() {
+      guard let rec = ownership.targets[key] else { continue }
+      let url = URL(fileURLWithPath: rec.config_path)
+      let fm = FileManager.default
+      var status = "missing"
+      if fm.fileExists(atPath: url.path) {
+        if rec.tx_state != "committed" {
+          status = "uncommitted_tx"
+        } else if key == "codex" {
+          let raw = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+          if let block = extractManagedTOMLBlock(from: raw) {
+            status = fingerprintText(block) == rec.managed_fingerprint ? "synced" : "drifted"
+          } else {
+            status = "missing"
+          }
+        } else {
+          let sectionKey = (key == "opencode") ? "mcp" : "mcpServers"
+          if let doc = try? loadOrEmptyJSONObject(url),
+            let sec = doc[sectionKey] as? [String: Any],
+            let entry = sec["gemini_worker"]
+          {
+            status = fingerprintJSON(entry) == rec.managed_fingerprint ? "synced" : "drifted"
+          } else {
+            status = "missing"
+          }
+        }
+      }
+      if status == "drifted" || status == "uncommitted_tx" {
+        driftedClients.append(key)
+      }
+      targetReports.append([
+        "client": key,
+        "config_path": rec.config_path,
+        "state": status,
+        "tx_state": rec.tx_state,
+        "managed_fingerprint": rec.managed_fingerprint,
+        "updated_at": rec.updated_at,
+      ])
+    }
+
+    var overrides: [[String: Any]] = []
+    for envKey in ["GEMINI_WORKER_CONFIG", "GEMINI_WORKER_DATA_DIR", "GEMINI_WORKER_LANG", "GEMINI_WORKER_NO_LAUNCH"] {
+      if let val = env[envKey], !val.isEmpty {
+        overrides.append(["source": "env", "key": envKey, "detail": "Environment override active"])
+      }
+    }
+    let adminCandidates = [
+      "/Library/Application Support/Antigravity/admin_settings.json",
+      homeDir.appendingPathComponent(".gemini/config/admin_settings.json").path,
+    ]
+    for path in adminCandidates where FileManager.default.fileExists(atPath: path) {
+      overrides.append(["source": "mdm_admin_settings", "path": path, "detail": "Higher-precedence admin_settings.json detected"])
+    }
+    let agyMCP = homeDir.appendingPathComponent(".gemini/config/mcp_config.json")
+    if let doc = try? loadOrEmptyJSONObject(agyMCP),
+      let servers = doc["mcpServers"] as? [String: Any],
+      servers["gemini_worker"] != nil && servers["gemini-worker_mcp"] != nil
+    {
+      overrides.append([
+        "source": "duplicate_mcp_server",
+        "path": agyMCP.path,
+        "detail": "Both gemini_worker and gemini-worker_mcp are configured in Antigravity mcp_config.json",
+      ])
+    }
+
+    return [
+      "state_file": ownershipStateURL(in: dataDir).path,
+      "targets": targetReports,
+      "drifted_clients": driftedClients,
+      "overrides": overrides,
+    ]
+  }
+
   static func connect(
     client rawClient: String,
     write: Bool = false,
     remove: Bool = false,
     executablePath: String = resolvedExecutablePath(),
-    homeDir: URL = FileManager.default.homeDirectoryForCurrentUser
+    homeDir: URL = FileManager.default.homeDirectoryForCurrentUser,
+    dataDir: URL = WorkerPaths.resolvedClientData()
   ) throws -> [String: Any] {
     let client = rawClient.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if client == "status" {
+      return inspectStatus(dataDir: dataDir, homeDir: homeDir)
+    }
     guard !write || !remove else {
       throw Problem("Choose either --write or --remove, not both.")
     }
@@ -338,91 +582,38 @@ enum ClientIntegration {
     switch client {
     case "agy", "antigravity":
       let cfgURL = homeDir.appendingPathComponent(".gemini/config/mcp_config.json")
-      let snippet: [String: Any] = [
-        "mcpServers": [
-          "gemini_worker": [
-            "command": executablePath,
-            "args": ["mcp"],
-          ]
-        ]
-      ]
+      let entry: [String: Any] = ["command": executablePath, "args": ["mcp"]]
       if !write && !remove {
         return [
           "client": "agy",
           "config_path": cfgURL.path,
           "cli_command": "agy mcp add gemini_worker \"\(executablePath)\" mcp",
-          "snippet": snippet,
+          "snippet": ["mcpServers": ["gemini_worker": entry]],
           "written": false,
         ]
       }
-      var doc = try loadOrEmptyJSONObject(cfgURL)
-      var servers = (doc["mcpServers"] as? [String: Any]) ?? [:]
-      let backup = try backupFile0600(cfgURL)
-      if remove {
-        let existed = servers.removeValue(forKey: "gemini_worker") != nil
-        doc["mcpServers"] = servers
-        if existed { try atomicWriteJSON(doc, to: cfgURL) }
-        return [
-          "client": "agy",
-          "config_path": cfgURL.path,
-          "removed": existed,
-          "backup_path": backup ?? NSNull(),
-        ]
-      }
-      servers["gemini_worker"] = ["command": executablePath, "args": ["mcp"]]
-      doc["mcpServers"] = servers
-      try atomicWriteJSON(doc, to: cfgURL)
-      return [
-        "client": "agy",
-        "config_path": cfgURL.path,
-        "written": true,
-        "backup_path": backup ?? NSNull(),
-      ]
+      return try writeAndVerifyJSONManagedEntry(
+        clientName: "agy", cfgURL: cfgURL, sectionKey: "mcpServers", serverKey: "gemini_worker",
+        entry: entry, remove: remove, dataDir: dataDir)
 
     case "cursor":
       let cfgURL = homeDir.appendingPathComponent(".cursor/mcp.json")
-      let snippet: [String: Any] = [
-        "mcpServers": [
-          "gemini_worker": [
-            "command": executablePath,
-            "args": ["mcp"],
-          ]
-        ]
-      ]
+      let entry: [String: Any] = ["command": executablePath, "args": ["mcp"]]
       if !write && !remove {
         return [
           "client": "cursor",
           "config_path": cfgURL.path,
-          "snippet": snippet,
+          "snippet": ["mcpServers": ["gemini_worker": entry]],
           "written": false,
         ]
       }
-      var doc = try loadOrEmptyJSONObject(cfgURL)
-      var servers = (doc["mcpServers"] as? [String: Any]) ?? [:]
-      let backup = try backupFile0600(cfgURL)
-      if remove {
-        let existed = servers.removeValue(forKey: "gemini_worker") != nil
-        doc["mcpServers"] = servers
-        if existed { try atomicWriteJSON(doc, to: cfgURL) }
-        return [
-          "client": "cursor",
-          "config_path": cfgURL.path,
-          "removed": existed,
-          "backup_path": backup ?? NSNull(),
-        ]
-      }
-      servers["gemini_worker"] = ["command": executablePath, "args": ["mcp"]]
-      doc["mcpServers"] = servers
-      try atomicWriteJSON(doc, to: cfgURL)
-      return [
-        "client": "cursor",
-        "config_path": cfgURL.path,
-        "written": true,
-        "backup_path": backup ?? NSNull(),
-      ]
+      return try writeAndVerifyJSONManagedEntry(
+        clientName: "cursor", cfgURL: cfgURL, sectionKey: "mcpServers", serverKey: "gemini_worker",
+        entry: entry, remove: remove, dataDir: dataDir)
 
     case "claude", "claude-code":
       let cfgURL = homeDir.appendingPathComponent(".claude.json")
+      let entry: [String: Any] = ["type": "stdio", "command": executablePath, "args": ["mcp"]]
       let cliCmd = "claude mcp add --transport stdio gemini_worker -- \"\(executablePath)\" mcp"
       if !write && !remove {
         return [
@@ -432,33 +623,9 @@ enum ClientIntegration {
           "written": false,
         ]
       }
-      var doc = try loadOrEmptyJSONObject(cfgURL)
-      var servers = (doc["mcpServers"] as? [String: Any]) ?? [:]
-      let backup = try backupFile0600(cfgURL)
-      if remove {
-        let existed = servers.removeValue(forKey: "gemini_worker") != nil
-        doc["mcpServers"] = servers
-        if existed { try atomicWriteJSON(doc, to: cfgURL) }
-        return [
-          "client": "claude",
-          "config_path": cfgURL.path,
-          "removed": existed,
-          "backup_path": backup ?? NSNull(),
-        ]
-      }
-      servers["gemini_worker"] = [
-        "type": "stdio",
-        "command": executablePath,
-        "args": ["mcp"],
-      ]
-      doc["mcpServers"] = servers
-      try atomicWriteJSON(doc, to: cfgURL)
-      return [
-        "client": "claude",
-        "config_path": cfgURL.path,
-        "written": true,
-        "backup_path": backup ?? NSNull(),
-      ]
+      return try writeAndVerifyJSONManagedEntry(
+        clientName: "claude", cfgURL: cfgURL, sectionKey: "mcpServers", serverKey: "gemini_worker",
+        entry: entry, remove: remove, dataDir: dataDir)
 
     case "opencode":
       let cfgURL = homeDir.appendingPathComponent(".config/opencode/opencode.json")
@@ -475,29 +642,39 @@ enum ClientIntegration {
           "written": false,
         ]
       }
-      var doc = try loadOrEmptyJSONObject(cfgURL)
-      var mcp = (doc["mcp"] as? [String: Any]) ?? [:]
-      let backup = try backupFile0600(cfgURL)
-      if remove {
-        let existed = mcp.removeValue(forKey: "gemini_worker") != nil
-        doc["mcp"] = mcp
-        if existed { try atomicWriteJSON(doc, to: cfgURL) }
+      return try writeAndVerifyJSONManagedEntry(
+        clientName: "opencode", cfgURL: cfgURL, sectionKey: "mcp", serverKey: "gemini_worker",
+        entry: entry, remove: remove, dataDir: dataDir)
+
+    case "openclaw":
+      let cfgURL = homeDir.appendingPathComponent(".openclaw/mcp.json")
+      let entry: [String: Any] = ["command": executablePath, "args": ["mcp"]]
+      if !write && !remove {
         return [
-          "client": "opencode",
+          "client": "openclaw",
           "config_path": cfgURL.path,
-          "removed": existed,
-          "backup_path": backup ?? NSNull(),
+          "snippet": ["mcpServers": ["gemini_worker": entry]],
+          "written": false,
         ]
       }
-      mcp["gemini_worker"] = entry
-      doc["mcp"] = mcp
-      try atomicWriteJSON(doc, to: cfgURL)
-      return [
-        "client": "opencode",
-        "config_path": cfgURL.path,
-        "written": true,
-        "backup_path": backup ?? NSNull(),
-      ]
+      return try writeAndVerifyJSONManagedEntry(
+        clientName: "openclaw", cfgURL: cfgURL, sectionKey: "mcpServers", serverKey: "gemini_worker",
+        entry: entry, remove: remove, dataDir: dataDir)
+
+    case "pi":
+      let cfgURL = homeDir.appendingPathComponent(".pi/agent/mcp.json")
+      let entry: [String: Any] = ["command": executablePath, "args": ["mcp"]]
+      if !write && !remove {
+        return [
+          "client": "pi",
+          "config_path": cfgURL.path,
+          "snippet": ["mcpServers": ["gemini_worker": entry]],
+          "written": false,
+        ]
+      }
+      return try writeAndVerifyJSONManagedEntry(
+        clientName: "pi", cfgURL: cfgURL, sectionKey: "mcpServers", serverKey: "gemini_worker",
+        entry: entry, remove: remove, dataDir: dataDir)
 
     case "codex":
       let cfgURL = homeDir.appendingPathComponent(".codex/config.toml")
@@ -520,36 +697,70 @@ enum ClientIntegration {
           "written": false,
         ]
       }
-      let fm = FileManager.default
-      let existing = (try? String(contentsOf: cfgURL, encoding: .utf8)) ?? ""
-      let backup = try backupFile0600(cfgURL)
-      let stripped = stripManagedTOMLBlock(from: existing)
-      if remove {
-        let changed = stripped != existing
-        if changed {
-          try Data(stripped.utf8).write(to: cfgURL, options: .atomic)
-          try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: cfgURL.path)
+      return try withConnectLock(in: dataDir) {
+        let fm = FileManager.default
+        let existing = (try? String(contentsOf: cfgURL, encoding: .utf8)) ?? ""
+        let backup = try backupFile0600(cfgURL)
+        let stripped = stripManagedTOMLBlock(from: existing)
+        var ownership = loadOwnershipState(in: dataDir)
+        if remove {
+          let changed = stripped != existing
+          if changed {
+            try Data(stripped.utf8).write(to: cfgURL, options: .atomic)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: cfgURL.path)
+            let readBack = (try? String(contentsOf: cfgURL, encoding: .utf8)) ?? ""
+            guard extractManagedTOMLBlock(from: readBack) == nil else {
+              throw Problem("[CONFIG_VERIFY_FAILED] Read-back verification failed after removing Codex block.")
+            }
+          }
+          ownership.targets.removeValue(forKey: "codex")
+          try? saveOwnershipState(ownership, in: dataDir)
+          return [
+            "client": "codex",
+            "config_path": cfgURL.path,
+            "removed": changed,
+            "verified": true,
+            "backup_path": backup ?? NSNull(),
+          ]
         }
+        let expectedFP = fingerprintText(block)
+        ownership.targets["codex"] = ConnectOwnershipRecord(
+          client: "codex",
+          config_path: cfgURL.path,
+          managed_fingerprint: expectedFP,
+          tx_state: "pending",
+          backup_path: backup,
+          updated_at: Date().timeIntervalSince1970
+        )
+        try? saveOwnershipState(ownership, in: dataDir)
+
+        try fm.createDirectory(
+          at: cfgURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        var updated = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !updated.isEmpty { updated += "\n\n" }
+        updated += block + "\n"
+        try Data(updated.utf8).write(to: cfgURL, options: .atomic)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: cfgURL.path)
+
+        let readBack = (try? String(contentsOf: cfgURL, encoding: .utf8)) ?? ""
+        guard let verifiedBlock = extractManagedTOMLBlock(from: readBack),
+          fingerprintText(verifiedBlock) == expectedFP
+        else {
+          throw Problem("[CONFIG_VERIFY_FAILED] Read-back verification failed for \(cfgURL.path).")
+        }
+        ownership.targets["codex"]?.tx_state = "committed"
+        ownership.targets["codex"]?.updated_at = Date().timeIntervalSince1970
+        try? saveOwnershipState(ownership, in: dataDir)
+
         return [
           "client": "codex",
           "config_path": cfgURL.path,
-          "removed": changed,
+          "written": true,
+          "verified": true,
+          "managed_fingerprint": expectedFP,
           "backup_path": backup ?? NSNull(),
         ]
       }
-      try fm.createDirectory(
-        at: cfgURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-      var updated = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
-      if !updated.isEmpty { updated += "\n\n" }
-      updated += block + "\n"
-      try Data(updated.utf8).write(to: cfgURL, options: .atomic)
-      try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: cfgURL.path)
-      return [
-        "client": "codex",
-        "config_path": cfgURL.path,
-        "written": true,
-        "backup_path": backup ?? NSNull(),
-      ]
 
     case "dsh":
       let adapter = WorkerPaths.bundledDSHAdapterPath
@@ -576,8 +787,8 @@ enum ClientIntegration {
       ]
 
     default:
-      throw Problem(
-        "Unknown client '\(rawClient)'. Supported: agy, codex, claude, cursor, opencode, dsh.")
+      throw CLIUsageError(
+        "Unknown client '\(rawClient)'. Supported: agy, codex, claude, cursor, opencode, openclaw, pi, dsh, status.")
     }
   }
 

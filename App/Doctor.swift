@@ -218,6 +218,30 @@ enum WorkerDoctor {
           lang: configuredLang))
     }
 
+    let connectStatus = ClientIntegration.inspectStatus(dataDir: client.dataDir)
+    let driftedClients = (connectStatus["drifted_clients"] as? [String]) ?? []
+    let configOverrides = (connectStatus["overrides"] as? [[String: Any]]) ?? []
+    if !driftedClients.isEmpty || !configOverrides.isEmpty {
+      var notes: [String] = []
+      if !driftedClients.isEmpty {
+        notes.append("drifted=\(driftedClients.joined(separator: ","))")
+      }
+      if !configOverrides.isEmpty {
+        notes.append("overrides=\(configOverrides.count)")
+      }
+      addCheck("client_connect", "warn", notes.joined(separator: "; "))
+    }
+
+    addCheck(
+      "gemini_hygiene",
+      "info",
+      L(
+        "建议保持 Gemini 历史记录（Gemini Apps Activity）开启以防显式模型静默回退到 Auto；并行多工作区编码时建议关闭 Gemini 记忆/个性化智能服务以防跨会话串台。",
+        "Keep Gemini History (Apps Activity) ON so explicit models do not silently fall back to Auto; disable Gemini Memory / Personal Intelligence during concurrent coding tasks to avoid cross-conversation bleed.",
+        lang: configuredLang
+      )
+    )
+
     var report: [String: Any] = [
       "app_version": client.clientVersion,
       "macos_version": osVer,
@@ -234,6 +258,9 @@ enum WorkerDoctor {
       "config_path": client.configURL.path,
       "config_valid": configValid,
       "config_error": configErr ?? NSNull(),
+      "mcp_tools": ["generate_image": client.mcpGenerateImageEnabled()],
+      "model_aliases": builtInModelAliases,
+      "connect_status": connectStatus,
       "log_file": WorkerLogger.logFile.path,
       "queue_db": queueInfo,
       "gemini_app": geminiInfo,

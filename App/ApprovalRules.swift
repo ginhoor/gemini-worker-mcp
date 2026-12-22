@@ -75,6 +75,7 @@ struct ApprovalRules: Codable, Equatable {
 
     func allows(_ command: String) -> Bool {
         guard !requiresReview(command) else { return false }
+        guard !commandReferencesProtectedSecretPath(command) else { return false }
         let builtIns = self.builtIns
         let remembered = Set(allowedCommands)
         let hosts = Set(trustedADBHosts)

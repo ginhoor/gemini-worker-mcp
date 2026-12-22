@@ -35,6 +35,10 @@ enum MCPAppUI {
     "ui": ["resourceUri": panelURI]
   ]
 
+  static let appOnlyMeta: [String: Any] = [
+    "ui": ["visibility": ["app"]]
+  ]
+
   static func readResource(uri: String, version: String) -> [String: Any]? {
     guard uri == panelURI else { return nil }
     return [
@@ -291,6 +295,72 @@ enum MCPAppUI {
     font-size: 11.5px;
     color: var(--fg-muted);
   }
+  .controls-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .field label {
+    font-size: 11px;
+    color: var(--fg-muted);
+  }
+  select, input[type="text"] {
+    width: 100%;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--fg);
+    border-radius: 7px;
+    padding: 4px 7px;
+    font-size: 12px;
+    font-family: inherit;
+  }
+  .q-box {
+    margin-top: 4px;
+    padding: 8px 9px;
+    border-radius: 8px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .q-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--fg);
+  }
+  .q-opts {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .q-opt-btn {
+    text-align: left;
+    white-space: normal;
+    line-height: 1.35;
+  }
+  .q-custom {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+  .tip-bar {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: 9px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+    font-size: 11.5px;
+    color: var(--fg-muted);
+  }
   .foot {
     text-align: center;
     font-size: 11px;
@@ -308,8 +378,8 @@ enum MCPAppUI {
   const RPC_TIMEOUT_MS = 20000;
   const root = document.getElementById('root');
 
-  const isZh = (navigator.language || '').toLowerCase().startsWith('zh');
-  const t = (zh, en) => (isZh ? zh : en);
+  let lang = (navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en';
+  const t = (zh, en) => (lang === 'zh' ? zh : en);
 
   const idPrefix = (() => {
     try {
@@ -336,11 +406,14 @@ enum MCPAppUI {
     busy: false,
     autoRefresh: true,
     health: null,
+    controls: null,
     usage: null,
     history: null,
     banner: null,
     confirmClearBlocker: false,
     confirmCancelJobId: null,
+    customAnswers: {},
+    showHygieneTip: true,
     lastUpdatedAt: null,
   };
 
@@ -353,6 +426,7 @@ enum MCPAppUI {
         else if (k === 'style' && typeof v === 'string') node.style.cssText = v;
         else if (k.startsWith('on') && typeof v === 'function') node.addEventListener(k.slice(2), v);
         else if (k === 'disabled') node.disabled = Boolean(v);
+        else if (k === 'value') node.value = String(v);
         else node.setAttribute(k, String(v));
       }
     }
@@ -401,6 +475,13 @@ enum MCPAppUI {
     if (ctx.theme === 'dark' || ctx.theme === 'light') {
       document.documentElement.setAttribute('data-theme', ctx.theme);
     }
+    if (typeof ctx.locale === 'string' && ctx.locale.trim()) {
+      const nextLang = ctx.locale.toLowerCase().startsWith('zh') ? 'zh' : 'en';
+      if (nextLang !== lang) {
+        lang = nextLang;
+        render();
+      }
+    }
     const vars = ctx.styles && ctx.styles.variables;
     if (vars && typeof vars === 'object') {
       for (const [k, v] of Object.entries(vars)) {
@@ -427,10 +508,27 @@ enum MCPAppUI {
     if (!payload || typeof payload !== 'object') return;
     state.loading = false;
     state.lastUpdatedAt = new Date();
-    if ('queue_preview' in payload || 'defaults' in payload || 'client_version' in payload) {
+    if ('queue_preview' in payload || 'client_version' in payload) {
       state.health = payload;
       if (payload.usage && typeof payload.usage === 'object') {
         state.usage = payload.usage;
+      }
+      if ('mcp_tools' in payload || 'defaults' in payload) {
+        state.controls = {
+          paused: Boolean(payload.paused),
+          max_running: payload.max_running,
+          defaults: payload.defaults || (state.controls && state.controls.defaults) || {},
+          available_models: payload.available_models || (state.controls && state.controls.available_models) || null,
+          mcp_tools: payload.mcp_tools || (state.controls && state.controls.mcp_tools) || { generate_image: true },
+        };
+      }
+    } else if ('mcp_tools' in payload && 'defaults' in payload) {
+      state.controls = payload;
+      if (state.health && typeof state.health === 'object') {
+        state.health.paused = payload.paused;
+        state.health.defaults = payload.defaults;
+        state.health.mcp_tools = payload.mcp_tools;
+        if (typeof payload.max_running === 'number') state.health.max_running = payload.max_running;
       }
     } else if ('items' in payload || 'summary' in payload || 'source' in payload) {
       state.usage = payload;
@@ -579,6 +677,89 @@ enum MCPAppUI {
     );
   }
 
+  function renderControlsCard() {
+    const h = state.health || {};
+    const c = state.controls || h || {};
+    const defaults = (c.defaults && typeof c.defaults === 'object') ? c.defaults : {};
+    const chatDef = defaults.chat || {};
+    const taskDef = defaults.task || {};
+    const avail = (c.available_models && typeof c.available_models === 'object') ? c.available_models : {};
+    const chatModels = Array.isArray(avail.chat) && avail.chat.length ? avail.chat : ['auto', 'hydrogen', 'neon', 'carbon'];
+    const taskModels = Array.isArray(avail.task) && avail.task.length ? avail.task : ['hydrogen', 'neon', 'carbon'];
+    const curChat = String(chatDef.model || 'carbon');
+    const curThink = chatDef.thinking ? String(chatDef.thinking) : 'default';
+    const curTask = String(taskDef.model || 'carbon');
+    const paused = Boolean(c.paused || (h.worker_state === 'paused' || h.state === 'paused'));
+    const genImgOn = !(c.mcp_tools && c.mcp_tools.generate_image === false);
+
+    const makeSelect = (options, selected, onchange) => {
+      const sel = el('select', { disabled: state.busy, onchange });
+      for (const opt of options) {
+        const val = typeof opt === 'string' ? opt : opt.value;
+        const lbl = typeof opt === 'string' ? opt : opt.label;
+        const o = el('option', { value: val }, lbl);
+        if (val === selected) o.selected = true;
+        sel.appendChild(o);
+      }
+      return sel;
+    };
+
+    const thinkOptions = [
+      { value: 'default', label: t('默认', 'default') },
+      { value: 'low', label: 'low' },
+      { value: 'medium', label: 'medium' },
+      { value: 'high', label: 'high' },
+    ];
+
+    return el('div', { class: 'card' },
+      el('div', { class: 'row' },
+        el('span', { class: 'section-title' }, t('快速控制与路由', 'Quick Controls & Routing')),
+        el('div', { class: 'btn-row' },
+          el('button', {
+            type: 'button',
+            class: paused ? 'sm primary' : 'sm',
+            disabled: state.busy,
+            onclick: async () => {
+              await callTool('worker_ui_action', { action: 'toggle_pause', paused: !paused });
+              await refreshAll({ silent: true });
+            },
+          }, paused ? t('恢复派单', 'Resume Dispatch') : t('暂停派单', 'Pause Dispatch')),
+          el('button', {
+            type: 'button',
+            class: 'sm',
+            disabled: state.busy,
+            onclick: async () => {
+              await callTool('worker_ui_action', {
+                action: 'set_defaults',
+                generate_image_enabled: !genImgOn,
+              });
+            },
+          }, t('生图工具: ', 'Image Tool: ') + (genImgOn ? 'ON' : 'OFF')),
+        ),
+      ),
+      el('div', { class: 'controls-grid' },
+        el('div', { class: 'field' },
+          el('label', {}, t('Chat 默认模型', 'Chat Model')),
+          makeSelect(chatModels, curChat, (ev) => {
+            callTool('worker_ui_action', { action: 'set_defaults', chat_model: ev.target.value });
+          }),
+        ),
+        el('div', { class: 'field' },
+          el('label', {}, t('思考等级', 'Thinking')),
+          makeSelect(thinkOptions, curChat === 'auto' ? 'default' : curThink, (ev) => {
+            callTool('worker_ui_action', { action: 'set_defaults', chat_thinking: ev.target.value });
+          }),
+        ),
+        el('div', { class: 'field' },
+          el('label', {}, t('Task 默认模型', 'Task Model')),
+          makeSelect(taskModels, curTask, (ev) => {
+            callTool('worker_ui_action', { action: 'set_defaults', task_model: ev.target.value });
+          }),
+        ),
+      ),
+    );
+  }
+
   function renderQueueAndHistory() {
     const h = state.health || {};
     const activePreview = Array.isArray(h.queue_preview) ? h.queue_preview : [];
@@ -657,16 +838,93 @@ enum MCPAppUI {
           }
         }
 
+        const badges = [stateBadge(st), el('span', { class: 'mono' }, jid.slice(0, 12))];
+        if (job.model_downgraded) {
+          badges.push(
+            el('span', { class: 'pill warn' },
+              t('模型降级 ', 'downgraded: ') + String(job.model || '?') + ' → ' + String(job.actual_model || '?')
+            )
+          );
+        }
+        if (job.incomplete) {
+          badges.push(el('span', { class: 'pill warn' }, t('部分输出', 'incomplete')));
+        }
+
+        let questionBox = null;
+        if (isBusy && job.awaiting_question) {
+          const opts = Array.isArray(job.question_options) ? job.question_options : [];
+          const optButtons = opts.map((optText, idx) =>
+            el('button', {
+              type: 'button',
+              class: 'sm q-opt-btn',
+              disabled: state.busy,
+              onclick: async () => {
+                await callTool('worker_ui_action', {
+                  action: 'answer_question',
+                  job_id: jid,
+                  choice: idx + 1,
+                });
+                await refreshAll({ silent: true });
+              },
+            }, String(optText))
+          );
+          const customInput = el('input', {
+            type: 'text',
+            placeholder: t('输入自定义回答…', 'Type custom answer…'),
+            value: state.customAnswers[jid] || '',
+            disabled: state.busy,
+            oninput: (ev) => { state.customAnswers[jid] = ev.target.value; },
+          });
+          const sendCustomBtn = el('button', {
+            type: 'button',
+            class: 'sm primary',
+            disabled: state.busy,
+            onclick: async () => {
+              const txt = (state.customAnswers[jid] || '').trim();
+              if (!txt) return;
+              state.customAnswers[jid] = '';
+              await callTool('worker_ui_action', {
+                action: 'answer_question',
+                job_id: jid,
+                text: txt,
+              });
+              await refreshAll({ silent: true });
+            },
+          }, t('提交', 'Submit'));
+          const dismissBtn = el('button', {
+            type: 'button',
+            class: 'sm',
+            disabled: state.busy,
+            onclick: async () => {
+              await callTool('worker_ui_action', {
+                action: 'answer_question',
+                job_id: jid,
+                dismiss: true,
+              });
+              await refreshAll({ silent: true });
+            },
+          }, t('关闭卡片', 'Dismiss'));
+
+          questionBox = el('div', { class: 'q-box' },
+            el('div', { class: 'row' },
+              el('span', { class: 'q-title' }, String(job.question || t('Gemini 正在等待选择', 'Gemini needs your answer'))),
+              dismissBtn,
+            ),
+            optButtons.length ? el('div', { class: 'q-opts' }, ...optButtons) : null,
+            job.question_allows_custom_answer !== false
+              ? el('div', { class: 'q-custom' }, customInput, sendCustomBtn)
+              : null,
+          );
+        }
+
         nodes.push(
           el('div', { class: 'job-item' },
             el('div', { class: 'row' },
-              el('div', { class: 'btn-row' },
-                stateBadge(st),
-                el('span', { class: 'mono' }, jid.slice(0, 12)),
-              ),
+              el('div', { class: 'btn-row' }, ...badges),
               actions.length ? el('div', { class: 'btn-row' }, ...actions) : null,
             ),
             details.length ? el('div', { class: 'kv' }, details.join(' · ')) : null,
+            questionBox,
           )
         );
       }
@@ -702,6 +960,14 @@ enum MCPAppUI {
             stateBadge(wState),
           ),
           el('div', { class: 'btn-row' },
+            el('button', {
+              type: 'button',
+              class: 'sm',
+              onclick: () => {
+                lang = lang === 'zh' ? 'en' : 'zh';
+                render();
+              },
+            }, lang === 'zh' ? 'EN' : '简'),
             el('button', {
               type: 'button',
               class: 'sm',
@@ -769,7 +1035,7 @@ enum MCPAppUI {
               disabled: state.busy,
               onclick: async () => {
                 state.confirmClearBlocker = false;
-                await callTool('clear_blocker', { confirm_clear: true, clear_draft: true, cancel_queued: false });
+                await callTool('worker_ui_action', { action: 'clear_blocker', confirm_clear: true, clear_draft: true, cancel_queued: false });
                 await refreshAll({ silent: true });
               },
             }, t('我已确认 · 清空草稿/还原窗口', 'Confirm · Clear Draft / Unminimize')),
@@ -797,8 +1063,25 @@ enum MCPAppUI {
       );
     }
 
+    root.appendChild(renderControlsCard());
     root.appendChild(renderUsageCard());
     root.appendChild(renderQueueAndHistory());
+
+    if (state.showHygieneTip) {
+      root.appendChild(
+        el('div', { class: 'tip-bar' },
+          el('span', {}, t(
+            '提示：保持 Gemini 历史记录开启以防模型静默回退 Auto；并行编码时建议关闭 Gemini 记忆以防跨会话串台。',
+            'Tip: Keep Gemini History ON so explicit models do not fall back to Auto; disable Gemini Memory during parallel coding to avoid context bleed.'
+          )),
+          el('button', {
+            type: 'button',
+            class: 'sm',
+            onclick: () => { state.showHygieneTip = false; render(); },
+          }, '×'),
+        )
+      );
+    }
 
     const defaults = (h.defaults && typeof h.defaults === 'object') ? h.defaults : null;
     if (defaults) {
