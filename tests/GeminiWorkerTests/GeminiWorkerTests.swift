@@ -784,7 +784,8 @@ final class GeminiWorkerTests: XCTestCase {
         state: "running", error: nil, waitReason: nil, hasBlocker: false),
       "watch_or_wait")
 
-    // Running job surfaces draft_present blocker but ignores paused (which only pauses queued dispatch).
+    // Running job treats composer draft_present as silent queue-wait (no hard blocker),
+    // ignores paused (which only pauses queued dispatch), and still surfaces hard UI blockers.
     let lockFD = Darwin.open(
       dir.appendingPathComponent("runner.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
     XCTAssertGreaterThanOrEqual(lockFD, 0)
@@ -798,8 +799,15 @@ final class GeminiWorkerTests: XCTestCase {
     try db.exec("UPDATE jobs SET state='running' WHERE id=?", [.text(subJobID)])
     try Data(#"{"state":"draft_present","running":1,"queued":0}"#.utf8)
       .write(to: dir.appendingPathComponent("ready.json"))
+    let draftWaitRunning = try client.result(jobID: subJobID, waitSeconds: 0, includeAnswer: false)
+    XCTAssertNil(draftWaitRunning["blocked_reason"])
+    XCTAssertEqual(draftWaitRunning["wait_reason"] as? String, "draft_present")
+    XCTAssertEqual(draftWaitRunning["client_action"] as? String, "watch_or_wait")
+
+    try Data(#"{"state":"need_one_gemini_window","running":1,"queued":0}"#.utf8)
+      .write(to: dir.appendingPathComponent("ready.json"))
     let blockedRunning = try client.result(jobID: subJobID, waitSeconds: 0, includeAnswer: false)
-    XCTAssertEqual(blockedRunning["worker_state"] as? String, "draft_present")
+    XCTAssertEqual(blockedRunning["worker_state"] as? String, "need_one_gemini_window")
     XCTAssertNotNil(blockedRunning["blocked_reason"] as? String)
     XCTAssertEqual(blockedRunning["client_action"] as? String, "ask_user_before_clear_blocker")
 
@@ -1152,10 +1160,15 @@ final class GeminiWorkerTests: XCTestCase {
         backgroundEnabled: true, scanInProgress: false, now: 112.0, lastSweepCompleted: 100,
         minInterval: 12))
 
-    // 3. Steady-state idle probe uses 15s interval; blocker/recovery states keep 5s responsiveness.
+    // 3. Steady-state idle probe uses 15s interval; composer-wait with queued jobs uses 2s snappy recovery.
     XCTAssertEqual(idleProbeIntervalSeconds(state: "ready"), 15.0)
     XCTAssertEqual(idleProbeIntervalSeconds(state: "paused"), 15.0)
     XCTAssertEqual(idleProbeIntervalSeconds(state: "draft_present"), 5.0)
+    XCTAssertEqual(idleProbeIntervalSeconds(state: "draft_present", hasWaiting: true), 2.0)
+    XCTAssertEqual(idleProbeIntervalSeconds(state: "busy_or_draft", hasWaiting: true), 2.0)
+    XCTAssertEqual(idleProbeIntervalSeconds(state: "existing_attachment", hasWaiting: true), 2.0)
+    XCTAssertEqual(idleProbeIntervalSeconds(state: "user_interacting", hasWaiting: true), 2.0)
+    XCTAssertEqual(idleProbeIntervalSeconds(state: "open_gemini", hasWaiting: true), 5.0)
     XCTAssertEqual(idleProbeIntervalSeconds(state: "open_gemini"), 5.0)
     XCTAssertEqual(idleProbeIntervalSeconds(state: "starting"), 5.0)
   }
@@ -3174,5 +3187,90 @@ final class GeminiWorkerTests: XCTestCase {
     let fuJob = try db.getJob(fuID)
     XCTAssertFalse(fuJob.request.contains("videoOutputDirectory"))
     XCTAssertFalse(fuJob.request.contains("expectVideo"))
+  }
+
+  // MARK: - Composer Draft Queue-Wait & Normalized Worker Draft Recovery
+
+  func testComposerDraftQueueWaitAndNormalizedWorkerDraftMatching() throws {
+    // 1. Normalized matching auto-clears bounced Worker prompts despite CRLF / trailing spaces / U+FFFC,
+    //    while strictly preserving genuine human drafts untouched.
+    let prompt = "Line one\nLine two\nLine three"
+    XCTAssertTrue(
+      shouldAutoClearReturnedDraft(
+        composerText: "\u{fffc}  Line one  \r\nLine two\t\r\nLine three \n",
+        jobPrompt: prompt))
+    XCTAssertFalse(
+      shouldAutoClearReturnedDraft(
+        composerText: "Line one\nLine two\nuser edited extra thought",
+        jobPrompt: prompt))
+    XCTAssertFalse(
+      shouldAutoClearReturnedDraft(
+        composerText: "My own unsent message",
+        jobPrompt: prompt))
+    XCTAssertFalse(shouldAutoClearReturnedDraft(composerText: "   \u{fffc}  ", jobPrompt: prompt))
+
+    // 2. Queued job under draft_present / busy_or_draft / existing_attachment stays quietly in queue
+    //    (client_action = watch_or_wait, NO blocked_reason) and watch waits until completion instead of aborting.
+    let dir = try makeTempDir("draft-queue-wait")
+    let lockFD = Darwin.open(
+      dir.appendingPathComponent("runner.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+    XCTAssertGreaterThanOrEqual(lockFD, 0)
+    XCTAssertEqual(flock(lockFD, LOCK_EX | LOCK_NB), 0)
+    defer {
+      flock(lockFD, LOCK_UN)
+      close(lockFD)
+    }
+
+    let client = WorkerClient(dataDir: dir)
+    let db = try QueueStore(inDataDir: dir)
+    for composerState in ["draft_present", "busy_or_draft", "existing_attachment"] {
+      try Data(#"{"state":"\#(composerState)","running":0,"queued":1}"#.utf8)
+        .write(to: dir.appendingPathComponent("ready.json"))
+      let sub = try client.enqueue(
+        request: try client.plan(prompt: "Queued behind \(composerState)", mode: "chat"),
+        requestID: "draft-wait-\(composerState)"
+      )
+      XCTAssertEqual(sub["state"] as? String, "queued")
+      XCTAssertEqual(sub["wait_reason"] as? String, composerState)
+      XCTAssertNil(sub["blocked_reason"])
+      XCTAssertEqual(sub["client_action"] as? String, "watch_or_wait")
+      XCTAssertNotNil(sub["watch_command"] as? String)
+    }
+
+    // Verify watch waits silently through draft_present and wakes immediately when the job finishes.
+    try Data(#"{"state":"draft_present","running":0,"queued":1}"#.utf8)
+      .write(to: dir.appendingPathComponent("ready.json"))
+    let sub = try client.enqueue(
+      request: try client.plan(prompt: "Wait through draft", mode: "chat"),
+      requestID: "draft-watch-complete"
+    )
+    let jid = try XCTUnwrap(sub["job_id"] as? String)
+    DispatchQueue.global().asyncAfter(deadline: .now() + 0.35) {
+      try? Data(#"{"state":"ready","running":0,"queued":0}"#.utf8)
+        .write(to: dir.appendingPathComponent("ready.json"))
+      try? db.finish(jid, "done", answer: "auto-resumed after draft cleared")
+      QueueNotify.postQueueChanged()
+    }
+    let watchEvt = try client.watch(
+      jobIDs: [jid], pollSeconds: 0.05, maxWait: 3.0, blockerGrace: 0.1)
+    XCTAssertEqual(watchEvt["event"] as? String, "job_finished")
+    XCTAssertEqual(watchEvt["triggered_ids"] as? [String], [jid])
+
+    // 3. Explicit cancel_requested on a running job STILL surfaces worker_blocked during draft_present
+    //    so callers learn Stop cannot be clicked while blocked (and can use force=true if idle).
+    let runSub = try client.enqueue(
+      request: try client.plan(prompt: "Cancel during draft", mode: "chat"),
+      requestID: "draft-cancel-check"
+    )
+    let runID = try XCTUnwrap(runSub["job_id"] as? String)
+    try db.exec("UPDATE jobs SET state='running' WHERE id=?", [.text(runID)])
+    try Data(#"{"state":"draft_present","running":1,"queued":0}"#.utf8)
+      .write(to: dir.appendingPathComponent("ready.json"))
+    _ = try client.cancel(jobID: runID)
+    let cancelBlockedWatch = try client.watch(
+      jobIDs: [runID], pollSeconds: 0.05, maxWait: 2.0, blockerGrace: 0.1)
+    XCTAssertEqual(cancelBlockedWatch["event"] as? String, "worker_blocked")
+    XCTAssertEqual(cancelBlockedWatch["worker_state"] as? String, "draft_present")
+    XCTAssertEqual(cancelBlockedWatch["cancel_requested_ids"] as? [String], [runID])
   }
 }

@@ -1662,13 +1662,21 @@ func hasFolder(_ s: Screen, _ path: String) -> Bool {
   let name = URL(fileURLWithPath: path).lastPathComponent
   return containsSelection(s) && s.controls.contains { $0.role == "AXButton" && $0.label == name }
 }
-func select(_ app: AX, _ target: String, from s: Screen, leavingRunning: Bool = false) throws
-  -> Screen
-{
+func select(
+  _ app: AX,
+  _ target: String,
+  from s: Screen,
+  leavingRunning: Bool = false,
+  recentWorkerPrompts: [String] = []
+) throws -> Screen {
   if target == s.current {
     if target == "new" && containsSelection(s) {
-      try s.idle(leavingRunning: leavingRunning)
+      let settled = try ensureIdleScreen(
+        app, s, leavingRunning: leavingRunning, recentWorkerPrompts: recentWorkerPrompts)
       try require(canDrive(app), "user_interacting")
+      if settled.current == "new" && !containsSelection(settled) {
+        return settled
+      }
       for _ in 0..<8 {
         guard let live = try? Screen(app), live.current == "new", containsSelection(live) else {
           break
@@ -1691,15 +1699,20 @@ func select(_ app: AX, _ target: String, from s: Screen, leavingRunning: Bool = 
     }
     return s
   }
-  try s.idle(leavingRunning: leavingRunning)
+  let readySource = try ensureIdleScreen(
+    app, s, leavingRunning: leavingRunning, recentWorkerPrompts: recentWorkerPrompts)
   try require(canDrive(app), "user_interacting")
-  try require(!containsSelection(s) || s.current != "new", "existing_attachment")
+  try require(!containsSelection(readySource) || readySource.current != "new", "existing_attachment")
   for attempt in 0...1 {
-    let live = attempt == 0 ? s : ((try? Screen(app)) ?? s)
-    if live.current == target { return live }
+    let rawLive = attempt == 0 ? readySource : ((try? Screen(app)) ?? readySource)
+    if rawLive.current == target { return rawLive }
+    let live: Screen
     if attempt > 0 {
-      try live.idle(leavingRunning: leavingRunning)
+      live = try ensureIdleScreen(
+        app, rawLive, leavingRunning: leavingRunning, recentWorkerPrompts: recentWorkerPrompts)
       try require(canDrive(app), "user_interacting")
+    } else {
+      live = rawLive
     }
     try need(live.sidebarButton(for: target), "conversation_not_in_sidebar").press()
     nap(0.32)
@@ -2053,6 +2066,8 @@ func ensureIdleScreen(
         return settled
       }
     }
+    // Never misclassify active user typing/clicking in Gemini as a stuck draft blocker.
+    try require(canDrive(app), "user_interacting")
     if tryAutoClearReturnedWorkerDraft(app, recentWorkerPrompts: recentWorkerPrompts) {
       let cleaned = try Screen(app)
       try require(cleaned.current == screen.current, "context_changed")
@@ -2083,7 +2098,9 @@ func dispatchTurn(
   let mode = try need(r.mode, "mode_required")
   let model = normalizeModelSlug(try need(r.model, "model_required"))
   let dest = r.conversation ?? "new"
-  var s = try select(app, dest, from: readyStart, leavingRunning: leavingRunning)
+  var s = try select(
+    app, dest, from: readyStart, leavingRunning: leavingRunning,
+    recentWorkerPrompts: recentWorkerPrompts)
   s = try ensureIdleScreen(app, s, recentWorkerPrompts: recentWorkerPrompts)
   let existing: Set<String> = dest == "new" ? s.visibleConversationIDs() : []
   if dest == "new" {
@@ -3243,9 +3260,26 @@ private func paneOverlayAnswerNodes(_ s: Screen) -> [AnswerNode] {
   return result
 }
 
+func normalizeDraftComparisonText(_ raw: String) -> String {
+  raw
+    .replacingOccurrences(of: "\u{fffc}", with: "")
+    .replacingOccurrences(of: "\r\n", with: "\n")
+    .replacingOccurrences(of: "\r", with: "\n")
+    .split(separator: "\n", omittingEmptySubsequences: false)
+    .map { line -> String in
+      var trimmed = Substring(line)
+      while let last = trimmed.last, last == " " || last == "\t" {
+        trimmed = trimmed.dropLast()
+      }
+      return String(trimmed)
+    }
+    .joined(separator: "\n")
+    .trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
 func shouldAutoClearReturnedDraft(composerText: String, jobPrompt: String) -> Bool {
-  let draft = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-  let expected = jobPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+  let draft = normalizeDraftComparisonText(composerText)
+  let expected = normalizeDraftComparisonText(jobPrompt)
   return !draft.isEmpty && draft == expected
 }
 
@@ -3314,8 +3348,14 @@ func tryAutoClearReturnedWorkerDraft(_ app: AX, recentWorkerPrompts: [String]) -
   else {
     return false
   }
-  return clearExactWorkerDraft(
+  let cleared = clearExactWorkerDraft(
     app, expectedPrompt: matched, removeAttachment: live.current == "new")
+  if cleared {
+    log(
+      "检测到 Gemini 退回的 Worker 自身草稿（len=\(existingDraft.count)），已自动清理并恢复调度。"
+    )
+  }
+  return cleared
 }
 
 struct ClearReport: Encodable {
@@ -4280,7 +4320,8 @@ func inspectTurn(
   _ app: AX, _ r: Request, _ cid: String, currentOnly: Bool = false,
   allowFollowingTurns: Bool = false, managedRunningConversations: Set<String> = [],
   previousFingerprint: UInt64? = nil, stopIfStalled: Bool = false,
-  allowAutoApprove: Bool = false, extraModels: [String] = []
+  allowAutoApprove: Bool = false, extraModels: [String] = [],
+  recentWorkerPrompts: [String] = []
 ) throws -> Inspection {
   let start = try Screen(app)
   guard !currentOnly || start.current == cid else {
@@ -4289,7 +4330,9 @@ func inspectTurn(
   let original = start.current
   let leavingRunning =
     start.button("stop_button") != nil && managedRunningConversations.contains(start.current)
-  let live = try select(app, cid, from: start, leavingRunning: leavingRunning)
+  let live = try select(
+    app, cid, from: start, leavingRunning: leavingRunning,
+    recentWorkerPrompts: recentWorkerPrompts)
   defer { if !currentOnly { restore(app, cid, original) } }
   guard let prompt = r.prompt, live.current == cid else { throw Problem("conversation_changed") }
   let allRows = live.rows

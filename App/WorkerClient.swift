@@ -8,6 +8,31 @@ struct WorkerClient {
   static let builtInModels: Set<String> = ["auto", "hydrogen", "neon", "carbon"]
   static let validThinking: Set<String> = ["low", "medium", "high"]
   static let normalStates: Set<String> = ["ready", "busy", "starting", "user_interacting"]
+  static let composerWaitStates: Set<String> = [
+    "draft_present", "busy_or_draft", "existing_attachment",
+  ]
+
+  static func composerWaitHint(for state: String, lang: AppLanguage? = nil) -> String? {
+    switch state {
+    case "draft_present":
+      return L(
+        "Gemini 输入框当前有未发送草稿，任务已保留在队列中，待前方草稿发送或清空后会自动继续。",
+        "Gemini composer currently has an unsent draft. This job remains queued and will auto-resume as soon as the draft is sent or cleared.",
+        lang: lang)
+    case "existing_attachment":
+      return L(
+        "Gemini 输入框当前有附件或文件夹选择，任务已保留在队列中，待前方内容发送或移除后会自动继续。",
+        "Gemini composer currently has an attachment or folder chip. This job remains queued and will auto-resume once cleared.",
+        lang: lang)
+    case "busy_or_draft":
+      return L(
+        "Gemini 输入框暂时占用中，任务已保留在队列中，待输入框空闲后会自动继续。",
+        "Gemini composer is temporarily busy. This job remains queued and will auto-resume once idle.",
+        lang: lang)
+    default:
+      return nil
+    }
+  }
 
   static func blockingHint(for state: String, lang: AppLanguage? = nil) -> String? {
     switch state {
@@ -225,9 +250,12 @@ struct WorkerClient {
     return dict
   }
 
-  private func blockerInfo(_ snap: [String: Any]?, ignorePaused: Bool = false) -> [String: Any] {
+  private func blockerInfo(
+    _ snap: [String: Any]?, ignorePaused: Bool = false, ignoreComposerWait: Bool = false
+  ) -> [String: Any] {
     guard let snap, let state = snap["state"] as? String, !state.isEmpty else { return [:] }
     if ignorePaused && state == "paused" { return [:] }
+    if ignoreComposerWait && Self.composerWaitStates.contains(state) { return [:] }
     let lang = configuredLanguage(from: try? loadSettings())
     if let hint = Self.blockingHint(for: state, lang: lang) {
       return ["worker_state": state, "blocked_reason": hint]
@@ -660,9 +688,14 @@ struct WorkerClient {
     maxRunning: Int?
   ) -> [String: Any] {
     let lang = configuredLanguage(from: try? loadSettings())
-    let blocker = blockerInfo(snap)
-    if let reason = blocker["blocked_reason"] as? String {
+    let hardBlocker = blockerInfo(snap, ignoreComposerWait: true)
+    if let reason = hardBlocker["blocked_reason"] as? String {
       return ["wait_reason": "worker_blocked", "wait_hint": reason]
+    }
+    if let state = snap?["state"] as? String,
+      let composerHint = Self.composerWaitHint(for: state, lang: lang)
+    {
+      return ["wait_reason": state, "wait_hint": composerHint]
     }
     let req = decodeJSONDict(row.request)
     let scope = workScope(req)
@@ -836,6 +869,10 @@ struct WorkerClient {
       return
         "Gemini is waiting for approval on an inline card\(detail). Ask the user to approve or deny it in Gemini.app (or enable Auto-allow in Gemini Worker Settings), then continue watching with `\(watchRef)`."
     }
+    if let waitReason, Self.composerWaitStates.contains(waitReason) {
+      return
+        "Gemini composer currently has an active draft/attachment (\(waitReason)). This job remains safely queued/in progress and will auto-resume as soon as it clears. Arm `\(watchRef)` in a background shell (0 tokens, stays quietly waiting and wakes automatically on completion); do NOT interrupt the user or call clear_blocker unless the user explicitly asks."
+    }
     if waitReason == "project_overlap" {
       return
         "Serialized behind an overlapping directory job. Immediately arm a background wakeup by running `\(watchRef)` right now — BEFORE doing other local work or ending your turn (0 tokens, wakes on finish/block even if this turn stops early); pass disjoint subdirectories for future parallel jobs."
@@ -925,17 +962,26 @@ struct WorkerClient {
     if let conv = row.conversation, !conv.isEmpty { out["conversation"] = conv }
     if let err = row.error, !err.isEmpty { out["error"] = err }
 
+    let cancelRequested = Self.busyStates.contains(row.state) && isCancelRequested(row.id)
     var waitReason: String? = nil
     var hasBlocker = false
     if row.state == "running" {
       let snap = runnerSnapshot()
       for (k, v) in activeJobTelemetry(snap, jobID: row.id, req: req) { out[k] = v }
-      let blk = blockerInfo(snap, ignorePaused: true)
+      let blk = blockerInfo(snap, ignorePaused: true, ignoreComposerWait: !cancelRequested)
       hasBlocker = !blk.isEmpty
       for (k, v) in blk { out[k] = v }
+      if !hasBlocker, let state = snap?["state"] as? String,
+        let composerHint = Self.composerWaitHint(
+          for: state, lang: configuredLanguage(from: try? loadSettings()))
+      {
+        waitReason = state
+        out["wait_reason"] = state
+        out["wait_hint"] = composerHint
+      }
     } else if row.state == "queued" {
       let snap = runnerSnapshot()
-      let blk = blockerInfo(snap)
+      let blk = blockerInfo(snap, ignoreComposerWait: !cancelRequested)
       hasBlocker = !blk.isEmpty
       for (k, v) in blk { out[k] = v }
       let maxRunning = (try? loadSettings()["max_running"] as? Int)
@@ -998,7 +1044,6 @@ struct WorkerClient {
         "Requested model '\(requestedModel ?? "-")' resolved to '\(row.actualModel ?? "-")' in Gemini (often caused by disabled Gemini History or model quota limits).",
         lang: lang)
     }
-    let cancelRequested = Self.busyStates.contains(row.state) && isCancelRequested(row.id)
     if cancelRequested {
       out["cancel_requested"] = true
     }
@@ -1398,7 +1443,9 @@ struct WorkerClient {
       let mono = ProcessInfo.processInfo.systemUptime
       if row.state == "queued" || row.state == "running" {
         let snap = runnerSnapshot()
-        let blk = blockerInfo(snap, ignorePaused: row.state == "running")
+        let cancelPending = isCancelRequested(row.id)
+        let blk = blockerInfo(
+          snap, ignorePaused: row.state == "running", ignoreComposerWait: !cancelPending)
         if !blk.isEmpty {
           if blockedSince == nil {
             blockedSince = mono
@@ -1563,11 +1610,16 @@ struct WorkerClient {
 
       let hasQueued = rows.contains { $0.state == "queued" }
       let hasRunning = rows.contains { $0.state == "running" }
+      let hasCancelPending = rows.contains {
+        Self.busyStates.contains($0.state) && isCancelRequested($0.id)
+      }
       let blocker: [String: Any]
       if hasQueued {
-        blocker = blockerInfo(snap, ignorePaused: false)
+        blocker = blockerInfo(
+          snap, ignorePaused: false, ignoreComposerWait: !hasCancelPending)
       } else if hasRunning {
-        blocker = blockerInfo(snap, ignorePaused: true)
+        blocker = blockerInfo(
+          snap, ignorePaused: true, ignoreComposerWait: !hasCancelPending)
       } else {
         blocker = [:]
       }
