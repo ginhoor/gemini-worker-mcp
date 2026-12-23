@@ -126,8 +126,123 @@ func shouldAutoRestartGemini(
     && cooldownElapsed
 }
 
+func shouldRestoreStolenFocus(
+  hadPreviousApp: Bool,
+  geminiBecameFrontmostOrAbove: Bool,
+  secondsSinceMouseInput: Double,
+  commandKeyHeld: Bool,
+  operationElapsed: Double
+) -> Bool {
+  guard hadPreviousApp && geminiBecameFrontmostOrAbove else { return false }
+  guard !commandKeyHeld else { return false }
+  return secondsSinceMouseInput > operationElapsed + 0.15
+}
+
+/// Captures the user's active application before background Gemini Accessibility automation runs,
+/// and restores it immediately if Gemini unexpectedly jumps to frontmost or above the user's active window
+/// without intentional user mouse/⌘Tab interaction.
+struct BackgroundFocusGuard {
+  let previousApp: NSRunningApplication?
+  let previousPID: pid_t
+  let startedAt: Double
+  private static var lastLogAt: Double = -1e9
+  private static let logLock = NSLock()
+
+  static func capture(excludingBundleIDs: Set<String> = [geminiBundleID]) -> BackgroundFocusGuard {
+    let front: NSRunningApplication? = onMain { NSWorkspace.shared.frontmostApplication }
+    var excluded = excludingBundleIDs
+    if let selfBundle = Bundle.main.bundleIdentifier {
+      excluded.insert(selfBundle)
+    }
+    let validPrev: NSRunningApplication? = {
+      guard let front, !front.isTerminated else { return nil }
+      if let bid = front.bundleIdentifier, excluded.contains(bid) { return nil }
+      return front
+    }()
+    return BackgroundFocusGuard(
+      previousApp: validPrev,
+      previousPID: validPrev?.processIdentifier ?? 0,
+      startedAt: now
+    )
+  }
+
+  private static func secondsSinceMouseClick() -> Double {
+    let left = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown)
+    let right = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .rightMouseDown)
+    return min(left, right)
+  }
+
+  private static func isGeminiWindowAbove(previousPID: pid_t) -> Bool {
+    guard
+      let geminiPID = NSRunningApplication.runningApplications(
+        withBundleIdentifier: geminiBundleID
+      ).first?.processIdentifier,
+      let list = CGWindowListCopyWindowInfo(
+        [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID
+      ) as? [[String: Any]]
+    else { return false }
+    var geminiRank: Int?
+    var prevRank: Int?
+    for (idx, w) in list.enumerated() {
+      let layer = w[kCGWindowLayer as String] as? Int ?? -1
+      guard layer == 0 else { continue }
+      let ownerPID = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
+      if ownerPID == geminiPID && geminiRank == nil { geminiRank = idx }
+      if ownerPID == previousPID && prevRank == nil { prevRank = idx }
+      if geminiRank != nil && prevRank != nil { break }
+    }
+    guard let g = geminiRank, let p = prevRank else { return false }
+    return g < p
+  }
+
+  @discardableResult
+  func restoreIfGeminiStoleFocus() -> Bool {
+    guard let prev = previousApp, !prev.isTerminated, previousPID > 0 else { return false }
+    let currentFrontBundle: String? = onMain {
+      NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+    }
+    let frontIsGemini = (currentFrontBundle == geminiBundleID)
+    let windowAbove = frontIsGemini || Self.isGeminiWindowAbove(previousPID: previousPID)
+    let elapsed = max(0, now - startedAt)
+    let mouseIdle = Self.secondsSinceMouseClick()
+    let cmdHeld = CGEventSource.flagsState(.combinedSessionState).contains(.maskCommand)
+    guard
+      shouldRestoreStolenFocus(
+        hadPreviousApp: true,
+        geminiBecameFrontmostOrAbove: windowAbove,
+        secondsSinceMouseInput: mouseIdle,
+        commandKeyHeld: cmdHeld,
+        operationElapsed: elapsed
+      )
+    else { return false }
+
+    let prevAX = AXUIElementCreateApplication(previousPID)
+    AXUIElementSetMessagingTimeout(prevAX, 0.8)
+    let axOK =
+      AXUIElementSetAttributeValue(prevAX, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+      == .success
+    let appOK: Bool = onMain {
+      prev.activate(options: [])
+    }
+    let restored = axOK || appOK
+    if restored {
+      Self.logLock.lock()
+      let shouldLog = (now - Self.lastLogAt >= 15.0)
+      if shouldLog { Self.lastLogAt = now }
+      Self.logLock.unlock()
+      if shouldLog {
+        let prevName = prev.localizedName ?? "previous app"
+        log("检测到后台操作导致 Gemini 窗口上浮，已自动将焦点恢复回「\(prevName)」。")
+      }
+    }
+    return restored
+  }
+}
+
 @discardableResult
 func restartGeminiAppGracefully() -> Bool {
+  let focusGuard = BackgroundFocusGuard.capture()
+  defer { _ = focusGuard.restoreIfGeminiStoleFocus() }
   guard
     let running = NSRunningApplication.runningApplications(
       withBundleIdentifier: "com.google.GeminiMacOS"
@@ -135,7 +250,7 @@ func restartGeminiAppGracefully() -> Bool {
   else { return false }
   let oldPID = running.processIdentifier
   guard running.terminate() else { return false }
-  let stopDeadline = now + 8.0
+  let stopDeadline = now + 12.0
   while now < stopDeadline && !running.isTerminated {
     nap(0.25)
   }
@@ -155,6 +270,8 @@ func restartGeminiAppGracefully() -> Bool {
     if let fresh = NSRunningApplication.runningApplications(
       withBundleIdentifier: "com.google.GeminiMacOS"
     ).first, fresh.processIdentifier != oldPID {
+      nap(0.5)
+      _ = focusGuard.restoreIfGeminiStoleFocus()
       return true
     }
     nap(0.25)
@@ -338,11 +455,7 @@ struct Screen {
       controls.filter { $0.role == "AXScrollArea" }.flatMap { $0.children }.first {
         $0.role == "AXOutline"
       }, "open_sidebar")
-    let newChat = controls.first {
-      $0.role == "AXButton" && isNewChatButtonLabel($0.label)
-    } ?? controls.first {
-      $0.role == "AXButton" && $0.id != "sidebar_toggle" && !$0.id.hasPrefix("sidebar.conversation.")
-    }
+    let newChat = findNewChatSidebarButton(in: controls)
     var cached: [String: AX] = [:]
     if let newChat { cached["new"] = newChat }
 
@@ -560,6 +673,26 @@ func isNewChatButtonLabel(_ label: String) -> Bool {
     "New chat", "Start new chat",
     "新しいチャット", "새 채팅", "Neuer Chat", "Nouveau chat", "Nuevo chat",
   ].contains(trimmed)
+}
+
+func isNewChatSidebarButton(role: String, identifier: String, label: String) -> Bool {
+  guard role == kAXButtonRole else { return false }
+  let lowerID = identifier.lowercased()
+  if lowerID == "sidebar_toggle" || lowerID == "sidebar_header_search"
+    || lowerID.hasPrefix("sidebar.conversation.")
+    || lowerID.contains("search") || lowerID.contains("settings")
+    || lowerID.contains("account") || lowerID.contains("agent")
+  {
+    return false
+  }
+  if isNewChatButtonLabel(label) { return true }
+  return lowerID.contains("new_chat") || lowerID.contains("newchat")
+}
+
+private func findNewChatSidebarButton(in controls: [AX]) -> AX? {
+  controls.first {
+    isNewChatSidebarButton(role: $0.role, identifier: $0.id, label: $0.label)
+  }
 }
 
 func isThinkingSubmenuLabel(_ label: String) -> Bool {
@@ -2956,6 +3089,41 @@ func isAutoRecoverableWindowError(_ code: String) -> Bool {
   autoRecoverableWindowErrors.contains(code)
 }
 
+struct WindowRecoveryPlan: Equatable {
+  let allowUnhide: Bool
+  let allowUnminimize: Bool
+  let allowFullWindowRestore: Bool
+  let allowSidebarExpand: Bool
+  let allowSidebarSelectionRestore: Bool
+}
+
+/// Scope auto-recovery strictly to the detected error so transient AX hiccups during
+/// `ambiguous_selection` or `open_sidebar` never invoke menu-bar window activation (`窗口 → Gemini`).
+func windowRecoveryPlan(for reason: String) -> WindowRecoveryPlan {
+  switch reason {
+  case "dialog_or_minimized":
+    return WindowRecoveryPlan(
+      allowUnhide: true, allowUnminimize: true, allowFullWindowRestore: false,
+      allowSidebarExpand: false, allowSidebarSelectionRestore: false)
+  case "open_full_window", "need_one_gemini_window":
+    return WindowRecoveryPlan(
+      allowUnhide: true, allowUnminimize: true, allowFullWindowRestore: true,
+      allowSidebarExpand: true, allowSidebarSelectionRestore: true)
+  case "open_sidebar":
+    return WindowRecoveryPlan(
+      allowUnhide: false, allowUnminimize: false, allowFullWindowRestore: false,
+      allowSidebarExpand: true, allowSidebarSelectionRestore: true)
+  case "ambiguous_selection":
+    return WindowRecoveryPlan(
+      allowUnhide: false, allowUnminimize: false, allowFullWindowRestore: false,
+      allowSidebarExpand: false, allowSidebarSelectionRestore: true)
+  default:
+    return WindowRecoveryPlan(
+      allowUnhide: false, allowUnminimize: false, allowFullWindowRestore: false,
+      allowSidebarExpand: false, allowSidebarSelectionRestore: false)
+  }
+}
+
 func isMiniWindowExpandButton(role: String, identifier: String, label: String, help: String) -> Bool {
   guard role == kAXButtonRole else { return false }
   let lowerID = identifier.lowercased()
@@ -3064,12 +3232,7 @@ private func tryRestoreSidebarSelectionIfEmpty(_ app: AX) -> Bool {
     return false
   }
   let controls = left.children
-  let newChat = controls.first {
-    $0.role == kAXButtonRole && isNewChatButtonLabel($0.label)
-  } ?? controls.first {
-    $0.role == kAXButtonRole && $0.id != "sidebar_toggle" && !$0.id.hasPrefix("sidebar.conversation.")
-  }
-  guard let target = newChat else { return false }
+  guard let target = findNewChatSidebarButton(in: controls) else { return false }
   target.press(1.0)
   let restored: Bool =
     (try? until(2.0, "restore_selection_timeout") {
@@ -3080,46 +3243,56 @@ private func tryRestoreSidebarSelectionIfEmpty(_ app: AX) -> Bool {
 
 /// Non-destructively attempt to restore Gemini.app from accidental window minimization,
 /// app hiding (`⌘H`), mini/compact mode, collapsed sidebar, or unselected sidebar state.
-/// Never touches drafts, Send buttons, `open-panel` dialogs, or `AXSheet` dialogs.
+/// Never touches drafts, Send buttons, `open-panel` dialogs, or `AXSheet` dialogs, and preserves
+/// the user's frontmost application when recovering in the background.
 @discardableResult
 func tryAutoRecoverGeminiWindowState(_ app: AX, reason: String) -> Bool {
   guard isAutoRecoverableWindowError(reason), canRecoverWindow(app) else { return false }
+  let plan = windowRecoveryPlan(for: reason)
+  let focusGuard = BackgroundFocusGuard.capture()
+  defer { _ = focusGuard.restoreIfGeminiStoleFocus() }
   var didAct = false
 
   // 1. Unhide app if hidden with ⌘H.
-  if let running = NSRunningApplication.runningApplications(withBundleIdentifier: geminiBundleID).first,
+  if plan.allowUnhide,
+    let running = NSRunningApplication.runningApplications(withBundleIdentifier: geminiBundleID).first,
     running.isHidden
   {
     running.unhide()
     _ = AXUIElementSetAttributeValue(app, kAXHiddenAttribute as CFString, kCFBooleanFalse)
     nap(0.35)
+    _ = focusGuard.restoreIfGeminiStoleFocus()
     didAct = true
     log("检测到 Gemini 处于隐藏状态，已自动取消隐藏恢复窗口。")
   }
 
   // 2. Unminimize minimized main window (only when no AXSheet or open-panel is present).
-  let mainAfterUnhide = geminiMainWindows(app)
-  if mainAfterUnhide.count == 1 {
-    let w = mainAfterUnhide[0]
-    if w.id != "open-panel", !w.children.contains(where: { $0.role == kAXSheetRole }),
-      (ax(w, kAXMinimizedAttribute) as? Bool) == true
-    {
-      if AXUIElementSetAttributeValue(w, kAXMinimizedAttribute as CFString, kCFBooleanFalse) == .success {
-        _ = try? until(2.5, "unminimize_timeout") {
-          let ws = geminiMainWindows(app)
-          guard ws.count == 1, (ax(ws[0], kAXMinimizedAttribute) as? Bool) != true else {
-            return nil as Bool?
+  if plan.allowUnminimize {
+    let mainAfterUnhide = geminiMainWindows(app)
+    if mainAfterUnhide.count == 1 {
+      let w = mainAfterUnhide[0]
+      if w.id != "open-panel", !w.children.contains(where: { $0.role == kAXSheetRole }),
+        (ax(w, kAXMinimizedAttribute) as? Bool) == true
+      {
+        if AXUIElementSetAttributeValue(w, kAXMinimizedAttribute as CFString, kCFBooleanFalse) == .success {
+          _ = try? until(2.5, "unminimize_timeout") {
+            let ws = geminiMainWindows(app)
+            guard ws.count == 1, (ax(ws[0], kAXMinimizedAttribute) as? Bool) != true else {
+              return nil as Bool?
+            }
+            return true
           }
-          return true
+          _ = focusGuard.restoreIfGeminiStoleFocus()
+          didAct = true
+          log("检测到 Gemini 主窗口被最小化，已自动还原展开。")
         }
-        didAct = true
-        log("检测到 Gemini 主窗口被最小化，已自动还原展开。")
       }
     }
   }
 
   // 3. Exit Gemini mini/compact/floating mode or reopen closed main window.
-  let needsFullWindow: Bool = {
+  // Double-check after a short pause so a single transient AX timeout never triggers menu activation.
+  func checkNeedsFullWindow() -> Bool {
     let ws = geminiMainWindows(app)
     if ws.isEmpty { return true }
     if ws.count == 1 {
@@ -3133,7 +3306,13 @@ func tryAutoRecoverGeminiWindowState(_ app: AX, reason: String) -> Bool {
       return !hasSplit
     }
     return false
-  }()
+  }
+
+  var needsFullWindow = false
+  if plan.allowFullWindowRestore && checkNeedsFullWindow() {
+    nap(0.25)
+    needsFullWindow = checkNeedsFullWindow()
+  }
 
   if needsFullWindow {
     var expanded = false
@@ -3177,47 +3356,50 @@ func tryAutoRecoverGeminiWindowState(_ app: AX, reason: String) -> Bool {
         else { return nil as Bool? }
         return true
       }
+      _ = focusGuard.restoreIfGeminiStoleFocus()
       log("检测到 Gemini 处于最小化/迷你模式，已自动尝试恢复完整主窗口。")
     }
   }
 
   // 4. Re-expand collapsed left sidebar if needed.
-  let mainForSidebar = geminiMainWindows(app)
-  if mainForSidebar.count == 1 {
-    let w = mainForSidebar[0]
-    if w.id != "open-panel", !w.children.contains(where: { $0.role == kAXSheetRole }),
-      (ax(w, kAXMinimizedAttribute) as? Bool) != true,
-      let split = w.children.filter({ $0.role == kAXGroupRole })
-        .flatMap({ $0.children })
-        .first(where: { $0.role == kAXSplitGroupRole }),
-      split.children.count != 3
-    {
-      if let toggle = w.walk(8, limit: 160).first(where: {
-        $0.role == kAXButtonRole
-          && ($0.id == "sidebar_toggle"
-            || ["显示边栏", "顯示側邊欄", "展开边栏", "Show Sidebar", "Toggle Sidebar"].contains(
-              $0.label.trimmingCharacters(in: .whitespacesAndNewlines)))
-      }) {
-        toggle.press(1.0)
-        didAct = true
-        _ = try? until(2.0, "expand_sidebar_timeout") {
-          let ws = geminiMainWindows(app)
-          guard ws.count == 1,
-            let s = ws[0].children.filter({ $0.role == kAXGroupRole })
-              .flatMap({ $0.children })
-              .first(where: { $0.role == kAXSplitGroupRole }),
-            s.children.count == 3
-          else { return nil as Bool? }
-          return true
+  if plan.allowSidebarExpand {
+    let mainForSidebar = geminiMainWindows(app)
+    if mainForSidebar.count == 1 {
+      let w = mainForSidebar[0]
+      if w.id != "open-panel", !w.children.contains(where: { $0.role == kAXSheetRole }),
+        (ax(w, kAXMinimizedAttribute) as? Bool) != true,
+        let split = w.children.filter({ $0.role == kAXGroupRole })
+          .flatMap({ $0.children })
+          .first(where: { $0.role == kAXSplitGroupRole }),
+        split.children.count != 3
+      {
+        if let toggle = w.walk(8, limit: 160).first(where: {
+          $0.role == kAXButtonRole
+            && ($0.id == "sidebar_toggle"
+              || ["显示边栏", "顯示側邊欄", "展开边栏", "Show Sidebar", "Toggle Sidebar"].contains(
+                $0.label.trimmingCharacters(in: .whitespacesAndNewlines)))
+        }) {
+          toggle.press(1.0)
+          didAct = true
+          _ = try? until(2.0, "expand_sidebar_timeout") {
+            let ws = geminiMainWindows(app)
+            guard ws.count == 1,
+              let s = ws[0].children.filter({ $0.role == kAXGroupRole })
+                .flatMap({ $0.children })
+                .first(where: { $0.role == kAXSplitGroupRole }),
+              s.children.count == 3
+            else { return nil as Bool? }
+            return true
+          }
+          log("检测到 Gemini 左侧边栏被收起，已自动重新展开。")
         }
-        log("检测到 Gemini 左侧边栏被收起，已自动重新展开。")
       }
     }
   }
 
   // 5. Restore sidebar selection if lost (e.g. returned from mini mode or viewing Library/Images tab)
   // without touching any unsent draft.
-  if (try? Screen(app)) == nil {
+  if plan.allowSidebarSelectionRestore && (try? Screen(app)) == nil {
     if tryRestoreSidebarSelectionIfEmpty(app) {
       didAct = true
       log("检测到 Gemini 侧栏未选中具体对话，已自动切回「发起新对话」恢复正常调度。")
@@ -3298,6 +3480,8 @@ private func collectUsageTexts(_ sw: AX) -> [String] {
 // Keep Gemini's Settings window open on Usage limits and refresh in place without closing/reopening.
 func readUsageLimits(_ app: AX, mode: String, intervalSeconds: Int) throws -> UsageSnapshot {
   try require(canDrive(app), "user_interacting")
+  let focusGuard = BackgroundFocusGuard.capture()
+  defer { _ = focusGuard.restoreIfGeminiStoleFocus() }
   let beforeMain = geminiMainWindows(app)
   if findGeminiSettingsWindow(app, excluding: beforeMain) == nil {
     let mb = try need(asAXElement(ax(app, "AXMenuBar")), "menu_bar_missing")
@@ -3317,6 +3501,8 @@ func readUsageLimits(_ app: AX, mode: String, intervalSeconds: Int) throws -> Us
     let _: AX = try until(3, "settings_window_missing") {
       findGeminiSettingsWindow(app, excluding: beforeMain)
     }
+    // Opening Settings via AXMenuBar activates Gemini on macOS; immediately return focus to user's app.
+    _ = focusGuard.restoreIfGeminiStoleFocus()
   }
 
   let sw = try need(

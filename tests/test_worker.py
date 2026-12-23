@@ -485,7 +485,7 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=self._env(),
-            text=True,
+            bufsize=0,
         )
         def cleanup_proc() -> None:
             if proc.poll() is None:
@@ -497,21 +497,43 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
 
         self.addCleanup(cleanup_proc)
         assert proc.stdin and proc.stdout
+        stdout_buf = bytearray()
+
+        def send_json(obj: dict) -> None:
+            assert proc.stdin
+            proc.stdin.write((json.dumps(obj) + "\n").encode("utf-8"))
+            proc.stdin.flush()
+
+        def read_json(label: str, timeout: float = 5.0) -> dict:
+            assert proc.stdout and proc.stderr
+            fd = proc.stdout.fileno()
+            deadline = time.monotonic() + timeout
+            while True:
+                nl = stdout_buf.find(b"\n")
+                if nl != -1:
+                    raw_line = bytes(stdout_buf[:nl]).decode("utf-8")
+                    del stdout_buf[: nl + 1]
+                    return json.loads(raw_line)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                    err_text = proc.stderr.read().decode("utf-8", errors="replace")
+                    self.fail(f"Timed out waiting for {label}; stderr={err_text}")
+                ready, _, _ = select.select([fd], [], [], remaining)
+                if not ready:
+                    continue
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                    err_text = proc.stderr.read().decode("utf-8", errors="replace")
+                    self.fail(f"EOF waiting for {label}; stderr={err_text}")
+                stdout_buf.extend(chunk)
 
         def rpc(obj: dict) -> dict:
-            proc.stdin.write(json.dumps(obj) + "\n")
-            proc.stdin.flush()
-            ready, _, _ = select.select([proc.stdout], [], [], 5.0)
-            if not ready:
-                proc.kill()
-                proc.wait(timeout=5)
-                self.fail(f"Timed out waiting for RPC response to {obj.get('method')}; stderr={proc.stderr.read()}")
-            line = proc.stdout.readline()
-            if not line:
-                proc.kill()
-                proc.wait(timeout=5)
-                self.fail(f"EOF waiting for RPC response to {obj.get('method')}; stderr={proc.stderr.read()}")
-            return json.loads(line)
+            send_json(obj)
+            return read_json(f"RPC response to {obj.get('method')}")
 
         init = rpc(
             {
@@ -530,8 +552,7 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
         self.assertIn("watch_command", init["result"]["instructions"])
 
         # Notification must not elicit a response.
-        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
-        proc.stdin.flush()
+        send_json({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
         ping = rpc({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}})
         self.assertEqual(ping["id"], 2)
@@ -685,26 +706,21 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
         self.assertEqual(res_read["result"]["contents"][0]["mimeType"], "text/html;profile=mcp-app")
 
         # App-only worker_ui_action toggles generate_image and emits notifications/tools/list_changed over stdio.
-        proc.stdin.write(
-            json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 83,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "worker_ui_action",
-                        "arguments": {"action": "set_defaults", "generate_image_enabled": False},
-                    },
-                }
-            )
-            + "\n"
+        send_json(
+            {
+                "jsonrpc": "2.0",
+                "id": 83,
+                "method": "tools/call",
+                "params": {
+                    "name": "worker_ui_action",
+                    "arguments": {"action": "set_defaults", "generate_image_enabled": False},
+                },
+            }
         )
-        proc.stdin.flush()
-        received = []
-        for _ in range(2):
-            ready, _, _ = select.select([proc.stdout], [], [], 5.0)
-            self.assertTrue(ready, "Timed out waiting for tools/list_changed and response")
-            received.append(json.loads(proc.stdout.readline()))
+        received = [
+            read_json("tools/list_changed or response 83 (#1)"),
+            read_json("tools/list_changed or response 83 (#2)"),
+        ]
         notifications = [m for m in received if "id" not in m]
         responses = [m for m in received if m.get("id") == 83]
         self.assertEqual(len(notifications), 1)
@@ -721,58 +737,45 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
         self.assertIn("[FEATURE_DISABLED]", blocked_img["content"][0]["text"])
 
         # Re-enable generate_image and verify notification + restoration.
-        proc.stdin.write(
-            json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 86,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "worker_ui_action",
-                        "arguments": {"action": "set_defaults", "generate_image_enabled": True},
-                    },
-                }
-            )
-            + "\n"
+        send_json(
+            {
+                "jsonrpc": "2.0",
+                "id": 86,
+                "method": "tools/call",
+                "params": {
+                    "name": "worker_ui_action",
+                    "arguments": {"action": "set_defaults", "generate_image_enabled": True},
+                },
+            }
         )
-        proc.stdin.flush()
-        received2 = []
-        for _ in range(2):
-            ready, _, _ = select.select([proc.stdout], [], [], 5.0)
-            self.assertTrue(ready, "Timed out waiting for second tools/list_changed and response")
-            received2.append(json.loads(proc.stdout.readline()))
+        received2 = [
+            read_json("tools/list_changed or response 86 (#1)"),
+            read_json("tools/list_changed or response 86 (#2)"),
+        ]
         self.assertTrue(any(m.get("method") == "notifications/tools/list_changed" for m in received2))
         listed_restored = rpc({"jsonrpc": "2.0", "id": 87, "method": "tools/list", "params": {}})
         self.assertEqual({t["name"] for t in listed_restored["result"]["tools"]}, EXPECTED_TOOLS)
 
         # Cancel an in-flight long wait via notifications/cancelled so shutdown doesn't block 15s.
-        proc.stdin.write(
-            json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 9,
-                    "method": "tools/call",
-                    "params": {
-                        "name": "result_by_id",
-                        "arguments": {"job_id": submitted["job_id"], "wait_seconds": 15},
-                    },
-                }
-            )
-            + "\n"
+        send_json(
+            {
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "result_by_id",
+                    "arguments": {"job_id": submitted["job_id"], "wait_seconds": 15},
+                },
+            }
         )
-        proc.stdin.flush()
         time.sleep(0.15)
-        proc.stdin.write(
-            json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "method": "notifications/cancelled",
-                    "params": {"requestId": 9, "reason": "client_cancelled"},
-                }
-            )
-            + "\n"
+        send_json(
+            {
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": {"requestId": 9, "reason": "client_cancelled"},
+            }
         )
-        proc.stdin.flush()
         t0 = time.monotonic()
         proc.stdin.close()
         proc.wait(timeout=5)

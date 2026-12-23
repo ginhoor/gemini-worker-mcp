@@ -2173,6 +2173,78 @@ final class GeminiWorkerTests: XCTestCase {
     XCTAssertFalse(isRestoreMainWindowMenuItemTitle("Minimize", inWindowMenu: true))
     XCTAssertFalse(isRestoreMainWindowMenuItemTitle("设置…", inWindowMenu: true))
     XCTAssertFalse(isRestoreMainWindowMenuItemTitle("进入全屏幕", inWindowMenu: true))
+
+    // 4. Auto-recovery plan scopes steps strictly by reason (ambiguous_selection never clicks Window menu).
+    let ambPlan = windowRecoveryPlan(for: "ambiguous_selection")
+    XCTAssertFalse(ambPlan.allowUnhide)
+    XCTAssertFalse(ambPlan.allowUnminimize)
+    XCTAssertFalse(ambPlan.allowFullWindowRestore)
+    XCTAssertFalse(ambPlan.allowSidebarExpand)
+    XCTAssertTrue(ambPlan.allowSidebarSelectionRestore)
+
+    let sidebarPlan = windowRecoveryPlan(for: "open_sidebar")
+    XCTAssertFalse(sidebarPlan.allowFullWindowRestore)
+    XCTAssertTrue(sidebarPlan.allowSidebarExpand)
+
+    let minPlan = windowRecoveryPlan(for: "dialog_or_minimized")
+    XCTAssertTrue(minPlan.allowUnhide)
+    XCTAssertTrue(minPlan.allowUnminimize)
+    XCTAssertFalse(minPlan.allowFullWindowRestore)
+
+    let fullPlan = windowRecoveryPlan(for: "open_full_window")
+    XCTAssertTrue(fullPlan.allowFullWindowRestore)
+
+    // 5. New-chat sidebar button matcher never falls back to sidebar_header_search / Gemini / Agent buttons.
+    XCTAssertTrue(isNewChatSidebarButton(role: kAXButtonRole, identifier: "", label: "发起新对话"))
+    XCTAssertTrue(isNewChatSidebarButton(role: kAXButtonRole, identifier: "", label: "New chat"))
+    XCTAssertTrue(isNewChatSidebarButton(role: kAXButtonRole, identifier: "new_chat_btn", label: ""))
+    XCTAssertFalse(isNewChatSidebarButton(role: kAXButtonRole, identifier: "sidebar_header_search", label: "搜索"))
+    XCTAssertFalse(isNewChatSidebarButton(role: kAXButtonRole, identifier: "sidebar_toggle", label: "打开/关闭边栏"))
+    XCTAssertFalse(isNewChatSidebarButton(role: kAXButtonRole, identifier: "", label: "Gemini"))
+    XCTAssertFalse(isNewChatSidebarButton(role: kAXButtonRole, identifier: "", label: "智能体，新"))
+    XCTAssertFalse(isNewChatSidebarButton(role: kAXButtonRole, identifier: "sidebar.conversation.c_1", label: "发起新对话"))
+
+    // 6. BackgroundFocusGuard restores stolen foreground focus without fighting intentional user clicks or ⌘Tab.
+    XCTAssertTrue(
+      shouldRestoreStolenFocus(
+        hadPreviousApp: true,
+        geminiBecameFrontmostOrAbove: true,
+        secondsSinceMouseInput: 4.0,
+        commandKeyHeld: false,
+        operationElapsed: 0.5
+      ))
+    XCTAssertFalse(
+      shouldRestoreStolenFocus(
+        hadPreviousApp: false,
+        geminiBecameFrontmostOrAbove: true,
+        secondsSinceMouseInput: 4.0,
+        commandKeyHeld: false,
+        operationElapsed: 0.5
+      ))
+    XCTAssertFalse(
+      shouldRestoreStolenFocus(
+        hadPreviousApp: true,
+        geminiBecameFrontmostOrAbove: false,
+        secondsSinceMouseInput: 4.0,
+        commandKeyHeld: false,
+        operationElapsed: 0.5
+      ))
+    XCTAssertFalse(
+      shouldRestoreStolenFocus(
+        hadPreviousApp: true,
+        geminiBecameFrontmostOrAbove: true,
+        secondsSinceMouseInput: 0.2,
+        commandKeyHeld: false,
+        operationElapsed: 0.5
+      ))
+    XCTAssertFalse(
+      shouldRestoreStolenFocus(
+        hadPreviousApp: true,
+        geminiBecameFrontmostOrAbove: true,
+        secondsSinceMouseInput: 4.0,
+        commandKeyHeld: true,
+        operationElapsed: 0.5
+      ))
   }
 
   func testResilientModelAndThinkingPopoverDiscovery() {
