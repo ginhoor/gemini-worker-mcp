@@ -127,6 +127,9 @@ struct WorkerClient {
     case "canceled":
       return ("JOB_CANCELED", "caller")
     case "error":
+      if let err = error, err == "quota_exhausted" || err.hasPrefix("quota_exhausted:") {
+        return ("QUOTA_EXHAUSTED", "upstream")
+      }
       switch error {
       case "stalled_timeout":
         return ("STALLED_TIMEOUT", "upstream")
@@ -810,6 +813,9 @@ struct WorkerClient {
     case "canceled":
       return "stopped_no_rollback"
     case "error":
+      if let err = error, err == "quota_exhausted" || err.hasPrefix("quota_exhausted:") {
+        return "wait_for_quota_reset_or_switch_provider"
+      }
       switch error {
       case "stalled_timeout", "gemini_session_ended":
         return "inspect_workspace_before_retry"

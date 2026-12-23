@@ -676,6 +676,10 @@ final class DesktopQueue {
     if let usage = latestUsage {
       info["usage_summary"] = usage.summary
       info["usage_fetched_at"] = usage.fetched_at
+      if let quota = quotaExhaustionInfo(from: usage, maxAgeSeconds: 180) {
+        info["quota_exhausted"] = true
+        info["quota_exhausted_reason"] = quota.errorString
+      }
     }
     if let data = try? JSONSerialization.data(withJSONObject: info) {
       try? data.write(to: WorkerPaths.ready, options: .atomic)
@@ -738,8 +742,32 @@ final class DesktopQueue {
       managedRunningConversations: managedRunning
     )
     let sidebarSnap = screen.visibleSidebarSnapshot()
+    if !waiting.isEmpty {
+      if quotaExhaustionInfo(from: latestUsage) != nil && (now - lastUsageAttempt >= 30.0) {
+        attemptAutoUsageRefresh(
+          app, mode: "active", intervalSeconds: Int(Self.activeUsageInterval))
+      }
+      if let quota = quotaExhaustionInfo(from: latestUsage, maxAgeSeconds: 120) {
+        var failedCount = 0
+        for job in waiting {
+          guard let wid = job["id"] else { continue }
+          taskLimitRequeueCounts.removeValue(forKey: wid)
+          try jobs.finish(wid, "error", error: quota.errorString, onlyFromStates: ["queued"])
+          failedCount += 1
+        }
+        if failedCount > 0 {
+          log(
+            "检测到 Gemini 额度已耗尽（\(quota.errorString)），已将 \(failedCount) 个排队任务快速标记为失败，避免无限等待。"
+          )
+        }
+        // Keep polling any already-running jobs below so in-flight work finishes cleanly.
+      }
+    }
     let hardCap = min(capacity, Preferences.maxRunningRange.upperBound)
-    let shouldScanFullSidebar = !waiting.isEmpty && active.count < hardCap && canLeaveCurrent
+    let remainingWaiting =
+      quotaExhaustionInfo(from: latestUsage, maxAgeSeconds: 120) == nil ? waiting : []
+    let shouldScanFullSidebar =
+      !remainingWaiting.isEmpty && active.count < hardCap && canLeaveCurrent
     let observedActiveSidebarIDs =
       shouldScanFullSidebar
       ? screen.allActiveSidebarConversationIDs().union(sidebarSnap.activeIDs)
@@ -759,8 +787,8 @@ final class DesktopQueue {
       taskLimitCooldownUntil = -1e9
       taskLimitCooldownRunning = nil
     }
-    if gate.allowed && !waiting.isEmpty && canLeaveCurrent {
-      for job in waiting {
+    if gate.allowed && !remainingWaiting.isEmpty && canLeaveCurrent {
+      for job in remainingWaiting {
         let r = try request(job)
         if running.contains(where: { overlap($0.workScope, r.workScope) }) { continue }
         if let cid = r.conversation, active.contains(where: { $0["conversation"] == cid }) {
@@ -988,7 +1016,24 @@ final class DesktopQueue {
       let restored = restore(app, cid, screen.current)
       try jobs.exec("UPDATE jobs SET restored=? WHERE id=?", [.bool(restored), .text(id)])
     } catch {
-      let code = (error as? Problem)?.message ?? "worker_error"
+      var code = (error as? Problem)?.message ?? "worker_error"
+      if !pressed
+        && ["model_quota_disabled", "model_unavailable", "model_not_applied", "send_not_ready", "send_missing"]
+          .contains(code)
+      {
+        if now - lastUsageAttempt >= 20.0 {
+          attemptAutoUsageRefresh(
+            app, mode: "active", intervalSeconds: Int(Self.activeUsageInterval))
+        }
+        if let quota = quotaExhaustionInfo(from: latestUsage, maxAgeSeconds: 180) {
+          code = quota.errorString
+        } else if let banner = (try? Screen(app)).flatMap(detectQuotaExhaustedBanner) {
+          code = "quota_exhausted: \(banner)"
+        } else if code == "model_quota_disabled" {
+          let m = r.model ?? "selected"
+          code = "quota_exhausted: model '\(m)' disabled in Gemini (usage limit reached)"
+        }
+      }
       switch launchFailureAction(code: code, pressed: pressed, isCanceled: canceled(r)) {
       case .unconfirmed:
         try jobs.finish(id, "unconfirmed", error: code)
@@ -1165,6 +1210,8 @@ final class DesktopQueue {
         QueueNotify.postQueueChanged()
       case .taskLimitExceeded:
         throw Problem("gemini_task_limit_exceeded")
+      case .failed(let err, _, _) where err == "quota_exhausted" || err.hasPrefix("quota_exhausted:"):
+        throw Problem(err)
       default:
         throw Problem("no_complete_answer")
       }

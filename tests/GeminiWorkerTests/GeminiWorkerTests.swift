@@ -2929,5 +2929,78 @@ final class GeminiWorkerTests: XCTestCase {
     )
     XCTAssertEqual(classified?.code, "TASK_LIMIT_EXCEEDED")
     XCTAssertEqual(classified?.responsibility, "upstream")
+
+    // 5. Quota exhaustion fast-fail detection, credit override, staleness guard & structured error.
+    let nowTS = Date().timeIntervalSince1970
+    let exhausted5h = UsageSnapshot(
+      fetched_at: nowTS - 10,
+      fetched_at_iso: "2026-12-23T15:00:00+08:00",
+      mode: "active",
+      interval_s: 60,
+      updated_text: "更新时间：刚刚",
+      credits_remaining: 0,
+      items: [
+        UsageLimitItem(
+          label: "当前用量", window: "5h", percent_used: 100, percent_remaining: 0,
+          reset_text: "重置时间：21:23"),
+        UsageLimitItem(
+          label: "每周限额", window: "weekly", percent_used: 16, percent_remaining: 84,
+          reset_text: "重置时间：12月24日08:23"),
+      ],
+      raw_texts: [],
+      summary: "当前(5h) 100% · 每周 16%"
+    )
+    let q5 = quotaExhaustionInfo(from: exhausted5h, nowTimestamp: nowTS, maxAgeSeconds: 120)
+    XCTAssertEqual(q5?.window, "5h")
+    XCTAssertTrue(q5?.errorString.hasPrefix("quota_exhausted:") == true)
+    XCTAssertTrue(q5?.errorString.contains("21:23") == true)
+
+    // Stale snapshot (> maxAgeSeconds) must NOT trigger blind fast-fail.
+    XCTAssertNil(
+      quotaExhaustionInfo(from: exhausted5h, nowTimestamp: nowTS + 600, maxAgeSeconds: 120))
+
+    // Positive AI credits override 100% plan window (Gemini falls back to credits).
+    var withCredits = exhausted5h
+    withCredits.credits_remaining = 25
+    XCTAssertNil(quotaExhaustionInfo(from: withCredits, nowTimestamp: nowTS, maxAgeSeconds: 120))
+
+    // Reply/banner parser covers ZH/EN/JA/KO while ignoring code blocks and normal replies.
+    XCTAssertNotNil(parseGeminiQuotaExhaustedReply("你已达到当前用量上限，将于 21:23 重置。"))
+    XCTAssertNotNil(
+      parseGeminiQuotaExhaustedReply("You've reached your usage limit. Resets at 9:23 PM."))
+    XCTAssertNotNil(parseGeminiQuotaExhaustedReply("利用上限に達しました。"))
+    XCTAssertNil(
+      parseGeminiQuotaExhaustedReply("```\nYou've reached your usage limit.\n```"))
+    XCTAssertNil(
+      parseGeminiQuotaExhaustedReply("Updated quota monitoring docs and verified unit tests."))
+
+    // Structured error mapping & queued followup parent release on fast-fail.
+    let qClassified = WorkerClient.structuredErrorInfo(
+      state: "error",
+      error: q5?.errorString,
+      workerState: "ready",
+      awaitingApproval: false,
+      awaitingQuestion: false,
+      modelDowngraded: false
+    )
+    XCTAssertEqual(qClassified?.code, "QUOTA_EXHAUSTED")
+    XCTAssertEqual(qClassified?.responsibility, "upstream")
+
+    let parentRow = try client.enqueue(
+      request: try client.plan(prompt: "parent task"), requestID: "q-parent")
+    let parentID = try XCTUnwrap(parentRow["job_id"] as? String)
+    try db.exec(
+      "UPDATE jobs SET state='done', conversation='sidebar.conversation.c_p1', answer='ok' WHERE id=?",
+      [.text(parentID)])
+    let fuRow = try client.followup(jobID: parentID, prompt: "follow up", requestID: "q-fu-1")
+    let fuID = try XCTUnwrap(fuRow["job_id"] as? String)
+    try db.finish(fuID, "error", error: q5?.errorString, onlyFromStates: ["queued"])
+    let fuFailed = try db.getJob(fuID)
+    XCTAssertEqual(fuFailed.state, "error")
+    XCTAssertNil(fuFailed.parent)
+    XCTAssertEqual(fuFailed.error, q5?.errorString)
+    // Because parent was released on queued fast-fail, retrying followup succeeds after reset.
+    let fuRetry = try client.followup(jobID: parentID, prompt: "follow up retry", requestID: "q-fu-2")
+    XCTAssertNotNil(fuRetry["job_id"] as? String)
   }
 }

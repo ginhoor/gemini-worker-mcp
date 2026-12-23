@@ -515,7 +515,7 @@ final class QueueStore {
     var sql = """
       UPDATE jobs SET state=?, changed=?, answer=?, error=?,
       actual_model=COALESCE(?, actual_model), incomplete=?, parent=CASE
-      WHEN (state='starting' AND ? IN ('error','canceled')) OR ?='canceled' THEN NULL ELSE parent END
+      WHEN (state IN ('queued','starting') AND ? IN ('error','canceled')) OR ?='canceled' THEN NULL ELSE parent END
       WHERE id=?
       """
     var values: [SQLValue] = [
