@@ -109,11 +109,12 @@ private func runLightweightSelfCheck() throws {
   let listResp = server.handleRequest(id: 1, method: "tools/list", params: [:])
   let tools = (listResp["result"] as? [String: Any])?["tools"] as? [[String: Any]] ?? []
   try require(
-    tools.count == 13
+    tools.count == 14
       && tools.contains { $0["name"] as? String == "generate_image" }
+      && tools.contains { $0["name"] as? String == "generate_video" }
       && tools.contains { $0["name"] as? String == "answer_question" }
       && tools.contains { $0["name"] as? String == "worker_ui_action" },
-    "expected_13_mcp_tools_including_generate_image_answer_question_and_worker_ui_action")
+    "expected_14_mcp_tools_including_generate_image_generate_video_answer_question_and_worker_ui_action")
   let resResp = server.handleRequest(id: 2, method: "resources/list", params: [:])
   let resources = (resResp["result"] as? [String: Any])?["resources"] as? [[String: Any]] ?? []
   try require(

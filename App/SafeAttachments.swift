@@ -15,9 +15,9 @@ struct ValidatedAttachment: Equatable {
 }
 
 enum SafeAttachmentReader {
-  static let maxAttachments = 4
+  static let maxAttachments = 5
   static let maxSingleBytes = 20 * 1024 * 1024
-  static let maxTotalBytes = 32 * 1024 * 1024
+  static let maxTotalBytes = 40 * 1024 * 1024
 
   private static let protectedBasenames: Set<String> = [
     ".npmrc",

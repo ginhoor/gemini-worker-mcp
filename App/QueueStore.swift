@@ -88,6 +88,7 @@ struct JobRow {
   let conversation: String?
   let answer: String?
   let imageManifest: String?
+  let videoManifest: String?
   let error: String?
   let parent: String?
   let restored: Bool
@@ -157,13 +158,14 @@ final class QueueStore {
       CREATE TABLE IF NOT EXISTS jobs (
         id TEXT PRIMARY KEY, created REAL, changed REAL, state TEXT, request TEXT,
         conversation TEXT, answer TEXT, error TEXT, parent TEXT UNIQUE, restored INTEGER,
-        dedup TEXT UNIQUE, image_manifest TEXT, actual_model TEXT, incomplete INTEGER)
+        dedup TEXT UNIQUE, image_manifest TEXT, video_manifest TEXT, actual_model TEXT, incomplete INTEGER)
       """)
     // Older CLI/daemon processes may still share this queue during a rolling upgrade.
     let jobColumns = Set(
       try query("PRAGMA table_info(jobs)").compactMap { $0["name"] as? String })
     for (col, typeName) in [
       ("image_manifest", "TEXT"),
+      ("video_manifest", "TEXT"),
       ("actual_model", "TEXT"),
       ("incomplete", "INTEGER"),
     ] where !jobColumns.contains(col) {
@@ -326,6 +328,7 @@ final class QueueStore {
       conversation: raw["conversation"] as? String,
       answer: raw["answer"] as? String,
       imageManifest: raw["image_manifest"] as? String,
+      videoManifest: raw["video_manifest"] as? String,
       error: raw["error"] as? String,
       parent: raw["parent"] as? String,
       restored: Self.intValue(raw["restored"]) != 0,
@@ -473,9 +476,15 @@ final class QueueStore {
   }
 
   func finishReply(
-    _ id: String, _ reply: CollectedReply, exportTo: String? = nil, from states: [String]
+    _ id: String,
+    _ reply: CollectedReply,
+    exportTo: String? = nil,
+    videoExportTo: String? = nil,
+    from states: [String]
   ) throws {
-    if reply.images.isEmpty && reply.imageError == nil {
+    let hasImagePayload = !reply.images.isEmpty || reply.imageError != nil
+    let hasVideoPayload = !reply.videos.isEmpty || reply.videoError != nil
+    if !hasImagePayload && !hasVideoPayload {
       try finish(
         id, "done", answer: reply.text, actualModel: reply.actualModel, incomplete: false,
         onlyFromStates: states)
@@ -487,11 +496,21 @@ final class QueueStore {
     defer { if !committed { try? exec("ROLLBACK") } }
     let job = try getJob(id)
     guard states.contains(job.state) else { return }
-    let store = ReplyImageStore(dataDir: url.deletingLastPathComponent(), jobID: id)
-    let previous = try ImageManifest.decode(job.imageManifest)
-    let manifest = store.save(reply, previous: previous, exportTo: exportTo)
-    let json = String(decoding: try JSONEncoder().encode(manifest), as: UTF8.self)
-    try exec("UPDATE jobs SET image_manifest=? WHERE id=?", [.text(json), .text(id)])
+    let dataDir = url.deletingLastPathComponent()
+    if hasImagePayload {
+      let store = ReplyImageStore(dataDir: dataDir, jobID: id)
+      let previous = try ImageManifest.decode(job.imageManifest)
+      let manifest = store.save(reply, previous: previous, exportTo: exportTo)
+      let json = String(decoding: try JSONEncoder().encode(manifest), as: UTF8.self)
+      try exec("UPDATE jobs SET image_manifest=? WHERE id=?", [.text(json), .text(id)])
+    }
+    if hasVideoPayload {
+      let store = ReplyVideoStore(dataDir: dataDir, jobID: id)
+      let previous = try VideoManifest.decode(job.videoManifest)
+      let manifest = store.save(reply, previous: previous, exportTo: videoExportTo)
+      let json = String(decoding: try JSONEncoder().encode(manifest), as: UTF8.self)
+      try exec("UPDATE jobs SET video_manifest=? WHERE id=?", [.text(json), .text(id)])
+    }
     try finish(
       id, "done", answer: reply.text, actualModel: reply.actualModel, incomplete: false,
       onlyFromStates: states)
@@ -586,13 +605,18 @@ final class QueueStore {
     let totalBefore = Self.intValue(try query("SELECT COUNT(*) AS c FROM jobs").first?["c"])
     let terminalRows = try query(
       """
-      SELECT id, image_manifest IS NOT NULL AS has_images, COALESCE(changed, created, 0) AS ts FROM jobs
+      SELECT id,
+        image_manifest IS NOT NULL AS has_images,
+        video_manifest IS NOT NULL AS has_videos,
+        COALESCE(changed, created, 0) AS ts
+      FROM jobs
       WHERE state IN ('done','error','canceled')
       ORDER BY COALESCE(changed, created, 0) DESC, rowid DESC
       """)
 
     var jobIDsToDelete: [String] = []
     var imageJobs = Set<String>()
+    var videoJobs = Set<String>()
     var maintIDsToDelete: [String] = []
     var recoveryIDsToDelete: [String] = []
 
@@ -618,6 +642,7 @@ final class QueueStore {
         if expiredByAge || exceededByCount {
           jobIDsToDelete.append(id)
           if Self.intValue(row["has_images"]) != 0 { imageJobs.insert(id) }
+          if Self.intValue(row["has_videos"]) != 0 { videoJobs.insert(id) }
         } else {
           keptJobs += 1
         }
@@ -688,6 +713,7 @@ final class QueueStore {
       let fm = FileManager.default
       for id in jobIDsToDelete {
         if imageJobs.contains(id) { ReplyImageStore(dataDir: dataDir, jobID: id).removeCache() }
+        if videoJobs.contains(id) { ReplyVideoStore(dataDir: dataDir, jobID: id).removeCache() }
         let cancelPath = dataDir.appendingPathComponent(id + ".cancel").path
         if fm.fileExists(atPath: cancelPath) {
           try? fm.removeItem(atPath: cancelPath)

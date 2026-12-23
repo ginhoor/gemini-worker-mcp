@@ -77,6 +77,11 @@ struct Request: Decodable {
   var cancelFile: String?
   var expectImage: Bool?
   var imageOutputDirectory: String?
+  var expectVideo: Bool?
+  var videoDuration: Int?
+  var videoAspectRatio: String?
+  var videoFormat: String?
+  var videoOutputDirectory: String?
   var attachments: [String]?
 }
 func checkAX() throws -> AX {
@@ -483,12 +488,20 @@ struct Screen {
       }
     }
 
-    let resolvedCurrent = try need(
-      resolveSidebarSelection(
-        newChatSelected: newChatSelected,
-        selectedRowIDs: selectedRowIDs,
-        visibleSelectedIDs: visibleSelectedIDs
-      ), "ambiguous_selection")
+    let resolvedCurrent: String
+    if let resolved = resolveSidebarSelection(
+      newChatSelected: newChatSelected,
+      selectedRowIDs: selectedRowIDs,
+      visibleSelectedIDs: visibleSelectedIDs
+    ) {
+      resolvedCurrent = resolved
+    } else if !newChatSelected && selectedRowIDs.isEmpty && visibleSelectedIDs.isEmpty
+      && hasActiveMediaToolComposer(in: right)
+    {
+      resolvedCurrent = "new"
+    } else {
+      throw Problem("ambiguous_selection")
+    }
 
     // Check for an interactive multiple-choice question overlay BEFORE resolving the composer,
     // so a conversation asking a clarifying question never triggers `composer_not_ready` or blocks other jobs.
@@ -1139,11 +1152,137 @@ func folderButton(_ s: Screen) -> AX? {
 func isRemoveSelectionLabel(_ label: String) -> Bool {
   ["移除", "Remove", "移除此选择", "移除此選擇", "Remove selection", "削除", "제거"].contains(label)
 }
+func isRemoveToolLabel(_ label: String) -> Bool {
+  ["移除工具", "Remove tool", "ツールを削除", "도구 제거"].contains(label)
+}
+func isAttachmentPreviewLabel(_ label: String) -> Bool {
+  ["预览附件", "預覽附件", "Preview attachment", "Attachment preview", "添付ファイルをプレビュー", "첨부 파일 미리보기"]
+    .contains(label)
+}
+func isAttachPlusButtonLabel(_ label: String) -> Bool {
+  ["附加", "Attach", "添加", "Add", "追加", "추가"].contains(label)
+}
+private let videoDurationButtonLabels: Set<String> = [
+  "视频时长", "影片長度", "影片時長", "Video duration", "Duration", "動画の長さ", "동영상 길이",
+]
+private let videoAspectButtonLabels: Set<String> = [
+  "视频宽高比", "影片長寬比", "影片寬高比", "Video aspect ratio", "Aspect ratio", "動画のアスペクト比", "동영상 가로세로 비율",
+]
+private let videoFormatButtonLabels: Set<String> = [
+  "视频格式", "影片格式", "Video format", "Format", "動画形式", "동영상 형식",
+]
+private let createVideoMenuItemLabels: Set<String> = [
+  "生成视频", "生成影片", "創作影片", "创作视频", "Create video", "Generate video", "Video", "動画を作成", "동영상 만들기",
+]
+
+func hasActiveMediaToolComposer(in pane: AX) -> Bool {
+  for node in pane.walk(5, limit: 120) where node.role == "AXButton" {
+    let lbl = node.label
+    if isRemoveToolLabel(lbl) || videoDurationButtonLabels.contains(lbl)
+      || videoAspectButtonLabels.contains(lbl) || videoFormatButtonLabels.contains(lbl)
+    {
+      return true
+    }
+  }
+  return false
+}
+
+private func hasRemoveAttachmentAction(_ button: AX) -> Bool {
+  var actionsRef: CFArray?
+  AXUIElementCopyActionNames(button, &actionsRef)
+  let actions = (actionsRef as? [String]) ?? []
+  return actions.contains {
+    $0.contains("移除附件") || $0.lowercased().contains("remove attachment")
+  }
+}
+
+private func nonConversationComposerContainers(in s: Screen) -> [AX] {
+  var containers: [AX] = []
+  func appendUnique(_ el: AX) {
+    if !containers.contains(where: { CFEqual($0, el) }) {
+      containers.append(el)
+    }
+  }
+  for ctrl in s.controls { appendUnique(ctrl) }
+  for child in s.pane.children { appendUnique(child) }
+  return containers
+}
+
+func attachmentPreviewButtons(in s: Screen) -> [AX] {
+  var result: [AX] = []
+  func appendUnique(_ el: AX) {
+    if !result.contains(where: { CFEqual($0, el) }) {
+      result.append(el)
+    }
+  }
+  for ctrl in nonConversationComposerContainers(in: s) {
+    if ctrl.role == "AXButton" && (isAttachmentPreviewLabel(ctrl.label) || hasRemoveAttachmentAction(ctrl)) {
+      appendUnique(ctrl)
+    } else if ctrl.role == "AXScrollArea" || ctrl.role == "AXGroup" {
+      let kids = ctrl.children
+      if kids.contains(where: {
+        $0.role == "AXTextArea" || $0.role == "AXOutline" || $0.role == "AXRow"
+          || $0.id.hasPrefix("media_gen_template_")
+      }) {
+        continue
+      }
+      // Skip the large conversation list wrapper AXScrollArea -> AXGroup -> AXRow
+      if kids.count == 1 && kids[0].role == "AXGroup"
+        && kids[0].children.contains(where: { $0.role == "AXRow" || $0.id.hasPrefix("media_gen_template_") })
+      {
+        continue
+      }
+      for sub in ctrl.walk(4, limit: 60)
+      where sub.role == "AXButton" && (isAttachmentPreviewLabel(sub.label) || hasRemoveAttachmentAction(sub)) {
+        appendUnique(sub)
+      }
+    }
+  }
+  return result
+}
+
+func hasUploadingAttachment(in s: Screen) -> Bool {
+  for ctrl in nonConversationComposerContainers(in: s) where ctrl.role == "AXScrollArea" || ctrl.role == "AXGroup" {
+    let kids = ctrl.children
+    if kids.contains(where: {
+      $0.role == "AXTextArea" || $0.role == "AXOutline" || $0.role == "AXRow"
+        || $0.id.hasPrefix("media_gen_template_")
+    }) {
+      continue
+    }
+    if kids.count == 1 && kids[0].role == "AXGroup"
+      && kids[0].children.contains(where: { $0.role == "AXRow" || $0.id.hasPrefix("media_gen_template_") })
+    {
+      continue
+    }
+    if ctrl.walk(4, limit: 60).contains(where: { $0.role == "AXBusyIndicator" }) {
+      return true
+    }
+  }
+  return false
+}
+
+@discardableResult
+func removeAttachmentPreviewButton(_ button: AX) -> Bool {
+  var actionsRef: CFArray?
+  AXUIElementCopyActionNames(button, &actionsRef)
+  let actions = (actionsRef as? [String]) ?? []
+  if let rmAct = actions.first(where: {
+    $0.contains("移除附件") || $0.contains("移除") || $0.lowercased().contains("remove")
+  }) {
+    return AXUIElementPerformAction(button, rmAct as CFString) == .success
+  }
+  return false
+}
+
 func removeSelectionCount(_ s: Screen) -> Int {
   s.controls.filter { isRemoveSelectionLabel($0.label) }.count
 }
+func totalAttachmentChipCount(_ s: Screen) -> Int {
+  removeSelectionCount(s) + attachmentPreviewButtons(in: s).count
+}
 func containsSelection(_ s: Screen) -> Bool {
-  removeSelectionCount(s) > 0
+  totalAttachmentChipCount(s) > 0
 }
 private func findEditPasteMenuItem(_ app: AX) -> AX? {
   guard let menuBar = asAXElement(ax(app, kAXMenuBarAttribute)) else { return nil }
@@ -1168,7 +1307,7 @@ private func findEditPasteMenuItem(_ app: AX) -> AX? {
   return nil
 }
 /// Safely attach validated local images/PDFs to Gemini's composer via Accessibility Edit -> Paste,
-/// preserving and restoring the user's NSPasteboard snapshot afterwards.
+/// waiting for upload completion (`AXBusyIndicator` cleared) and restoring the user's NSPasteboard snapshot.
 func attachLocalFiles(_ app: AX, _ s: Screen, paths: [String]) throws {
   guard !paths.isEmpty else { return }
   let validated = try SafeAttachmentReader.readAttachments(paths: paths)
@@ -1183,10 +1322,7 @@ func attachLocalFiles(_ app: AX, _ s: Screen, paths: [String]) throws {
   for item in validated {
     let liveBefore = try Screen(app)
     let box = try liveBefore.requireBox()
-    let beforeCount = removeSelectionCount(liveBefore)
-    _ = AXUIElementSetAttributeValue(box, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-    nap(0.12)
-    let pasteItem = try need(findEditPasteMenuItem(app), "paste_menu_unavailable")
+    let beforeCount = totalAttachmentChipCount(liveBefore)
     let countAfterWrite: Int = onMain {
       pb.clearContents()
       let fileURL = NSURL(fileURLWithPath: item.path)
@@ -1198,13 +1334,254 @@ func attachLocalFiles(_ app: AX, _ s: Screen, paths: [String]) throws {
       return pb.changeCount
     }
     expectedChangeCount = countAfterWrite
+    nap(0.15)
+    _ = AXUIElementSetAttributeValue(box, kAXFocusedAttribute as CFString, kCFBooleanTrue)
     nap(0.12)
-    pasteItem.press(0.6)
-    let _: Bool = try until(4.5, "attachment_paste_failed") {
-      guard let after = try? Screen(app), after.current == liveBefore.current else { return nil }
-      return removeSelectionCount(after) > beforeCount ? true : nil
+    if (ax(box, kAXFocusedAttribute) as? Bool) != true {
+      box.press(0.4)
+      nap(0.12)
+      _ = AXUIElementSetAttributeValue(box, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+      nap(0.12)
+    }
+    var pasteItem = try need(findEditPasteMenuItem(app), "paste_menu_unavailable")
+    let pasteEnabledInitial = (ax(pasteItem, kAXEnabledAttribute) as? Bool) ?? true
+    if !pasteEnabledInitial {
+      box.press(0.4)
+      nap(0.15)
+      _ = AXUIElementSetAttributeValue(box, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+      nap(0.15)
+      if let refreshed = findEditPasteMenuItem(app) {
+        pasteItem = refreshed
+      }
+    }
+    pasteItem.press(0.8)
+    var attached = false
+    for attempt in 0...1 {
+      let waitSecs = attempt == 0 ? 4.5 : 8.0
+      let ok: Bool =
+        (try? until(waitSecs, "attachment_paste_retry") {
+          guard let after = try? Screen(app), after.current == liveBefore.current else { return nil }
+          return (totalAttachmentChipCount(after) > beforeCount && !hasUploadingAttachment(in: after))
+            ? true : nil
+        }) ?? false
+      if ok {
+        attached = true
+        break
+      }
+      if attempt == 0 {
+        // Retry once after explicitly pressing box + refreshing Edit -> Paste (if not mid-upload).
+        if let mid = try? Screen(app), hasUploadingAttachment(in: mid) {
+          continue
+        }
+        box.press(0.4)
+        nap(0.15)
+        _ = AXUIElementSetAttributeValue(box, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        nap(0.15)
+        if let refreshed = findEditPasteMenuItem(app) {
+          pasteItem = refreshed
+        }
+        pasteItem.press(0.8)
+      }
+    }
+    if !attached {
+      let after = try? Screen(app)
+      let afterCount = after.map(totalAttachmentChipCount) ?? -1
+      let uploading = after.map(hasUploadingAttachment) ?? false
+      let pasteEnAfter = (ax(pasteItem, kAXEnabledAttribute) as? Bool) ?? false
+      let boxFocused = (ax(box, kAXFocusedAttribute) as? Bool) ?? false
+      let labels = (after?.controls ?? []).map { "\($0.role):\($0.label)" }.prefix(14).joined(separator: ",")
+      log(
+        "attachLocalFiles timeout: before=\(beforeCount) after=\(afterCount) uploading=\(uploading) pasteEnabled=\(pasteEnabledInitial)/\(pasteEnAfter) boxFocused=\(boxFocused) controls=[\(labels)]"
+      )
+      throw Problem("attachment_paste_failed")
     }
     nap(0.15)
+  }
+}
+
+func matchesVideoDurationMenuItem(_ title: String, seconds: Int) -> Bool {
+  let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  return trimmed.contains("\(seconds) 秒") || trimmed.contains("\(seconds)秒")
+    || trimmed.contains("\(seconds)s") || trimmed.contains("\(seconds) sec")
+    || trimmed == "\(seconds)"
+}
+
+func matchesVideoAspectMenuItem(_ title: String, aspectRatio: String) -> Bool {
+  let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  if aspectRatio == "9:16" {
+    return trimmed.contains("9:16") || trimmed.contains("纵向") || trimmed.contains("直向")
+      || trimmed.contains("portrait") || trimmed.contains("vertical") || trimmed.contains("縦")
+      || trimmed.contains("세로")
+  }
+  return trimmed.contains("16:9") || trimmed.contains("横向") || trimmed.contains("橫向")
+    || trimmed.contains("landscape") || trimmed.contains("horizontal") || trimmed.contains("横")
+    || trimmed.contains("가로")
+}
+
+func matchesVideoFormatMenuItem(_ title: String, format: String) -> Bool {
+  let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+  if format == "gif" {
+    return trimmed == "gif" || trimmed.contains("gif")
+  }
+  return trimmed == "视频" || trimmed == "影片" || trimmed == "video" || trimmed == "動画"
+    || trimmed == "동영상" || trimmed.contains("mp4")
+}
+
+private func findOpenAXMenus(app: AX, window: AX) -> [AX] {
+  var out: [AX] = []
+  for node in window.walk(8, limit: 400) where node.role == "AXMenu" {
+    out.append(node)
+  }
+  if let appChildren = ax(app, kAXChildrenAttribute) as? [AX] {
+    for child in appChildren where child.role == "AXMenu" {
+      if !out.contains(where: { CFEqual($0, child) }) {
+        out.append(child)
+      }
+    }
+  }
+  return out
+}
+
+private func cancelAllOpenAXMenus(app: AX, window: AX) {
+  for menu in findOpenAXMenus(app: app, window: window) {
+    _ = AXUIElementPerformAction(menu, kAXCancelAction as CFString)
+  }
+}
+
+private func removeMediaToolIfPresent(_ app: AX) {
+  guard let live = try? Screen(app),
+    let rmTool = live.controls.first(where: { $0.role == "AXButton" && isRemoveToolLabel($0.label) })
+  else { return }
+  rmTool.press(0.5)
+  _ = try? until(2.5, "tool_remove_timeout") {
+    guard let cur = try? Screen(app) else { return nil as Bool? }
+    return cur.controls.contains(where: { $0.role == "AXButton" && isRemoveToolLabel($0.label) })
+      ? nil : true
+  }
+}
+
+private func pickComposerDropdownOption(
+  app: AX,
+  buttonLabels: Set<String>,
+  alreadySelected: (String) -> Bool,
+  itemMatches: (String) -> Bool,
+  missingButtonError: String,
+  missingOptionError: String,
+  optionalIfMissingButton: Bool = false
+) throws {
+  let live = try Screen(app)
+  guard
+    let btn = live.controls.first(where: { $0.role == "AXButton" && buttonLabels.contains($0.label) })
+  else {
+    if optionalIfMissingButton { return }
+    throw Problem(missingButtonError)
+  }
+  let currentVal = (ax(btn, kAXValueAttribute) as? String ?? "")
+    .trimmingCharacters(in: .whitespacesAndNewlines)
+  if !currentVal.isEmpty && alreadySelected(currentVal) {
+    return
+  }
+  cancelAllOpenAXMenus(app: app, window: live.window)
+  btn.press(0.5)
+  let menu: AX = try until(3.0, "\(missingOptionError)_menu") {
+    let menus = findOpenAXMenus(app: app, window: live.window)
+    return menus.first(where: { m in
+      m.children.contains(where: { $0.role == "AXMenuItem" })
+    })
+  }
+  let items = menu.children.filter {
+    $0.role == "AXMenuItem" && (ax($0, kAXEnabledAttribute) as? Bool ?? true)
+  }
+  guard
+    let chosen = items.first(where: {
+      let title = (ax($0, kAXTitleAttribute) as? String ?? $0.label)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      return !title.isEmpty && itemMatches(title)
+    })
+  else {
+    _ = AXUIElementPerformAction(menu, kAXCancelAction as CFString)
+    throw Problem(missingOptionError)
+  }
+  chosen.press(0.8)
+  nap(0.25)
+  cancelAllOpenAXMenus(app: app, window: live.window)
+}
+
+/// Activates Gemini's native Video creation tool (`+ 附加 -> 生成视频`) and applies
+/// native duration (`10`/`15`), aspect ratio (`16:9`/`9:16`), and format (`video`/`gif`) controls.
+func configureVideoComposer(
+  _ app: AX, duration: Int?, aspectRatio: String?, format: String?
+) throws {
+  var live = try Screen(app)
+  if !hasActiveMediaToolComposer(in: live.pane) {
+    guard
+      let attachBtn = live.controls.first(where: {
+        $0.role == "AXButton" && isAttachPlusButtonLabel($0.label)
+      })
+    else {
+      throw Problem("video_tool_button_missing")
+    }
+    cancelAllOpenAXMenus(app: app, window: live.window)
+    attachBtn.press(0.5)
+    let menu: AX = try until(3.0, "video_tool_menu_missing") {
+      findOpenAXMenus(app: app, window: live.window).first(where: { m in
+        m.children.contains(where: { $0.role == "AXMenuItem" })
+      })
+    }
+    guard
+      let videoItem = menu.children.first(where: { item in
+        item.role == "AXMenuItem"
+          && createVideoMenuItemLabels.contains(
+            (ax(item, kAXTitleAttribute) as? String ?? item.label)
+              .trimmingCharacters(in: .whitespacesAndNewlines))
+      })
+    else {
+      _ = AXUIElementPerformAction(menu, kAXCancelAction as CFString)
+      throw Problem("video_tool_unavailable")
+    }
+    videoItem.press(0.8)
+    live = try until(4.0, "video_tool_not_activated") {
+      guard let after = try? Screen(app), hasActiveMediaToolComposer(in: after.pane) else {
+        return nil
+      }
+      return after
+    }
+  }
+
+  let effectiveFormat = format ?? "video"
+  try pickComposerDropdownOption(
+    app: app,
+    buttonLabels: videoFormatButtonLabels,
+    alreadySelected: { val in
+      effectiveFormat == "gif" ? val.lowercased().contains("gif") : false
+    },
+    itemMatches: { matchesVideoFormatMenuItem($0, format: effectiveFormat) },
+    missingButtonError: "video_format_button_missing",
+    missingOptionError: "video_format_unavailable",
+    optionalIfMissingButton: effectiveFormat == "video"
+  )
+
+  if effectiveFormat != "gif", let dur = duration {
+    try pickComposerDropdownOption(
+      app: app,
+      buttonLabels: videoDurationButtonLabels,
+      alreadySelected: { matchesVideoDurationMenuItem($0, seconds: dur) },
+      itemMatches: { matchesVideoDurationMenuItem($0, seconds: dur) },
+      missingButtonError: "video_duration_button_missing",
+      missingOptionError: "video_duration_unavailable"
+    )
+  }
+
+  if let ratio = aspectRatio {
+    try pickComposerDropdownOption(
+      app: app,
+      buttonLabels: videoAspectButtonLabels,
+      alreadySelected: { matchesVideoAspectMenuItem($0, aspectRatio: ratio) },
+      itemMatches: { matchesVideoAspectMenuItem($0, aspectRatio: ratio) },
+      missingButtonError: "video_aspect_button_missing",
+      missingOptionError: "video_aspect_unavailable",
+      optionalIfMissingButton: effectiveFormat == "gif"
+    )
   }
 }
 func connectedFolderPath(_ item: String) -> String? {
@@ -1292,10 +1669,20 @@ func select(_ app: AX, _ target: String, from s: Screen, leavingRunning: Bool = 
     if target == "new" && containsSelection(s) {
       try s.idle(leavingRunning: leavingRunning)
       try require(canDrive(app), "user_interacting")
-      guard let remove = s.controls.first(where: { isRemoveSelectionLabel($0.label) }) else {
-        throw Problem("attachment_remove_unavailable")
+      for _ in 0..<8 {
+        guard let live = try? Screen(app), live.current == "new", containsSelection(live) else {
+          break
+        }
+        if let preview = attachmentPreviewButtons(in: live).first {
+          _ = removeAttachmentPreviewButton(preview)
+          nap(0.2)
+        } else if let remove = live.controls.first(where: { isRemoveSelectionLabel($0.label) }) {
+          remove.press(0.35)
+          nap(0.2)
+        } else {
+          throw Problem("attachment_remove_unavailable")
+        }
       }
-      remove.press(0.35)
       return try until(4, "attachment_remove_failed") {
         guard let clean = try? Screen(app), clean.current == "new", !containsSelection(clean)
         else { return nil }
@@ -1515,10 +1902,14 @@ private func findCompletedAnswerRow(_ s: Screen, _ prompt: String, allowFollowin
       throw Problem("gemini_session_ended")
     }
   }
+  if GeminiVideoCapture.hasLoadingCard(in: Array(tail.joined())) {
+    return nil
+  }
   guard s.button("stop_button") == nil,
     let row = tail.last(where: { nodes in
       nodes.contains(where: { isResponseCopyButton(id: $0.id, label: $0.label) })
         || !GeminiImageCapture.cards(in: nodes).isEmpty
+        || !GeminiVideoCapture.cards(in: nodes).isEmpty
     })
   else { return nil }
   return row
@@ -1530,7 +1921,9 @@ func answer(_ s: Screen, _ prompt: String, allowFollowingTurns: Bool = false) th
     return nil
   }
   let answerNodes = row.map(makeAnswerNode)
-  if !GeminiImageCapture.cards(in: row).isEmpty { return extractAnswerText(from: answerNodes) ?? "" }
+  if !GeminiImageCapture.cards(in: row).isEmpty || !GeminiVideoCapture.cards(in: row).isEmpty {
+    return extractAnswerText(from: answerNodes) ?? ""
+  }
   guard let value = extractAnswerText(from: answerNodes) else {
     throw Problem("response_not_text")
   }
@@ -1569,19 +1962,20 @@ private func copyResponseViaButton(_ copyButton: AX) -> String? {
   return nil
 }
 
-// Collect Markdown and images independently. A completed image-only turn is valid.
+// Collect Markdown, images, and videos independently. Media-only turns are valid.
 func collectAnswer(_ app: AX, _ s: Screen, _ prompt: String, allowFollowingTurns: Bool = false)
   throws -> CollectedReply?
 {
   guard let row = try findCompletedAnswerRow(s, prompt, allowFollowingTurns: allowFollowingTurns),
     let root = row.first else { return nil }
-  let cards = GeminiImageCapture.cards(in: row)
+  let imageCards = GeminiImageCapture.cards(in: row)
+  let videoCards = GeminiVideoCapture.cards(in: row)
   let copy = row.last(where: { isResponseCopyButton(id: $0.id, label: $0.label) })
   func fallbackText() -> String? {
     let nodes = row.map(makeAnswerNode)
     return extractAnswerText(from: nodes)
   }
-  if cards.isEmpty {
+  if imageCards.isEmpty && videoCards.isEmpty {
     guard let text = copy.flatMap(copyResponseViaButton) ?? fallbackText() else {
       throw Problem("response_not_text")
     }
@@ -1593,10 +1987,17 @@ func collectAnswer(_ app: AX, _ s: Screen, _ prompt: String, allowFollowingTurns
   var reply = CollectedReply(text: copied ?? fallback)
   reply.text = reply.text.replacingOccurrences(of: "\u{fffc}", with: "")
     .trimmingCharacters(in: .whitespacesAndNewlines)
-  GeminiImageCapture.collect(cards, root: root, into: &reply) {
+  let stillCurrent: () -> Bool = {
     guard let live = try? Screen(app), live.current == s.current, live.button("stop_button") == nil
     else { return false }
     return live.rows.contains { CFEqual($0, root) }
+  }
+  if !imageCards.isEmpty {
+    GeminiImageCapture.collect(imageCards, root: root, into: &reply, stillCurrent: stillCurrent)
+  }
+  if !videoCards.isEmpty {
+    GeminiVideoCapture.collect(
+      videoCards, app: app, window: s.window, root: root, into: &reply, stillCurrent: stillCurrent)
   }
   return reply
 }
@@ -1687,7 +2088,11 @@ func dispatchTurn(
   let existing: Set<String> = dest == "new" ? s.visibleConversationIDs() : []
   if dest == "new" {
     try require(!containsSelection(s), "existing_attachment")
-    if s.mode != mode {
+    if r.expectVideo != true {
+      removeMediaToolIfPresent(app)
+      s = try Screen(app)
+    }
+    if s.mode != mode && !(r.expectVideo == true && hasActiveMediaToolComposer(in: s.pane)) {
       let id = mode == "chat" ? "chat-input-mode-ask" : "chat-input-mode-assign"
       try need(
         s.button("chat-input-mode-toggle")?.children.first { $0.id == id }, "mode_not_available"
@@ -1703,6 +2108,11 @@ func dispatchTurn(
     s = try ensureIdleScreen(app, s, recentWorkerPrompts: recentWorkerPrompts)
     try require(!containsSelection(s), "existing_attachment")
     try selectModel(app, s, model, r.thinking, extraModels: extraModels)
+    if r.expectVideo == true {
+      try configureVideoComposer(
+        app, duration: r.videoDuration, aspectRatio: r.videoAspectRatio, format: r.videoFormat)
+      s = try Screen(app)
+    }
     if let folder = r.folder {
       let live = try Screen(app)
       try require(
@@ -1730,7 +2140,10 @@ func dispatchTurn(
     pastedAttachments = true
   }
   func validate(_ screen: Screen) throws {
-    try require(screen.current == dest && (dest != "new" || screen.mode == mode), "context_changed")
+    let modeMatches =
+      dest != "new" || screen.mode == mode
+      || (r.expectVideo == true && hasActiveMediaToolComposer(in: screen.pane))
+    try require(screen.current == dest && modeMatches, "context_changed")
     let currentLabel = screen.selector?.label ?? ""
     let currentModel = modelName(currentLabel, extraModels: extraModels)
     try require(
@@ -1742,22 +2155,36 @@ func dispatchTurn(
     }
     if !attachments.isEmpty {
       let minChips = (r.folder != nil ? 1 : 0) + attachments.count
-      try require(removeSelectionCount(screen) >= minChips, "attachment_missing")
+      try require(totalAttachmentChipCount(screen) >= minChips, "attachment_missing")
     }
     try require(!canceled(r), "canceled_before_send")
   }
   s = try Screen(app)
-  s = try ensureIdleScreen(app, s, recentWorkerPrompts: recentWorkerPrompts)
+  if !pastedAttachments {
+    s = try ensureIdleScreen(app, s, recentWorkerPrompts: recentWorkerPrompts)
+  } else {
+    // Pasted attachments cause Gemini to show send_button even before prompt text is entered.
+    try require(s.boxText.isEmpty && s.button("stop_button") == nil, "busy_or_draft")
+  }
   let activeBox = try s.requireBox()
   try validate(s)
   let before = s.rows.count
   var wrotePrompt = false
   var didPressSend = false
   defer {
-    if (wrotePrompt || pastedAttachments) && !didPressSend {
-      clearExactWorkerDraft(
-        app, expectedPrompt: prompt,
-        removeAttachment: pastedAttachments || (dest == "new" && r.folder != nil))
+    if !didPressSend {
+      if wrotePrompt {
+        clearExactWorkerDraft(
+          app, expectedPrompt: prompt,
+          removeAttachment: pastedAttachments || (dest == "new" && r.folder != nil))
+      } else if pastedAttachments {
+        for _ in 0..<attachments.count {
+          guard let cur = try? Screen(app), let preview = attachmentPreviewButtons(in: cur).first
+          else { break }
+          _ = removeAttachmentPreviewButton(preview)
+          nap(0.2)
+        }
+      }
     }
   }
   try require(
@@ -2851,10 +3278,19 @@ func clearExactWorkerDraft(
       return true
     }) ?? false
   guard cleared else { return false }
-  if removeAttachment, let cur = try? Screen(app), containsSelection(cur),
-    let remove = cur.controls.first(where: { isRemoveSelectionLabel($0.label) })
-  {
-    remove.press(0.35)
+  if removeAttachment, let cur = try? Screen(app), containsSelection(cur) {
+    for _ in 0..<8 {
+      guard let liveCur = try? Screen(app), containsSelection(liveCur) else { break }
+      if let preview = attachmentPreviewButtons(in: liveCur).first {
+        _ = removeAttachmentPreviewButton(preview)
+        nap(0.2)
+      } else if let remove = liveCur.controls.first(where: { isRemoveSelectionLabel($0.label) }) {
+        remove.press(0.35)
+        nap(0.2)
+      } else {
+        break
+      }
+    }
     _ = try? until(3, "attachment_remove_failed") {
       guard let clean = try? Screen(app), !containsSelection(clean) else {
         return nil as Bool?
@@ -2950,20 +3386,24 @@ func clearComposer(_ app: AX) throws -> ClearReport {
       s = try Screen(app)
     }
   }
-  for _ in 0..<5 {
+  for _ in 0..<8 {
     guard containsSelection(s) else { break }
-    guard let remove = s.controls.first(where: { isRemoveSelectionLabel($0.label) }) else {
+    let beforeCount = totalAttachmentChipCount(s)
+    if let preview = attachmentPreviewButtons(in: s).first {
+      try require(removeAttachmentPreviewButton(preview), "attachment_remove_unavailable")
+    } else if let remove = s.controls.first(where: { isRemoveSelectionLabel($0.label) }) {
+      remove.press(0.35)
+    } else {
       throw Problem("attachment_remove_unavailable")
     }
-    let beforeCount = s.controls.filter { isRemoveSelectionLabel($0.label) }.count
-    remove.press(0.35)
     s = try until(4, "attachment_remove_failed") {
       guard let live = try? Screen(app) else { return nil }
-      let afterCount = live.controls.filter { isRemoveSelectionLabel($0.label) }.count
-      return afterCount < beforeCount ? live : nil
+      return totalAttachmentChipCount(live) < beforeCount ? live : nil
     }
     report.removedAttachments += 1
   }
+  removeMediaToolIfPresent(app)
+  s = (try? Screen(app)) ?? s
   try s.idle(leavingRunning: s.button("stop_button") != nil)
   return report
 }
@@ -4024,6 +4464,9 @@ func inspectTurn(
   }
   if r.expectImage == true && reply.images.isEmpty && reply.imageError == nil {
     reply.imageError = "image_not_found"
+  }
+  if r.expectVideo == true && reply.videos.isEmpty && reply.videoError == nil {
+    reply.videoError = "video_not_found"
   }
   return .complete(reply)
 }

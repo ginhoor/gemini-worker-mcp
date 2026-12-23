@@ -16,7 +16,9 @@
 2. 安装 `/Applications/Gemini Worker.app` 前必须核对签名并由 `scripts/install-app.sh` 校验在途任务（默认要求 `starting`/`sending`/`running` 均为 0；同证书同 Bundle ID 升级可传 `--hot-upgrade`，严格要求 `starting`/`sending` 为 0 并校验签名一致，允许 `running` 任务由新进程无缝续接）；停止旧进程仅匹配菜单栏主进程（精确 `GeminiWorker` 或 `GeminiWorker --settings`），绝不误杀 `mcp` / `watch` 子进程，禁止 `killall` 或模糊匹配。
 3. 未经用户明确确认禁止自动触发 `clear_blocker` 清空用户草稿；`unconfirmed` 任务禁止自动重发，仅允许只读 `recover_answer`。
 
-## 3. 本地验证
+## 3. 本地验证与本地发版（不使用 GitHub Actions workflow）
+
+本项目已禁用 GitHub Actions 云端 `CI` / `Release` workflow，全部验证、打包与发布均在 macOS 本机闭环执行：
 
 ```sh
 sh -n scripts/build.sh scripts/install-app.sh scripts/package-release.sh
@@ -24,4 +26,13 @@ swift test -Xswiftc -warnings-as-errors
 bash scripts/build.sh --check-only --universal
 node --test adapters/dsh/test_dsh_project.mjs
 python3 -B -m unittest discover -s tests -p 'test_worker.py' -v
+```
+
+发版（合入 `main` 且本机验证全绿后，将产物打到仓外临时目录并直传 Release）：
+
+```sh
+OUT=$(mktemp -d)
+bash scripts/package-release.sh --version "v$(cat VERSION)" --ad-hoc --universal --out "$OUT"
+git tag -a "v$(cat VERSION)" -m "v$(cat VERSION)" && git push origin "v$(cat VERSION)"
+gh release create "v$(cat VERSION)" "$OUT/Gemini-Worker-v$(cat VERSION)-macos.zip" "$OUT/SHA256SUMS.txt" --title "Gemini Worker v$(cat VERSION)" --generate-notes
 ```

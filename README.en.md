@@ -6,19 +6,18 @@
 [![Platform: macOS](https://img.shields.io/badge/platform-macOS%20only-000000?logo=apple)](https://github.com/ginhoor/gemini-worker-mcp)
 [![Protocol: MCP stdio](https://img.shields.io/badge/protocol-MCP%20stdio-2563eb)](https://modelcontextprotocol.io)
 [![License: MIT](https://img.shields.io/badge/license-MIT-16a34a)](LICENSE)
-[![CI](https://github.com/ginhoor/gemini-worker-mcp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ginhoor/gemini-worker-mcp/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/ginhoor/gemini-worker-mcp?display_name=tag&sort=semver)](https://github.com/ginhoor/gemini-worker-mcp/releases/latest)
 [![Maintenance: active](https://img.shields.io/badge/maintenance-active-2ea44f)](https://github.com/ginhoor/gemini-worker-mcp/issues)
 
 ## Project Status & Capabilities
 
-**Maintenance status: actively maintained.** The current stable release is [v3.6.2](https://github.com/ginhoor/gemini-worker-mcp/releases/tag/v3.6.2). The `main` branch runs GitHub Actions CI, and stable versions are published through [GitHub Releases](https://github.com/ginhoor/gemini-worker-mcp/releases). Bug reports and feature requests are welcome through [Issues](https://github.com/ginhoor/gemini-worker-mcp/issues), and contributions can follow [CONTRIBUTING.md](CONTRIBUTING.md).
+**Maintenance status: actively maintained.** The current stable release is [v3.7.0](https://github.com/ginhoor/gemini-worker-mcp/releases/tag/v3.7.0). Stable releases are verified, packaged as Universal 2 binaries locally on macOS, and published through [GitHub Releases](https://github.com/ginhoor/gemini-worker-mcp/releases). Bug reports and feature requests are welcome through [Issues](https://github.com/ginhoor/gemini-worker-mcp/issues), and contributions can follow [CONTRIBUTING.md](CONTRIBUTING.md).
 
 | Capability | What it provides |
 | --- | --- |
 | Official Gemini desktop bridge | Drives the official Gemini macOS desktop app through Accessibility APIs. The default stdio MCP stays local and opens no network listener. |
 | Chat, Task, and follow-up work | Dispatches Chat or Task jobs from Codex, Antigravity, Claude Code, Cursor, Windsurf, Zed, OpenCode, DSH, and other clients, then collects Markdown results and follow-ups. |
-| Image generation and retrieval | Uses `generate_image` to create images and `result_by_id` / `recover_answer` to retrieve local files, MCP previews, or full-resolution images. |
+| Image & Video generation (Omni) | Uses `generate_image` for images and `generate_video` to drive Gemini's native Omni Video tool (`10s`/`15s`, `16:9`/`9:16`, MP4/GIF, up to 5 reference images) with local MP4 capture and zero-FFmpeg 2×2 keyframe previews. |
 | Concurrent queue and background watcher | Provides multi-conversation scheduling, project-overlap protection, a SQLite WAL queue, usage checks, and zero-token `watch` events. |
 | CLI, menu-bar app, and optional remote mode | Includes the native menu-bar settings UI, CLI, 11 MCP tools, and an optional Tailscale-hardened HTTP MCP gateway. |
 
@@ -49,7 +48,7 @@ If you subscribe to **Antigravity** / **Gemini** and spend most of your coding t
 
 ## Key Features
 
-- **Single Native macOS App (Zero Python / Zero External Runtime)**: The menu-bar queue scheduler, Accessibility runner, CLI, and standard 12-tool **stdio MCP Server** (`health_check`, `submit`, `generate_image`, `followup`, `status`, `result_by_id`, `recover_answer`, `cancel_job`, `answer_question`, `clear_blocker`, `usage_limits`, `list_jobs`, complete with MCP Tool Annotations, `notifications/cancelled`, `client_action` guidance, and a built-in **SEP-1865 MCP App live side panel** at `ui://gemini-worker/panel.html`) all live inside `/Applications/Gemini Worker.app`.
+- **Single Native macOS App (Zero Python / Zero External Runtime)**: The menu-bar queue scheduler, Accessibility runner, CLI, and standard 13-tool **stdio MCP Server** (`health_check`, `submit`, `generate_image`, `generate_video`, `followup`, `status`, `result_by_id`, `recover_answer`, `cancel_job`, `answer_question`, `clear_blocker`, `usage_limits`, `list_jobs`, plus app-only `worker_ui_action`, complete with MCP Tool Annotations, `notifications/cancelled`, `client_action` guidance, and a built-in **SEP-1865 MCP App live side panel** at `ui://gemini-worker/panel.html`) all live inside `/Applications/Gemini Worker.app`.
 - **Quota-Saving `flash_lite` / `haiku` Relay Plugin & Native Hook**: Ships a strict-validated Antigravity plugin ([extensions/antigravity/](extensions/antigravity/README.md)) and Claude Code installer (`gemini-worker install-plugin`) backed by the native compiled `GeminiWorker relay-hook` (`PreInvocation` / `UserPromptSubmit`), isolating MCP polling in ~2K lightweight subagents and reusing idle `subagent_id` + `last_job_id` across turns.
 - **Optional Tailscale-Hardened Remote HTTP MCP (Off by Default)**: Run `gemini-worker mcp-http` to access your Mac's Gemini Worker securely from Linux/Windows machines over `tailscale serve` (recommended private tailnet) or `funnel`, guarded by 192-bit hidden path prefix, HMAC-SHA256 short-lived tokens (`gwt1.`, CIDR + `readonly` scope + JTI revocation), Fail2Ban, Origin isolation, session-token binding, and idle auto-shutdown. See [docs/CONTRACTS_AND_LIMITS.md](docs/CONTRACTS_AND_LIMITS.md).
 - **Bilingual i18n (`en` / `zh-Hans`) & Dynamic Custom Models**: Native UI, status hints, usage summaries, and Task `projectPrompt` context adapt automatically to English or Chinese (or follow explicit `"language": "auto" | "en" | "zh"`). Configure future or renamed Gemini models via `custom_models` in Settings or `settings.json` without rebuilding.
