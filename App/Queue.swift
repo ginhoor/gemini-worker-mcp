@@ -432,6 +432,8 @@ final class DesktopQueue {
       lastProbe = now
       info = [:]
       let app = try checkAX()
+      let focusGuard = BackgroundFocusGuard.capture()
+      defer { _ = focusGuard.restoreIfGeminiStoleFocus() }
       _ = tryAutoApproveGeminiMCPConnectSheet(in: app)
       if let maint {
         try handleMaintenance(

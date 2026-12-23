@@ -1528,6 +1528,8 @@ final class Monitor {
             if findRecentItems(in: conversation, watching: &ignored, readScripts: false).prompt != nil { return }
         }
         guard canSwitch(window), Sidebar.selectedID(in: window) == original else { return }
+        let focusGuard = BackgroundFocusGuard.capture()
+        defer { _ = focusGuard.restoreIfGeminiStoleFocus() }
         // Moderate retry backoff (15s instead of 90s) so transient switch races recover quickly.
         sidebarQueue.deferVisit(id, until: now + 15)
         // AXPress can report invalidUIElement even on a successful sidebar switch.

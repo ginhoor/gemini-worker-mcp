@@ -2,6 +2,15 @@
 
 All notable changes to **Gemini Worker MCP** are documented in this file.
 
+## [3.6.1] - 2026-12-23
+
+### Fixed
+- **Prevent background `Gemini.app` from unexpectedly jumping to the foreground (`App/Desktop.swift`, `App/Queue.swift`, `App/GeminiAX.swift`)**:
+  - Scoped `tryAutoRecoverGeminiWindowState` strictly by error reason (`windowRecoveryPlan`) and added a `0.25s` double-check before `needsFullWindow` menu activation so `ambiguous_selection` / `open_sidebar` / transient AX hiccups never trigger `Window → Gemini` menu activation.
+  - Tightened `findNewChatSidebarButton` (`isNewChatSidebarButton`) to match only explicit New Chat buttons and strictly exclude `sidebar_header_search` (`搜索`), `sidebar_toggle`, app logo, and Agent buttons so transient label reads never click Search and steal focus.
+  - Added non-intrusive `BackgroundFocusGuard` across `DesktopQueue.tick`, `Monitor.visitPendingConversation`, `tryAutoRecoverGeminiWindowState`, `readUsageLimits`, and `restartGeminiAppGracefully` to immediately restore the user's previous frontmost application if Gemini steals foreground focus or jumps above it during background automation (while strictly yielding to intentional user mouse clicks or `⌘Tab`).
+  - Increased graceful termination wait in `restartGeminiAppGracefully` from `8s` to `12s` for high-RSS restarts.
+
 ## [3.6.0] - 2026-12-22
 
 ### Added
