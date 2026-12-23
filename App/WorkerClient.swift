@@ -1533,7 +1533,8 @@ struct WorkerClient {
     pollSeconds: Double = 3.0,
     maxWait: Double = 0.0,
     idleAlert: Int = 0,
-    blockerGrace: Double = 5.0
+    blockerGrace: Double = 5.0,
+    composerBlockerGrace: Double = 600.0
   ) throws -> [String: Any] {
     let db = try openStore()
     var ordered: [String] = []
@@ -1558,6 +1559,7 @@ struct WorkerClient {
     let started = ProcessInfo.processInfo.systemUptime
     let waiter = QueueWakeupWaiter()
     var blockedSince: Double? = nil
+    var composerBlockedSince: Double? = nil
     var approvalSince: Double? = nil
     var offlineSince: Double? = nil
 
@@ -1653,6 +1655,32 @@ struct WorkerClient {
         }
       } else {
         blockedSince = nil
+        // Allow genuine user drafts/attachments to wait quietly for `composerBlockerGrace` (default 10m),
+        // then escalate once so abandoned overnight drafts never silently burn through queue_expired.
+        let composerBlocker =
+          (hasQueued || hasRunning)
+          ? blockerInfo(snap, ignorePaused: !hasQueued, ignoreComposerWait: false)
+          : [:]
+        if composerBlockerGrace > 0, !composerBlocker.isEmpty {
+          if composerBlockedSince == nil {
+            composerBlockedSince = nowMono
+          } else if nowMono - (composerBlockedSince ?? nowMono) >= composerBlockerGrace {
+            let waitedS = Int((nowMono - (composerBlockedSince ?? nowMono)).rounded())
+            var out: [String: Any] = [
+              "event": "worker_blocked",
+              "jobs": jobsView,
+              "usage_summary": usageSummary,
+              "composer_wait_elapsed_s": waitedS,
+              "client_action": "ask_user_before_clear_blocker",
+              "next_step":
+                "Gemini composer has remained occupied for \(waitedS)s. Report blocked_reason to the user so queued jobs do not expire (call clear_blocker(confirm_clear=true) ONLY after explicit user confirmation).",
+            ]
+            for (k, v) in composerBlocker { out[k] = v }
+            return out
+          }
+        } else {
+          composerBlockedSince = nil
+        }
       }
 
       let approvalJobs = jobsView.filter {

@@ -2,6 +2,15 @@
 
 All notable changes to **Gemini Worker MCP** are documented in this file.
 
+## [3.7.2] - 2026-12-24
+
+### Fixed
+- **Eliminate overnight `busy_or_draft` deadlock on Gemini's Image/Video Studio gallery tabs (`App/Desktop.swift`, `App/Queue.swift`, `App/WorkerClient.swift`)**:
+  - Excluded standalone Image/Video Studio gallery views (`media_gen_gallery_*`, `media_gen_filter_tab_*`, `media_gen_template_*`, and panes missing `tab_stop_model_selector`) from `hasActiveMediaToolComposer(in:)` so an empty gallery tab cleanly triggers `ambiguous_selection` → `tryAutoRecoverGeminiWindowState` back to New Chat (while strictly refusing to switch away if any text, enabled `send_button`, or attachment chip is present).
+  - Updated `Screen.idle()` (`isBusyOrSendReady`) to treat a **disabled** `send_button` (`AXEnabled == false`) alongside an empty composer (`AXValue == ""`) as idle rather than `busy_or_draft`.
+  - Prevented a launch-side composer wait in `Queue.schedule()` from starving active-job polling on the currently open conversation.
+  - Added a 10-minute abandoned-draft escalation threshold (`composerBlockerGrace = 600s`) in `WorkerClient.watch`: short/normal drafts (0–10 min) stay quietly queued at 0 tokens and auto-resume once cleared, while genuinely abandoned drafts escalate well before the 1-hour `queue_expired` timeout.
+
 ## [3.7.1] - 2026-12-23
 
 ### Fixed

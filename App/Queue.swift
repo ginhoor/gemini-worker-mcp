@@ -819,6 +819,7 @@ final class DesktopQueue {
       taskLimitCooldownUntil = -1e9
       taskLimitCooldownRunning = nil
     }
+    var launchComposerWaitError: Problem? = nil
     if gate.allowed && !remainingWaiting.isEmpty && canLeaveCurrent {
       for job in remainingWaiting {
         let r = try request(job)
@@ -826,19 +827,33 @@ final class DesktopQueue {
         if let cid = r.conversation, active.contains(where: { $0["conversation"] == cid }) {
           continue
         }
-        let readyForLaunch = try ensureIdleScreen(
-          app, screen, leavingRunning: leavingManagedRunning,
-          recentWorkerPrompts: recentWorkerPrompts)
-        try require(canDrive(app), "user_interacting")
-        try launch(
-          jobs, app, readyForLaunch, job, r, leavingRunning: leavingManagedRunning,
-          extraModels: extraModels
-        )
-        return
+        do {
+          let readyForLaunch = try ensureIdleScreen(
+            app, screen, leavingRunning: leavingManagedRunning,
+            recentWorkerPrompts: recentWorkerPrompts)
+          try require(canDrive(app), "user_interacting")
+          try launch(
+            jobs, app, readyForLaunch, job, r, leavingRunning: leavingManagedRunning,
+            extraModels: extraModels
+          )
+          return
+        } catch let e as Problem
+          where WorkerClient.composerWaitStates.contains(e.message) || e.message == "user_interacting"
+        {
+          // Never starve polling of already-running jobs if launching a queued job hits a composer wait.
+          if !active.isEmpty && active.contains(where: { $0["conversation"] == screen.current }) {
+            launchComposerWaitError = e
+            break
+          }
+          throw e
+        }
       }
     }
     let pollCandidates: [ActivePollCandidate] = active.compactMap { job in
       guard let id = job["id"], let cid = job["conversation"] else { return nil }
+      if launchComposerWaitError != nil && cid != screen.current {
+        return nil
+      }
       return ActivePollCandidate(
         jobID: id,
         conversationID: cid,
@@ -859,7 +874,10 @@ final class DesktopQueue {
       let job = active.first(where: { $0["id"] == selection.jobID }),
       let id = job["id"],
       let cid = job["conversation"]
-    else { return }
+    else {
+      if let launchComposerWaitError { throw launchComposerWaitError }
+      return
+    }
     let r = try request(job)
     let pollNow = now
     nextPoll[id] = pollNow + pollIntervalSeconds(activeCount: active.count)
