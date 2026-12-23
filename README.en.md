@@ -12,7 +12,7 @@
 
 ## Project Status & Capabilities
 
-**Maintenance status: actively maintained.** The current stable release is [v3.6.1](https://github.com/ginhoor/gemini-worker-mcp/releases/tag/v3.6.1). The `main` branch runs GitHub Actions CI, and stable versions are published through [GitHub Releases](https://github.com/ginhoor/gemini-worker-mcp/releases). Bug reports and feature requests are welcome through [Issues](https://github.com/ginhoor/gemini-worker-mcp/issues), and contributions can follow [CONTRIBUTING.md](CONTRIBUTING.md).
+**Maintenance status: actively maintained.** The current stable release is [v3.6.2](https://github.com/ginhoor/gemini-worker-mcp/releases/tag/v3.6.2). The `main` branch runs GitHub Actions CI, and stable versions are published through [GitHub Releases](https://github.com/ginhoor/gemini-worker-mcp/releases). Bug reports and feature requests are welcome through [Issues](https://github.com/ginhoor/gemini-worker-mcp/issues), and contributions can follow [CONTRIBUTING.md](CONTRIBUTING.md).
 
 | Capability | What it provides |
 | --- | --- |
@@ -54,14 +54,14 @@ If you subscribe to **Antigravity** / **Gemini** and spend most of your coding t
 - **Optional Tailscale-Hardened Remote HTTP MCP (Off by Default)**: Run `gemini-worker mcp-http` to access your Mac's Gemini Worker securely from Linux/Windows machines over `tailscale serve` (recommended private tailnet) or `funnel`, guarded by 192-bit hidden path prefix, HMAC-SHA256 short-lived tokens (`gwt1.`, CIDR + `readonly` scope + JTI revocation), Fail2Ban, Origin isolation, session-token binding, and idle auto-shutdown. See [docs/CONTRACTS_AND_LIMITS.md](docs/CONTRACTS_AND_LIMITS.md).
 - **Bilingual i18n (`en` / `zh-Hans`) & Dynamic Custom Models**: Native UI, status hints, usage summaries, and Task `projectPrompt` context adapt automatically to English or Chinese (or follow explicit `"language": "auto" | "en" | "zh"`). Configure future or renamed Gemini models via `custom_models` in Settings or `settings.json` without rebuilding.
 - **Built-In Diagnostics & Safe Defaults**: Run `gemini-worker doctor [--ax]` for redacted environment & AX troubleshooting reports; high-risk `# gemini-worker:run` local script execution is **off by default** (explicit opt-in, process-group isolated, decoupled from command-card Allow All). See [SECURITY.md](SECURITY.md) for the full threat model.
-- **True Multi-Conversation Concurrency (Default 5, Adjustable 1–50)**: Configure `max_running` from `1` to `50` (default `5`) via direct numeric input or up/down stepper in the native Settings window. Run multiple Gemini conversations in parallel by passing disjoint existing subdirectories in `project` (e.g., `src/vm`, `src/gfx`, `src/platform`); identical or parent/child paths serialize automatically with explicit `wait_reason: "project_overlap"`.
+- **True Multi-Conversation Concurrency (Default 5, Adjustable 1–15)**: Configure `max_running` from `1` to `15` (default `5`, aligned with Gemini's official 15-task hard ceiling and automatically accounting for manually started active sidebar tasks; excess batch jobs stay queued and limit refusals are auto-requeued instead of being marked `done`) via direct numeric input or up/down stepper in the native Settings window. Run multiple Gemini conversations in parallel by passing disjoint existing subdirectories in `project` (e.g., `src/vm`, `src/gfx`, `src/platform`); identical or parent/child paths serialize automatically with explicit `wait_reason: "project_overlap"`.
 - **Activity-Based Stall Timeout (No Total Wall-Clock Cap)**: Tracks live response fingerprints (ignoring local ticking timers) so active long engineering tasks (60–90+ min) run to completion uninterrupted, while genuinely stalled turns auto-stop after `timeout` seconds of zero progress (default 600s = 10 min) and clean up any bounced-back draft.
 - **Lossless Markdown Collection**: Prefers the official **Copy response** button (with full clipboard snapshot & restore) so long outputs, code blocks, and tables come back intact.
 - **Persistent Usage Limits Tracking**: Keeps Gemini's independent Settings → Usage limits window open and refreshes in place via the toolbar Reload button (1 min while active, 30 min while idle), without flickering open/close or blocking task scheduling.
 - **Zero-Token Event Watcher (`gemini-worker watch`)**: Watch one or multiple jobs with zero LLM token burn; exits immediately with compact JSON when any job finishes, fails, or hits a UI blocker.
 - **Idle Memory Guard & Low-Overhead AX**: Coalesced Accessibility scanning, progressive row walks, adaptive multi-track polling, and optional automatic graceful restart of bloated `Gemini.app` instances (default 3 GB threshold, idle & background only) with automatic reconnect.
 - **SQLite WAL Queue & Configurable Retention**: Uses SQLite WAL mode for smooth multi-process MCP concurrency, and auto-prunes terminal history (`done` / `error` / `canceled`) every 6 hours while idle (default **30 days / 1000 jobs**, configurable or manually triggerable under *Settings → Background*, plus `history` / `prune` CLI commands; active and `unconfirmed` jobs are never auto-deleted).
-- **Native macOS Menu-Bar App & SwiftUI Settings**: Configure models, adjustable concurrency limit (`1–50`), fixed home directory, folder aliases, and optional approval rules (with portions of the macOS Accessibility & approval implementation adapted from MIT-licensed [`vorojar/gemini-ax`](https://github.com/vorojar/gemini-ax)).
+- **Native macOS Menu-Bar App & SwiftUI Settings**: Configure models, adjustable concurrency limit (`1–15`), fixed home directory, folder aliases, and optional approval rules (with portions of the macOS Accessibility & approval implementation adapted from MIT-licensed [`vorojar/gemini-ax`](https://github.com/vorojar/gemini-ax)).
 
 ## Generate and retrieve images
 
@@ -96,7 +96,7 @@ Cache files under `images/<job_id>/` expire with job history. Local stdio caller
     </td>
     <td align="center" width="33%">
       <a href="docs/images/settings-schedule.png"><img src="docs/images/settings-schedule.png" alt="Concurrency and Background Settings" /></a><br />
-      <sub><b>Scheduling</b> · 1–50 adjustable concurrency &amp; quota polling</sub>
+      <sub><b>Scheduling</b> · 1–15 adjustable concurrency &amp; quota polling</sub>
     </td>
     <td align="center" width="33%">
       <a href="docs/images/settings-approvals.png"><img src="docs/images/settings-approvals.png" alt="Approval Rules Settings" /></a><br />
@@ -107,7 +107,7 @@ Cache files under `images/<job_id>/` expire with job history. Local stdio caller
 
 ## Concurrency Limits & Official Gemini Constraints
 
-`Gemini Worker` lets you configure `max_running` from **`1` to `50`** (default **`5`**, supporting both direct typing and up/down stepper controls). When tuning concurrency, keep these **official Gemini macOS app & Google service limits** in mind:
+`Gemini Worker` lets you configure `max_running` from **`1` to `15`** (default **`5`**, matching the official Gemini macOS app's 15-task concurrency cap; legacy configs above `15` are automatically clamped to `15` on load). When tuning concurrency, keep these **official Gemini macOS app & Google service limits** in mind:
 
 1. **Tasks hard concurrency cap — 15 concurrent Tasks (official Google Support docs)**
    - Google Support (*Create & manage schedules for tasks in Gemini*) explicitly states that up to **15 Tasks** can run concurrently; once 15 are running, newly submitted or scheduled tasks wait/block until in-flight tasks finish.

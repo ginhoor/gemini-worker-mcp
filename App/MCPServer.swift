@@ -885,7 +885,7 @@ final class MCPServer {
           "chat_model": ["type": "string"],
           "chat_thinking": ["type": "string"],
           "task_model": ["type": "string"],
-          "max_running": ["type": "integer", "minimum": 1, "maximum": 50],
+          "max_running": ["type": "integer", "minimum": 1, "maximum": 15],
           "generate_image_enabled": ["type": "boolean"],
           "paused": ["type": "boolean"],
           "job_id": ["type": "string"],

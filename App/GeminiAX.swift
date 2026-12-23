@@ -870,6 +870,26 @@ struct SidebarQueue {
         ].contains { label.hasSuffix($0) }
     }
 
+    static func isInProgress(_ label: String) -> Bool {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let lower = trimmed.lowercased()
+        let suffixes = [
+            "，进行中", "，进行中。", ", 进行中",
+            "，進行中", "，進行中。", ", 進行中",
+            ", in progress", ", in progress.",
+            ", running", ", running.",
+            "，実行中", "、実行中", "、進行中",
+            ", 진행 중", ", 실행 중",
+            ", wird ausgeführt", ", en cours", ", en curso",
+        ]
+        return suffixes.contains { lower.hasSuffix($0) }
+    }
+
+    static func isActiveTask(_ label: String) -> Bool {
+        isInProgress(label) || needsAttention(label)
+    }
+
     mutating func next(_ ids: [String], now: TimeInterval, excluding visible: Set<String> = []) -> String? {
         let pending = Set(ids)
         retryAfter = retryAfter.filter { pending.contains($0.key) }

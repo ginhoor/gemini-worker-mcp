@@ -4,7 +4,8 @@ import SwiftUI
 
 struct Preferences: Equatable {
   static let defaultMaxRunning = 5
-  static let maxRunningRange = 1...50
+  // Official Gemini macOS desktop app enforces a hard concurrency ceiling of 15 active tasks.
+  static let maxRunningRange = 1...15
   static let defaultAutoRestartGeminiMB = 3072
   static let autoRestartGeminiRange = 1024...16384
   static let autoRestartPresetsMB = [2048, 3072, 4096, 6144]
@@ -99,7 +100,10 @@ struct Preferences: Equatable {
       throw Problem("config_error")
     }
     let level = c["thinking"] as? String ?? ""
-    let limit = json["max_running"] as? Int ?? Self.defaultMaxRunning
+    let rawLimit = json["max_running"] as? Int ?? Self.defaultMaxRunning
+    // Clamp legacy settings values above Gemini's hard concurrency limit (e.g. old max_running=50)
+    // instead of failing with config_error on upgrade; values <= 0 still fail validation.
+    let limit = rawLimit > Self.maxRunningRange.upperBound ? Self.maxRunningRange.upperBound : rawLimit
     let restartMB = json["auto_restart_gemini_mb"] as? Int ?? Self.defaultAutoRestartGeminiMB
     let retentionDays = json["retention_days"] as? Int ?? Self.defaultRetentionDays
     let retentionMaxJobs = json["retention_max_jobs"] as? Int ?? Self.defaultRetentionMaxJobs
@@ -855,7 +859,7 @@ struct SettingsView: View {
               in: Preferences.maxRunningRange
             )
             .labelsHidden()
-            Text("1–50")
+            Text("1–15")
               .foregroundStyle(.secondary)
               .font(.caption)
           }
@@ -885,8 +889,8 @@ struct SettingsView: View {
         }
         Text(
           t(
-            "默认并发 5（可调 1–50）；独立项目并行，同项目或父子项目排队。空闲自动重启仅在队列为空、无草稿且 Gemini 不在最前台时触发（冷却 30 分钟）。",
-            "Default concurrency is 5 (1–50). Disjoint project directories run in parallel; overlapping paths serialize. Idle auto-restart triggers only when queue is empty, composer has no draft, and Gemini is not frontmost (30-min cooldown)."
+            "默认并发 5（可调 1–15，对齐 Gemini 官方 15 任务并发硬上限）；独立项目并行，同项目或父子项目排队。空闲自动重启仅在队列为空、无草稿且 Gemini 不在最前台时触发（冷却 30 分钟）。",
+            "Default concurrency is 5 (1–15, matching Gemini's official 15-task concurrency cap). Disjoint project directories run in parallel; overlapping paths serialize. Idle auto-restart triggers only when queue is empty, composer has no draft, and Gemini is not frontmost (30-min cooldown)."
           )
         )
         .foregroundStyle(.secondary)

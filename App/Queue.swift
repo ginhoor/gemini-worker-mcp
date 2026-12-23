@@ -277,6 +277,68 @@ func launchFailureAction(code: String, pressed: Bool, isCanceled: Bool) -> Launc
   return .fail
 }
 
+struct ConcurrencyGateDecision: Equatable {
+  let allowed: Bool
+  let effectiveRunning: Int
+  let effectiveLimit: Int
+  let externalRunning: Int
+  let blockedByCooldown: Bool
+}
+
+/// Evaluates whether a new queued job may be dispatched into Gemini.app without breaching
+/// either the user's configured `max_running` or Gemini's official 15-task hard ceiling
+/// (accounting for both Worker-managed running jobs and manually started active Gemini sidebar tasks).
+func evaluateConcurrencyGate(
+  managedRunningCount: Int,
+  managedConversationIDs: Set<String>,
+  observedActiveSidebarIDs: Set<String>,
+  configuredCapacity: Int,
+  hardCeiling: Int = Preferences.maxRunningRange.upperBound,
+  observedTaskLimit: Int? = nil,
+  now: Double,
+  cooldownUntil: Double,
+  cooldownObservedRunning: Int?
+) -> ConcurrencyGateDecision {
+  let externalRunning = observedActiveSidebarIDs.subtracting(managedConversationIDs).count
+  let effectiveRunning = max(0, managedRunningCount) + externalRunning
+  var effectiveLimit = min(max(0, configuredCapacity), max(1, hardCeiling))
+  if let observedTaskLimit, observedTaskLimit >= 1 {
+    effectiveLimit = min(effectiveLimit, observedTaskLimit)
+  }
+  guard effectiveLimit > 0 else {
+    return ConcurrencyGateDecision(
+      allowed: false,
+      effectiveRunning: effectiveRunning,
+      effectiveLimit: 0,
+      externalRunning: externalRunning,
+      blockedByCooldown: false
+    )
+  }
+  if effectiveRunning >= effectiveLimit {
+    return ConcurrencyGateDecision(
+      allowed: false,
+      effectiveRunning: effectiveRunning,
+      effectiveLimit: effectiveLimit,
+      externalRunning: externalRunning,
+      blockedByCooldown: false
+    )
+  }
+  let stillCooling: Bool = {
+    guard cooldownUntil > now else { return false }
+    if let prevRunning = cooldownObservedRunning, effectiveRunning < prevRunning {
+      return false
+    }
+    return true
+  }()
+  return ConcurrencyGateDecision(
+    allowed: !stillCooling,
+    effectiveRunning: effectiveRunning,
+    effectiveLimit: effectiveLimit,
+    externalRunning: externalRunning,
+    blockedByCooldown: stillCooling
+  )
+}
+
 func validateTaskPaths(_ r: Request) throws {
   for path in [r.folder, r.project].compactMap({ $0 }) {
     let url = URL(fileURLWithPath: path)
@@ -320,6 +382,11 @@ final class DesktopQueue {
   private var lastFingerprint = [String: UInt64]()
   private var awaitingInput = [String: PendingUserInput]()
   private var lastAwaitingInput = [String: PendingUserInput]()
+  private var taskLimitRequeueCounts = [String: Int]()
+  private var taskLimitCooldownUntil: Double = -1e9
+  private var taskLimitCooldownRunning: Int?
+  private var observedGeminiTaskLimit: Int?
+  private var lastExternalRunningCount = 0
   private var lastProbe = -100.0
   private var lastUsageRefresh = -1e9
   private var lastUsageAttempt = -1e9
@@ -337,6 +404,8 @@ final class DesktopQueue {
   static let idleUsageInterval: Double = 1800
   static let geminiAutoRestartCooldown: Double = 1800
   static let autoPruneInterval: Double = 6 * 3600
+  static let maxTaskLimitRequeues: Int = 5
+  static let taskLimitCooldownSeconds: Double = 25.0
 
   func start() {
     if let data = try? Data(contentsOf: WorkerPaths.usage),
@@ -376,7 +445,10 @@ final class DesktopQueue {
         db = jobs
       }
       guard let jobs = db else { return }
-      try jobs.expireStaleQueued(maxAge: TimeInterval(queueExpireSeconds), capacity: limit)
+      try jobs.expireStaleQueued(
+        maxAge: TimeInterval(queueExpireSeconds),
+        capacity: limit,
+        externalRunningCount: lastExternalRunningCount)
       let active = try jobs.queryRecords(
         "SELECT id,changed,conversation,request FROM jobs WHERE state='running' ORDER BY changed")
       let waiting = try jobs.queryRecords(
@@ -395,6 +467,11 @@ final class DesktopQueue {
       let retentionMaxJobs = loadedPrefs?.retentionMaxJobs ?? Preferences.defaultRetentionMaxJobs
       snap.limit = limit ?? 1
       if active.isEmpty && waiting.isEmpty && retry == nil && maint == nil {
+        observedGeminiTaskLimit = nil
+        taskLimitCooldownRunning = nil
+        taskLimitCooldownUntil = -1e9
+        lastExternalRunningCount = 0
+        taskLimitRequeueCounts.removeAll()
         let policy = (retentionDays, retentionMaxJobs)
         let policyChanged = lastAutoPrunePolicy.map { $0 != policy } ?? false
         if (retentionDays > 0 || retentionMaxJobs > 0)
@@ -544,6 +621,16 @@ final class DesktopQueue {
     info["running"] = snap.running
     info["queued"] = snap.waiting
     info["max_running"] = snap.limit
+    if lastExternalRunningCount > 0 {
+      info["external_running"] = lastExternalRunningCount
+      info["effective_running"] = snap.running + lastExternalRunningCount
+    }
+    if taskLimitCooldownUntil > now {
+      info["task_limit_cooldown_s"] = max(1, Int(ceil(taskLimitCooldownUntil - now)))
+    }
+    if let observedLimit = observedGeminiTaskLimit {
+      info["observed_task_limit"] = observedLimit
+    }
     info["pid"] = ProcessInfo.processInfo.processIdentifier
     info["version"] = resolvedAppVersion
     var activeTelemetry = [String: [String: Any]]()
@@ -589,6 +676,10 @@ final class DesktopQueue {
     if let usage = latestUsage {
       info["usage_summary"] = usage.summary
       info["usage_fetched_at"] = usage.fetched_at
+      if let quota = quotaExhaustionInfo(from: usage, maxAgeSeconds: 180) {
+        info["quota_exhausted"] = true
+        info["quota_exhausted_reason"] = quota.errorString
+      }
     }
     if let data = try? JSONSerialization.data(withJSONObject: info) {
       try? data.write(to: WorkerPaths.ready, options: .atomic)
@@ -631,6 +722,7 @@ final class DesktopQueue {
     _ capacity: Int, extraModels: [String]
   ) throws {
     let activeIDs = Set(active.compactMap { $0["id"] })
+    let liveIDs = activeIDs.union(waiting.compactMap { $0["id"] })
     nextPoll = nextPoll.filter { activeIDs.contains($0.key) }
     lastPolledAt = lastPolledAt.filter { activeIDs.contains($0.key) }
     attentionCooldown = attentionCooldown.filter { activeIDs.contains($0.key) }
@@ -638,6 +730,7 @@ final class DesktopQueue {
     lastActivityWall = lastActivityWall.filter { activeIDs.contains($0.key) }
     lastFingerprint = lastFingerprint.filter { activeIDs.contains($0.key) }
     awaitingInput = awaitingInput.filter { activeIDs.contains($0.key) }
+    taskLimitRequeueCounts = taskLimitRequeueCounts.filter { liveIDs.contains($0.key) }
     if active.isEmpty { lastPollCursorIndex = -1 }
     let running = try active.map { try request($0) }
     let managedRunning = Set(active.compactMap { $0["conversation"] })
@@ -648,8 +741,54 @@ final class DesktopQueue {
       hasStopButton: hasStop,
       managedRunningConversations: managedRunning
     )
-    if active.count < capacity && !waiting.isEmpty && canLeaveCurrent {
-      for job in waiting {
+    let sidebarSnap = screen.visibleSidebarSnapshot()
+    if !waiting.isEmpty {
+      if quotaExhaustionInfo(from: latestUsage) != nil && (now - lastUsageAttempt >= 30.0) {
+        attemptAutoUsageRefresh(
+          app, mode: "active", intervalSeconds: Int(Self.activeUsageInterval))
+      }
+      if let quota = quotaExhaustionInfo(from: latestUsage, maxAgeSeconds: 120) {
+        var failedCount = 0
+        for job in waiting {
+          guard let wid = job["id"] else { continue }
+          taskLimitRequeueCounts.removeValue(forKey: wid)
+          try jobs.finish(wid, "error", error: quota.errorString, onlyFromStates: ["queued"])
+          failedCount += 1
+        }
+        if failedCount > 0 {
+          log(
+            "检测到 Gemini 额度已耗尽（\(quota.errorString)），已将 \(failedCount) 个排队任务快速标记为失败，避免无限等待。"
+          )
+        }
+        // Keep polling any already-running jobs below so in-flight work finishes cleanly.
+      }
+    }
+    let hardCap = min(capacity, Preferences.maxRunningRange.upperBound)
+    let remainingWaiting =
+      quotaExhaustionInfo(from: latestUsage, maxAgeSeconds: 120) == nil ? waiting : []
+    let shouldScanFullSidebar =
+      !remainingWaiting.isEmpty && active.count < hardCap && canLeaveCurrent
+    let observedActiveSidebarIDs =
+      shouldScanFullSidebar
+      ? screen.allActiveSidebarConversationIDs().union(sidebarSnap.activeIDs)
+      : sidebarSnap.activeIDs
+    let gate = evaluateConcurrencyGate(
+      managedRunningCount: active.count,
+      managedConversationIDs: managedRunning,
+      observedActiveSidebarIDs: observedActiveSidebarIDs,
+      configuredCapacity: capacity,
+      observedTaskLimit: observedGeminiTaskLimit,
+      now: now,
+      cooldownUntil: taskLimitCooldownUntil,
+      cooldownObservedRunning: taskLimitCooldownRunning
+    )
+    lastExternalRunningCount = gate.externalRunning
+    if !gate.blockedByCooldown && taskLimitCooldownUntil > now {
+      taskLimitCooldownUntil = -1e9
+      taskLimitCooldownRunning = nil
+    }
+    if gate.allowed && !remainingWaiting.isEmpty && canLeaveCurrent {
+      for job in remainingWaiting {
         let r = try request(job)
         if running.contains(where: { overlap($0.workScope, r.workScope) }) { continue }
         if let cid = r.conversation, active.contains(where: { $0["conversation"] == cid }) {
@@ -663,7 +802,6 @@ final class DesktopQueue {
         return
       }
     }
-    let sidebarSnap = screen.visibleSidebarSnapshot()
     let pollCandidates: [ActivePollCandidate] = active.compactMap { job in
       guard let id = job["id"], let cid = job["conversation"] else { return nil }
       return ActivePollCandidate(
@@ -720,7 +858,47 @@ final class DesktopQueue {
         lastFingerprint.removeValue(forKey: id)
         awaitingInput.removeValue(forKey: id)
         attentionCooldown.removeValue(forKey: id)
+        taskLimitRequeueCounts.removeValue(forKey: id)
         try jobs.finishReply(id, reply, exportTo: r.imageOutputDirectory, from: ["running"])
+      case .taskLimitExceeded(let reportedLimit):
+        lastActivity.removeValue(forKey: id)
+        lastActivityWall.removeValue(forKey: id)
+        lastFingerprint.removeValue(forKey: id)
+        awaitingInput.removeValue(forKey: id)
+        attentionCooldown.removeValue(forKey: id)
+        nextPoll.removeValue(forKey: id)
+        lastPolledAt.removeValue(forKey: id)
+        observedGeminiTaskLimit = min(
+          observedGeminiTaskLimit ?? Preferences.maxRunningRange.upperBound,
+          max(1, reportedLimit)
+        )
+        let remainingRunning = max(1, (active.count - 1) + lastExternalRunningCount)
+        taskLimitCooldownUntil = now + Self.taskLimitCooldownSeconds
+        taskLimitCooldownRunning = remainingRunning
+        if r.conversation == nil && !canceled(r) {
+          let attempt = (taskLimitRequeueCounts[id] ?? 0) + 1
+          if attempt <= Self.maxTaskLimitRequeues, try jobs.requeueAfterTaskLimit(id) {
+            taskLimitRequeueCounts[id] = attempt
+            log(
+              "Gemini 提示并发任务已达上限（\(reportedLimit) 个），任务 \(id.prefix(8)) 已自动回队等待空闲槽位（第 \(attempt)/\(Self.maxTaskLimitRequeues) 次）。"
+            )
+          } else {
+            taskLimitRequeueCounts.removeValue(forKey: id)
+            try jobs.finish(
+              id, "error", error: "gemini_task_limit_exceeded", onlyFromStates: ["running"])
+            log(
+              "Gemini 提示并发任务已达上限（\(reportedLimit) 个），任务 \(id.prefix(8)) 已达自动回队上限（\(Self.maxTaskLimitRequeues) 次），标记为失败。"
+            )
+          }
+        } else {
+          taskLimitRequeueCounts.removeValue(forKey: id)
+          let targetState = canceled(r) ? "canceled" : "error"
+          let targetErr = canceled(r) ? nil : "gemini_task_limit_exceeded"
+          try jobs.finish(id, targetState, error: targetErr, onlyFromStates: ["running"])
+          log(
+            "Gemini 提示并发任务已达上限（\(reportedLimit) 个），续接任务 \(id.prefix(8)) 标记为 \(targetState)。"
+          )
+        }
       case .canceled(let partialText):
         lastActivity.removeValue(forKey: id)
         lastActivityWall.removeValue(forKey: id)
@@ -838,7 +1016,24 @@ final class DesktopQueue {
       let restored = restore(app, cid, screen.current)
       try jobs.exec("UPDATE jobs SET restored=? WHERE id=?", [.bool(restored), .text(id)])
     } catch {
-      let code = (error as? Problem)?.message ?? "worker_error"
+      var code = (error as? Problem)?.message ?? "worker_error"
+      if !pressed
+        && ["model_quota_disabled", "model_unavailable", "model_not_applied", "send_not_ready", "send_missing"]
+          .contains(code)
+      {
+        if now - lastUsageAttempt >= 20.0 {
+          attemptAutoUsageRefresh(
+            app, mode: "active", intervalSeconds: Int(Self.activeUsageInterval))
+        }
+        if let quota = quotaExhaustionInfo(from: latestUsage, maxAgeSeconds: 180) {
+          code = quota.errorString
+        } else if let banner = (try? Screen(app)).flatMap(detectQuotaExhaustedBanner) {
+          code = "quota_exhausted: \(banner)"
+        } else if code == "model_quota_disabled" {
+          let m = r.model ?? "selected"
+          code = "quota_exhausted: model '\(m)' disabled in Gemini (usage limit reached)"
+        }
+      }
       switch launchFailureAction(code: code, pressed: pressed, isCanceled: canceled(r)) {
       case .unconfirmed:
         try jobs.finish(id, "unconfirmed", error: code)
@@ -999,20 +1194,27 @@ final class DesktopQueue {
       let allowFollowing = job["state"] == "done"
       let allowSwitch = (job["allow_switch"] ?? "1") != "0"
       let managedRunning = Set(active.compactMap { $0["conversation"] })
-      guard
-        case .complete(let reply) = try inspectTurn(
-          app,
-          request(job),
-          cid,
-          currentOnly: !allowSwitch,
-          allowFollowingTurns: allowFollowing,
-          managedRunningConversations: managedRunning,
-          extraModels: extraModels
-        )
-      else { throw Problem("no_complete_answer") }
-      try jobs.finishReply(id, reply, from: ["done", "unconfirmed"])
-      try jobs.exec("DELETE FROM recovery WHERE id=?", [.text(id)])
-      QueueNotify.postQueueChanged()
+      let inspection = try inspectTurn(
+        app,
+        request(job),
+        cid,
+        currentOnly: !allowSwitch,
+        allowFollowingTurns: allowFollowing,
+        managedRunningConversations: managedRunning,
+        extraModels: extraModels
+      )
+      switch inspection {
+      case .complete(let reply):
+        try jobs.finishReply(id, reply, from: ["done", "unconfirmed"])
+        try jobs.exec("DELETE FROM recovery WHERE id=?", [.text(id)])
+        QueueNotify.postQueueChanged()
+      case .taskLimitExceeded:
+        throw Problem("gemini_task_limit_exceeded")
+      case .failed(let err, _, _) where err == "quota_exhausted" || err.hasPrefix("quota_exhausted:"):
+        throw Problem(err)
+      default:
+        throw Problem("no_complete_answer")
+      }
     } catch {
       try jobs.exec(
         "UPDATE recovery SET error=? WHERE id=?",
