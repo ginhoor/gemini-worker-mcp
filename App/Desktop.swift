@@ -524,12 +524,14 @@ struct Screen {
   struct SidebarVisibilitySnapshot {
     let orderedIDs: [String]
     let attentionIDs: Set<String>
+    let activeIDs: Set<String>
   }
 
   func visibleSidebarSnapshot() -> SidebarVisibilitySnapshot {
     var ordered: [String] = []
     var seen: Set<String> = []
     var attention: Set<String> = []
+    var active: Set<String> = []
     if let visibleRows = ax(outline, kAXVisibleRowsAttribute) as? [AX] {
       for row in visibleRows {
         guard let btn = sidebarConversationButton(fromRow: row, includeDescription: true) else {
@@ -538,12 +540,38 @@ struct Screen {
         if seen.insert(btn.id).inserted {
           ordered.append(btn.id)
         }
-        if let label = btn.description, SidebarQueue.needsAttention(label) {
-          attention.insert(btn.id)
+        if let label = btn.description {
+          if SidebarQueue.needsAttention(label) {
+            attention.insert(btn.id)
+          }
+          if SidebarQueue.isActiveTask(label) {
+            active.insert(btn.id)
+          }
         }
       }
     }
-    return SidebarVisibilitySnapshot(orderedIDs: ordered, attentionIDs: attention)
+    return SidebarVisibilitySnapshot(
+      orderedIDs: ordered, attentionIDs: attention, activeIDs: active)
+  }
+
+  /// Scans sidebar rows (including scrolled rows up to `maxRows`) for conversations marked active
+  /// ("进行中" / "需要注意" / "In progress" / "Needs attention") so pre-dispatch concurrency checks
+  /// account for both Worker-managed and manually launched Gemini tasks.
+  func allActiveSidebarConversationIDs(maxRows: Int = 120) -> Set<String> {
+    var active: Set<String> = []
+    let rows =
+      (ax(outline, kAXRowsAttribute) as? [AX])
+      ?? (ax(outline, kAXVisibleRowsAttribute) as? [AX])
+      ?? []
+    for row in rows.prefix(maxRows) {
+      guard let btn = sidebarConversationButton(fromRow: row, includeDescription: true),
+        let label = btn.description
+      else { continue }
+      if SidebarQueue.isActiveTask(label) {
+        active.insert(btn.id)
+      }
+    }
+    return active
   }
 
   func visibleConversationButtons() -> [String: AX] {
@@ -1181,16 +1209,7 @@ func connectedFolderPath(_ item: String) -> String? {
   let canonical = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
   return canonical == "/" ? nil : canonical
 }
-func attach(_ app: AX, _ s: Screen, _ path: String) throws {
-  let btn = try need(folderButton(s), "folder_button_missing")
-  btn.press(0.35)
-  let menu: AX = try until(3, "folder_menu_missing") {
-    if let direct = s.controls.first(where: { $0.role == "AXMenu" }) { return direct }
-    let candidates = candidatePopoverContainers(app: app, screen: s, anchor: btn)
-    return candidates.first(where: {
-      !collectMenuOptions(in: $0.container).isEmpty
-    })?.container
-  }
+private func findMatchingFolderMenuItems(in menu: AX, path: String) -> [AX] {
   var matches: [AX] = []
   for item in menu.walk(6, limit: 1500)
   where menuOptionRoles.contains(item.role) && !isNestedMenuOptionContainer(item) {
@@ -1205,21 +1224,57 @@ func attach(_ app: AX, _ s: Screen, _ path: String) throws {
       matches.append(item)
     }
   }
-  guard matches.count == 1 else {
+  return matches
+}
+func attach(_ app: AX, _ s: Screen, _ path: String) throws {
+  var lastScreen = s
+  for attempt in 0...1 {
+    if attempt > 0 {
+      nap(0.3)
+      lastScreen = try Screen(app)
+      if hasFolder(lastScreen, path) { return }
+    }
+    let btn = try need(folderButton(lastScreen), "folder_button_missing")
+    btn.press(0.35)
+    let menu: AX
+    do {
+      menu = try until(3, "folder_menu_missing") {
+        if let direct = lastScreen.controls.first(where: { $0.role == "AXMenu" }) { return direct }
+        let candidates = candidatePopoverContainers(app: app, screen: lastScreen, anchor: btn)
+        return candidates.first(where: {
+          !collectMenuOptions(in: $0.container).isEmpty
+        })?.container
+      }
+    } catch let e as Problem where e.message == "folder_menu_missing" && attempt == 0 {
+      continue
+    }
+    // SwiftUI's ConnectedFolderScrollMenuItem rows can populate shortly after the menu opens;
+    // returns immediately on first poll when already populated.
+    let matches: [AX] =
+      (try? until(attempt == 0 ? 1.2 : 1.5, "folder_match_timeout") {
+        let found = findMatchingFolderMenuItems(in: menu, path: path)
+        return found.isEmpty ? nil : found
+      }) ?? []
+    if matches.count == 1 {
+      matches[0].press()
+      AXUIElementPerformAction(menu, "AXCancel" as CFString)
+      let _: Bool = try until(3, "folder_not_applied") { () -> Bool? in
+        guard let live = try? Screen(app), hasFolder(live, path),
+          !live.controls.contains(where: { $0.role == "AXMenu" })
+        else { return nil }
+        return true
+      }
+      return
+    }
     AXUIElementPerformAction(menu, "AXCancel" as CFString)
+    if attempt == 0 && matches.isEmpty {
+      continue
+    }
     throw Problem(
       L(
         "folder_not_connected: Task → 文件夹 → 添加新文件夹，首次授权后移除草稿中的选择，再重试",
         "folder_not_connected: In Gemini (Task → Folder → Add new folder), authorize the directory once, remove the draft chip, then retry"
       ))
-  }
-  matches[0].press()
-  AXUIElementPerformAction(menu, "AXCancel" as CFString)
-  let _: Bool = try until(3, "folder_not_applied") { () -> Bool? in
-    guard let live = try? Screen(app), hasFolder(live, path),
-      !live.controls.contains(where: { $0.role == "AXMenu" })
-    else { return nil }
-    return true
   }
 }
 func hasFolder(_ s: Screen, _ path: String) -> Bool {
@@ -1767,6 +1822,7 @@ enum Inspection {
   case canceled(partialText: String? = nil)
   case stalledStopped(partialText: String? = nil)
   case failed(error: String, unconfirmed: Bool, partialText: String? = nil)
+  case taskLimitExceeded(limit: Int)
   case complete(CollectedReply)
 }
 
@@ -2479,6 +2535,72 @@ func computeProgressFingerprint(totalRows: Int, tailNodes: [AnswerNode]) -> UInt
 
 func shouldStopForStall(idleSeconds: Double, timeoutSeconds: Double, progressed: Bool) -> Bool {
   !progressed && idleSeconds >= max(30, timeoutSeconds)
+}
+
+private let taskLimitLabeledNumberPattern = try! NSRegularExpression(
+  pattern: #"(?:上限|limit|max(?:imum)?|최대|最大)\s*[：:(\s]*(\d{1,3})"#,
+  options: [.caseInsensitive]
+)
+private let taskLimitUnitNumberPattern = try! NSRegularExpression(
+  pattern: #"(\d{1,3})\s*(?:个|個|件|개|tasks?)"#,
+  options: [.caseInsensitive]
+)
+
+/// Detect Gemini's short refusal message when the official concurrent task limit (typically 15)
+/// is exceeded, e.g. "当前正在运行的任务过多（上限：15 个）。请等待部分任务完成后再启动新任务。".
+/// Returns the parsed numeric cap (defaulting to `Preferences.maxRunningRange.upperBound`) when matched,
+/// or `nil` for normal assistant replies.
+func parseGeminiTaskLimitReply(_ text: String) -> Int? {
+  let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard !trimmed.isEmpty, trimmed.count <= 240 else { return nil }
+  guard !trimmed.contains("```"),
+    !trimmed.hasPrefix("#"),
+    !trimmed.hasPrefix("- "),
+    !trimmed.hasPrefix("* "),
+    trimmed.components(separatedBy: .newlines).count <= 2
+  else { return nil }
+  let lower = trimmed.lowercased()
+  let markers: [String] = [
+    "当前正在运行的任务过多",
+    "當前正在運行的任務過多",
+    "目前正在執行的任務過多",
+    "目前正在執行的工作過多",
+    "正在运行的任务过多",
+    "正在運行的任務過多",
+    "正在執行的工作過多",
+    "超出任务数量上限",
+    "超出任務數量上限",
+    "超出工作數量上限",
+    "too many tasks are currently running",
+    "too many running tasks",
+    "maximum number of running tasks",
+    "task limit reached",
+    "task limit exceeded",
+    "現在実行中のタスクが多すぎます",
+    "実行中のタスクが多すぎます",
+    "タスク数の上限",
+    "현재 실행 중인 작업이 너무 많습니다",
+    "실행 중인 작업이 너무 많습니다",
+  ]
+  let matched =
+    markers.contains { lower.contains($0) }
+    || (lower.contains("too many tasks")
+      && (lower.contains("limit") || lower.contains("wait for") || lower.contains("wait until")))
+  guard matched else { return nil }
+
+  let ns = trimmed as NSString
+  let fullRange = NSRange(location: 0, length: ns.length)
+  for regex in [taskLimitLabeledNumberPattern, taskLimitUnitNumberPattern] {
+    if let hit = regex.firstMatch(in: trimmed, range: fullRange),
+      hit.numberOfRanges >= 2
+    {
+      let rawNum = ns.substring(with: hit.range(at: 1))
+      if let n = Int(rawNum), (1...50).contains(n) {
+        return n
+      }
+    }
+  }
+  return Preferences.maxRunningRange.upperBound
 }
 
 func isGeminiServerErrorReply(_ text: String) -> Bool {
@@ -3753,6 +3875,9 @@ func inspectTurn(
     return .waiting(fingerprint: fp, hasStop: false, pendingInput: pendingInput)
   }
   reply.actualModel = modelName(final.selector?.label ?? "", extraModels: extraModels)
+  if let reportedLimit = parseGeminiTaskLimitReply(reply.text) {
+    return .taskLimitExceeded(limit: reportedLimit)
+  }
   if isGeminiServerErrorReply(reply.text) {
     throw Problem("gemini_server_error")
   }

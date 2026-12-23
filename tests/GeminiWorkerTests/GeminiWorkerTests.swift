@@ -508,13 +508,41 @@ final class GeminiWorkerTests: XCTestCase {
     var next = prefs
     next.language = .en
     next.task = "oxygen"
-    next.maxRunning = 50
+    next.maxRunning = 15
     try next.save(prefs, file: cfg)
     let reloaded = try Preferences.load(cfg)
     XCTAssertEqual(reloaded.language, .en)
     XCTAssertEqual(reloaded.task, "oxygen")
+    XCTAssertEqual(reloaded.maxRunning, 15)
     let rawJSON = try JSONSerialization.jsonObject(with: Data(contentsOf: cfg)) as? [String: Any]
     XCTAssertEqual(rawJSON?["future"] as? Int, 1)
+
+    // Legacy settings with max_running > 15 clamp cleanly to 15 instead of throwing config_error;
+    // invalid values <= 0 still throw config_error.
+    let legacyCfg = dir.appendingPathComponent("legacy_settings.json")
+    try Data(
+      #"""
+      {
+        "chat": {"model": "carbon"},
+        "task": {"model": "carbon"},
+        "max_running": 50
+      }
+      """#.utf8
+    ).write(to: legacyCfg)
+    let legacyPrefs = try Preferences.load(legacyCfg)
+    XCTAssertEqual(legacyPrefs.maxRunning, 15)
+
+    let zeroCfg = dir.appendingPathComponent("zero_settings.json")
+    try Data(
+      #"""
+      {
+        "chat": {"model": "carbon"},
+        "task": {"model": "carbon"},
+        "max_running": 0
+      }
+      """#.utf8
+    ).write(to: zeroCfg)
+    XCTAssertThrowsError(try Preferences.load(zeroCfg))
 
     // Bilingual projectPrompt auto-detection and override.
     let client = WorkerClient(dataDir: dir, configURL: cfg, allowLaunch: false)
@@ -2722,5 +2750,184 @@ final class GeminiWorkerTests: XCTestCase {
     let audit = try client.managedConversations(staleHours: 24, limit: 20)
     XCTAssertEqual(audit["total_managed_conversations"] as? Int, 2)
     XCTAssertEqual(audit["stale_count"] as? Int, 1)
+  }
+
+  func testTaskLimitDetectionConcurrencyGateAndAutoRequeue() throws {
+    // 1. parseGeminiTaskLimitReply: positive detections across languages & numbers.
+    XCTAssertEqual(
+      parseGeminiTaskLimitReply("当前正在运行的任务过多（上限：15 个）。请等待部分任务完成后再启动新任务。"),
+      15
+    )
+    XCTAssertEqual(
+      parseGeminiTaskLimitReply("目前正在執行的工作過多（上限：10 個）。請等待部分工作完成後再啟動新工作。"),
+      10
+    )
+    XCTAssertEqual(
+      parseGeminiTaskLimitReply(
+        "Too many tasks are currently running (limit: 15). Please wait for some tasks to finish before starting a new task."
+      ),
+      15
+    )
+    XCTAssertEqual(
+      parseGeminiTaskLimitReply("現在実行中のタスクが多すぎます（上限：12件）。"),
+      12
+    )
+    XCTAssertEqual(
+      parseGeminiTaskLimitReply("현재 실행 중인 작업이 너무 많습니다(최대 15개)."),
+      15
+    )
+    XCTAssertEqual(parseGeminiTaskLimitReply("超出任务数量上限"), 15)
+
+    // Negative cases: documentation, code blocks, or long assistant answers must never false-positive.
+    XCTAssertNil(
+      parseGeminiTaskLimitReply(
+        "Here is the error string from logs:\n```\n当前正在运行的任务过多（上限：15 个）。\n```"
+      )
+    )
+    XCTAssertNil(parseGeminiTaskLimitReply("# 并发限制\n当前正在运行的任务过多（上限：15 个）"))
+    XCTAssertNil(
+      parseGeminiTaskLimitReply(
+        String(repeating: "详细分析说明：", count: 40) + "当前正在运行的任务过多（上限：15 个）。"
+      )
+    )
+    XCTAssertNil(parseGeminiTaskLimitReply("All unit tests passed. Task limit updated to 15."))
+
+    // 2. SidebarQueue active task detection (in progress + needs attention).
+    XCTAssertTrue(SidebarQueue.isInProgress("“Layout Standardization”，进行中"))
+    XCTAssertTrue(SidebarQueue.isActiveTask("“Layout Standardization”，进行中"))
+    XCTAssertTrue(SidebarQueue.isActiveTask("“Build Fix”，需要注意"))
+    XCTAssertTrue(SidebarQueue.isInProgress("Build feature, In progress"))
+    XCTAssertTrue(SidebarQueue.isActiveTask("Build feature, Needs attention"))
+    XCTAssertFalse(SidebarQueue.isActiveTask("超出任务数量上限"))
+    XCTAssertFalse(SidebarQueue.isActiveTask("Completed Architecture Review"))
+
+    // 3. evaluateConcurrencyGate: managed + external manual tasks + cooldown logic.
+    let managed = Set(["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c10", "c11", "c12", "c13"])
+    let withManual = evaluateConcurrencyGate(
+      managedRunningCount: 13,
+      managedConversationIDs: managed,
+      observedActiveSidebarIDs: managed.union(["manual-1", "manual-2"]),
+      configuredCapacity: 15,
+      now: 100,
+      cooldownUntil: 0,
+      cooldownObservedRunning: nil
+    )
+    XCTAssertFalse(withManual.allowed)
+    XCTAssertEqual(withManual.externalRunning, 2)
+    XCTAssertEqual(withManual.effectiveRunning, 15)
+    XCTAssertEqual(withManual.effectiveLimit, 15)
+
+    // Off-screen managed jobs are not double-counted when only a subset is visible in sidebar.
+    let offscreenManaged = evaluateConcurrencyGate(
+      managedRunningCount: 14,
+      managedConversationIDs: managed.union(["c14"]),
+      observedActiveSidebarIDs: Set(["c1", "c2", "c3"]),
+      configuredCapacity: 15,
+      now: 100,
+      cooldownUntil: 0,
+      cooldownObservedRunning: nil
+    )
+    XCTAssertTrue(offscreenManaged.allowed)
+    XCTAssertEqual(offscreenManaged.externalRunning, 0)
+    XCTAssertEqual(offscreenManaged.effectiveRunning, 14)
+
+    // Cooldown holds until effective running drops strictly below observed running or timeout expires.
+    let coolingHold = evaluateConcurrencyGate(
+      managedRunningCount: 14,
+      managedConversationIDs: managed.union(["c14"]),
+      observedActiveSidebarIDs: managed.union(["c14"]),
+      configuredCapacity: 15,
+      now: 110,
+      cooldownUntil: 125,
+      cooldownObservedRunning: 14
+    )
+    XCTAssertFalse(coolingHold.allowed)
+    XCTAssertTrue(coolingHold.blockedByCooldown)
+
+    let coolingLifted = evaluateConcurrencyGate(
+      managedRunningCount: 13,
+      managedConversationIDs: managed,
+      observedActiveSidebarIDs: managed,
+      configuredCapacity: 15,
+      now: 110,
+      cooldownUntil: 125,
+      cooldownObservedRunning: 14
+    )
+    XCTAssertTrue(coolingLifted.allowed)
+    XCTAssertFalse(coolingLifted.blockedByCooldown)
+
+    // Observed dynamic task limit lower than configured capacity caps dispatch.
+    let dynamicCap = evaluateConcurrencyGate(
+      managedRunningCount: 10,
+      managedConversationIDs: Set((1...10).map { "c\($0)" }),
+      observedActiveSidebarIDs: [],
+      configuredCapacity: 15,
+      observedTaskLimit: 10,
+      now: 100,
+      cooldownUntil: 0,
+      cooldownObservedRunning: nil
+    )
+    XCTAssertFalse(dynamicCap.allowed)
+    XCTAssertEqual(dynamicCap.effectiveLimit, 10)
+
+    // 4. QueueStore.requeueAfterTaskLimit + WorkerClient classification & wait_reason.
+    let dir = try makeTempDir("task-limit-requeue")
+    let cfg = dir.appendingPathComponent("settings.json")
+    WorkerPaths.ensureDefaultSettingsIfNeeded(at: cfg)
+    let client = WorkerClient(dataDir: dir, configURL: cfg, allowLaunch: false)
+    let db = try QueueStore(inDataDir: dir)
+    let enq = try client.enqueue(request: try client.plan(prompt: "batch task"), requestID: "tl-1")
+    let jid = try XCTUnwrap(enq["job_id"] as? String)
+    try db.exec(
+      "UPDATE jobs SET state='running', conversation='sidebar.conversation.c_dead', actual_model='carbon', restored=1 WHERE id=?",
+      [.text(jid)])
+    XCTAssertTrue(try db.requeueAfterTaskLimit(jid))
+    let requeued = try db.getJob(jid)
+    XCTAssertEqual(requeued.state, "queued")
+    XCTAssertNil(requeued.conversation)
+    XCTAssertNil(requeued.actualModel)
+    XCTAssertFalse(requeued.restored)
+    // Calling again on non-running row is a safe no-op.
+    XCTAssertFalse(try db.requeueAfterTaskLimit(jid))
+
+    // Ready snapshot with external manual running tasks reports capacity_limit wait_reason.
+    let readyFile = dir.appendingPathComponent("ready.json")
+    let readyData = try JSONSerialization.data(
+      withJSONObject: [
+        "state": "busy",
+        "running": 0,
+        "external_running": 15,
+        "effective_running": 15,
+        "queued": 1,
+        "max_running": 15,
+      ])
+    try readyData.write(to: readyFile)
+    let st = try client.result(jobID: jid, waitSeconds: 0, includeAnswer: false)
+    XCTAssertEqual(st["wait_reason"] as? String, "capacity_limit")
+
+    // Ready snapshot with task_limit_cooldown_s also reports capacity_limit wait_reason.
+    let cooldownData = try JSONSerialization.data(
+      withJSONObject: [
+        "state": "busy",
+        "running": 5,
+        "task_limit_cooldown_s": 18,
+        "queued": 1,
+        "max_running": 15,
+      ])
+    try cooldownData.write(to: readyFile)
+    let stCool = try client.result(jobID: jid, waitSeconds: 0, includeAnswer: false)
+    XCTAssertEqual(stCool["wait_reason"] as? String, "capacity_limit")
+
+    // Error classification for exhausted retries.
+    let classified = WorkerClient.structuredErrorInfo(
+      state: "error",
+      error: "gemini_task_limit_exceeded",
+      workerState: "ready",
+      awaitingApproval: false,
+      awaitingQuestion: false,
+      modelDowngraded: false
+    )
+    XCTAssertEqual(classified?.code, "TASK_LIMIT_EXCEEDED")
+    XCTAssertEqual(classified?.responsibility, "upstream")
   }
 }

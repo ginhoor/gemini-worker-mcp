@@ -134,6 +134,8 @@ struct WorkerClient {
         return ("SESSION_ENDED", "upstream")
       case "gemini_server_error", "gemini_failed_turn":
         return ("GENERATION_FAILED", "upstream")
+      case "gemini_task_limit_exceeded":
+        return ("TASK_LIMIT_EXCEEDED", "upstream")
       case "queue_expired":
         return ("QUEUE_EXPIRED", "operator")
       case "folder_not_connected", "folder_or_project_moved_or_missing":
@@ -654,13 +656,40 @@ struct WorkerClient {
     if limit == nil || (limit ?? 0) <= 0 {
       limit = maxRunning
     }
-    if let limit, limit > 0, inflight.count >= limit {
+    if let rawLimit = limit {
+      limit = min(rawLimit, Preferences.maxRunningRange.upperBound)
+    }
+    if let observedLimit = snap?["observed_task_limit"] as? Int, observedLimit > 0 {
+      limit = min(limit ?? observedLimit, observedLimit)
+    }
+    let externalRunning = max(0, (snap?["external_running"] as? Int) ?? 0)
+    let cooldownS = max(0, (snap?["task_limit_cooldown_s"] as? Int) ?? 0)
+    if cooldownS > 0 {
+      let capText = limit.map(String.init) ?? String(Preferences.maxRunningRange.upperBound)
       return [
         "wait_reason": "capacity_limit",
         "wait_hint": L(
+          "Gemini 提示运行中任务已达上限（\(capText) 个），正在退避冷却（约 \(cooldownS) 秒）等待空闲槽位。",
+          "Gemini reported its concurrent task limit (\(capText)); cooling down (~\(cooldownS)s) for an open slot.",
+          lang: lang),
+      ]
+    }
+    if let limit, limit > 0, inflight.count + externalRunning >= limit {
+      let hint: String
+      if externalRunning > 0 {
+        hint = L(
+          "Gemini 运行中任务已达上限（队列 \(inflight.count) + 手动 \(externalRunning) / 上限 \(limit)），等待空闲槽位。",
+          "Gemini active tasks reached limit (queued \(inflight.count) + manual \(externalRunning) / max \(limit)); waiting for an open slot.",
+          lang: lang)
+      } else {
+        hint = L(
           "当前并发数已达上限（max_running=\(limit)），等待空闲槽位。",
           "Concurrency limit reached (max_running=\(limit)); waiting for an open slot.",
-          lang: lang),
+          lang: lang)
+      }
+      return [
+        "wait_reason": "capacity_limit",
+        "wait_hint": hint,
       ]
     }
     return ["wait_reason": "dispatch_pending"]
@@ -786,6 +815,8 @@ struct WorkerClient {
         return "inspect_workspace_before_retry"
       case "gemini_server_error":
         return "retry_with_new_request_id_after_inspect"
+      case "gemini_task_limit_exceeded":
+        return "wait_for_running_tasks_then_retry"
       case "queue_expired":
         return "resubmit_if_still_needed"
       default:
@@ -970,7 +1001,8 @@ struct WorkerClient {
     let chatCfg = (config["chat"] as? [String: Any]) ?? [:]
     let taskCfg = (config["task"] as? [String: Any]) ?? [:]
     let customModels = (config["custom_models"] as? [String]) ?? []
-    let maxRunning = (config["max_running"] as? Int) ?? Preferences.defaultMaxRunning
+    let rawMaxRunning = (config["max_running"] as? Int) ?? Preferences.defaultMaxRunning
+    let maxRunning = min(max(rawMaxRunning, Preferences.maxRunningRange.lowerBound), Preferences.maxRunningRange.upperBound)
     let genImgEnabled = mcpGenerateImageEnabled()
     let taskModels = Preferences.models + customModels.filter { !Preferences.models.contains($0) }
     let chatModels = ["auto"] + taskModels

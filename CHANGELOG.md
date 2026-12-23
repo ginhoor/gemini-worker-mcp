@@ -2,6 +2,16 @@
 
 All notable changes to **Gemini Worker MCP** are documented in this file.
 
+## [3.6.2] - 2026-12-23
+
+### Fixed
+- **Enforce Gemini's official 15-task hard concurrency limit and eliminate false `done` completions on task-limit refusal (`App/Settings.swift`, `App/Desktop.swift`, `App/Queue.swift`, `App/QueueStore.swift`, `App/WorkerClient.swift`, `App/GeminiAX.swift`, `App/MCPServer.swift`)**:
+  - Tightened `Preferences.maxRunningRange` (and Settings UI / MCP schema / docs) from `1...50` to `1...15` to match the official Gemini macOS desktop app's hard 15-task ceiling, while automatically clamping legacy `settings.json` values (`> 15`) down to `15` on load so existing installations upgrade seamlessly without `config_error`.
+  - Added dual-source pre-dispatch concurrency accounting (`evaluateConcurrencyGate` + `SidebarQueue.isActiveTask` + `Screen.allActiveSidebarConversationIDs`) combining Worker-managed running jobs with manually started active sidebar conversations (`进行中` / `需要注意` / `In progress` / `Needs attention`), keeping excess batch tasks safely `queued` instead of creating `超出任务数量上限` conversations.
+  - Added `parseGeminiTaskLimitReply` in `inspectTurn` (and `recover`) to detect Gemini's task-limit refusal replies (e.g., `当前正在运行的任务过多（上限：15 个）。请等待部分任务完成后再启动新任务。` / English / Traditional Chinese / Japanese / Korean equivalents) so rejected turns are **never** marked `done`; new-conversation refusals are safely auto-requeued via `QueueStore.requeueAfterTaskLimit` with cooldown backoff (up to 5 attempts before `error: gemini_task_limit_exceeded` / `TASK_LIMIT_EXCEEDED`).
+- **Harden `attach()` folder menu matching against transient batch `folder_not_connected` flakes (`App/Desktop.swift`)**:
+  - Added short polling (`until`) for SwiftUI `ConnectedFolderScrollMenuItem` rows to finish populating after opening the Folder menu, plus one automatic menu reopen retry before reporting `folder_not_connected`.
+
 ## [3.6.1] - 2026-12-23
 
 ### Fixed

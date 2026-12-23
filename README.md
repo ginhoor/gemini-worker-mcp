@@ -12,7 +12,7 @@
 
 ## 项目状态与功能概览
 
-**维护状态：活跃维护中。** 当前稳定版为 [v3.6.1](https://github.com/ginhoor/gemini-worker-mcp/releases/tag/v3.6.1)。主分支会运行 GitHub Actions CI，稳定版本通过 [GitHub Releases](https://github.com/ginhoor/gemini-worker-mcp/releases) 发布。欢迎通过 [Issues](https://github.com/ginhoor/gemini-worker-mcp/issues) 报告问题或提出功能建议，也欢迎按 [CONTRIBUTING.md](CONTRIBUTING.md) 提交 Pull Request。
+**维护状态：活跃维护中。** 当前稳定版为 [v3.6.2](https://github.com/ginhoor/gemini-worker-mcp/releases/tag/v3.6.2)。主分支会运行 GitHub Actions CI，稳定版本通过 [GitHub Releases](https://github.com/ginhoor/gemini-worker-mcp/releases) 发布。欢迎通过 [Issues](https://github.com/ginhoor/gemini-worker-mcp/issues) 报告问题或提出功能建议，也欢迎按 [CONTRIBUTING.md](CONTRIBUTING.md) 提交 Pull Request。
 
 | 能力 | 说明 |
 | --- | --- |
@@ -60,7 +60,7 @@
 - **Chat / Task 双模式 + 固定主目录工作起点**：
   - `chat`：纯讨论与方案评估，支持 `thinking` 思考档位（`low` / `medium` / `high`）；
   - `task`：关联本地目录读写代码；默认 `fixed_home` 关联用户主目录 `$HOME`，每次派单用 `project` 指定工作起点，既支持跨同级项目读取，又能隔离并发边界。
-- **单客户端多对话真并发（默认 5 路，可调 1–50 路）**：在原生设置界面支持**直接输入数字或上下步进调节** `max_running`（默认 `5`，最高可设为 `50`）。同一仓库内，只要为不同子任务传入**互不相交的已存在子目录**（例如 `src/vm`、`src/gfx`、`src/platform` 或独立 worktree），Worker 会并发打开多条 Gemini 会话同时推进；相同或父子重叠目录自动串行保护防写冲突，并在 `status` / `health_check` 明确回报 `wait_reason: "project_overlap"`。
+- **单客户端多对话真并发（默认 5 路，可调 1–15 路）**：在原生设置界面支持**直接输入数字或上下步进调节** `max_running`（默认 `5`，最高可设为 `15`，对齐 Gemini 官方 15 任务并发硬上限，并自动计入用户在 Gemini 侧栏手动发起的进行中任务；超出时留在队列等待，拒单绝不误判为 `done`）。同一仓库内，只要为不同子任务传入**互不相交的已存在子目录**（例如 `src/vm`、`src/gfx`、`src/platform` 或独立 worktree），Worker 会并发打开多条 Gemini 会话同时推进；相同或父子重叠目录自动串行保护防写冲突，并在 `status` / `health_check` 明确回报 `wait_reason: "project_overlap"`。
 - **活跃内容指纹续期 + 无进展自动停止**：取消易误杀长任务的“总时长硬上限”。只要回复区持续有新输出或工具进展就自动续期（实测可稳定跑完 70–90 分钟复杂工程任务）；连续 `timeout` 秒（默认 600 秒 = 10 分钟）零新进展则自动校验并停止卡死任务，同时清理退回输入框的本任务草稿防止自锁。
 - **[生成和回收图片](#生成和回收图片)** 支持 Chat、Task 和追问中的生成图片。默认返回 PNG 路径，可按需附上标准 MCP 预览图或原尺寸图片。
 - **官方 `Copy response` 无损 Markdown 回收**：优先通过回复底部的官方「Copy response」按钮采集完整原始 Markdown（完整保留超长文本、代码块与表格），采集前自动快照并在读取后还原系统剪贴板（若期间用户复制了新内容则不覆盖）。
@@ -97,7 +97,7 @@
     </td>
     <td align="center" width="33%">
       <a href="docs/images/settings-schedule.png"><img src="docs/images/settings-schedule.png" alt="后台运行与并发调度设置" /></a><br />
-      <sub><b>后台运行与调度</b> · 1–50 可调并发输入与额度自动采样</sub>
+      <sub><b>后台运行与调度</b> · 1–15 可调并发输入与额度自动采样</sub>
     </td>
     <td align="center" width="33%">
       <a href="docs/images/settings-approvals.png"><img src="docs/images/settings-approvals.png" alt="授权与审批设置" /></a><br />
@@ -110,7 +110,7 @@
 
 ## 并发上限与 Gemini 官方限制说明
 
-本项目的本地调度上限 `max_running` 支持在设置窗口中**手动输入数字或点击上下步进（支持键盘 `↑` / `↓`）**，**默认 `5`，范围 `1–50`**。在实际调高并发数之前，建议先了解 **Gemini macOS 客户端与 Google 官方层面的真实边界**：
+本项目的本地调度上限 `max_running` 支持在设置窗口中**手动输入数字或点击上下步进（支持键盘 `↑` / `↓`）**，**默认 `5`，范围 `1–15`**（对齐 Gemini macOS 官方桌面端的 15 任务并发硬上限；旧版配置若高于 `15` 会自动钳位为 `15`）。在实际调高并发数之前，建议先了解 **Gemini macOS 客户端与 Google 官方层面的真实边界**：
 
 1. **Tasks（任务）并发硬上限：最多 15 个同时运行（官方帮助文档明确说明）**
    - 据 Google 官方帮助文档（*Create & manage schedules for tasks in Gemini*），同一时间最多允许 **15 个 Task** 并行运行；达到 15 个后，新提交或到点触发的定时任务都会被挡住，需等在途任务结束。
@@ -124,7 +124,7 @@
 4. **Computer Use / 本地操作任务的隐性并发制约**
    - 官方未另行公布 Computer Use 专属并行数上限；它虽在独立后台窗口执行、不抢占主鼠标键盘，但并发多路本地操作时容易受本机内存 / CPU 资源、系统权限审批弹窗，以及同文件 / 同应用状态冲突限制。
 
-> **实践建议**：日常多轨编码推荐沿用默认 `5`；若机器内存充足且均为短平快调研或 Chat 并发，可按需在设置中调高（最高 `50`），同时留意官方 15 路 Task 硬上限与 5 小时算力窗口消耗。
+> **实践建议**：日常多轨编码推荐沿用默认 `5`；若机器内存充足且需要高并发批量任务，可按需在设置中调高（最高 `15`），超出部分会自动留在本地队列等待空闲槽位（同时自动计入 Gemini 侧栏中手动启动的运行中任务），并请留意 5 小时算力窗口消耗。
 
 ---
 

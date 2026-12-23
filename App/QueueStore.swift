@@ -362,6 +362,7 @@ final class QueueStore {
   func expireStaleQueued(
     maxAge: TimeInterval = TimeInterval(Preferences.defaultQueueExpireSeconds),
     capacity: Int? = nil,
+    externalRunningCount: Int = 0,
     nowTS: Double = Date().timeIntervalSince1970
   ) throws {
     guard maxAge > 0 else { return }
@@ -371,7 +372,9 @@ final class QueueStore {
 
     let activeRows = try query(
       "SELECT conversation, request FROM jobs WHERE state IN ('starting','sending','running')")
-    let atCapacity = (capacity ?? 0) > 0 && activeRows.count >= (capacity ?? 0)
+    let effectiveCapacity = capacity.map { min($0, Preferences.maxRunningRange.upperBound) } ?? 0
+    let atCapacity =
+      effectiveCapacity > 0 && (activeRows.count + max(0, externalRunningCount)) >= effectiveCapacity
     let activeScopes = activeRows.compactMap {
       Self.decodeRequest($0["request"] as? String)?.workScope
     }
@@ -445,6 +448,25 @@ final class QueueStore {
         "UPDATE jobs SET state='queued' WHERE id=? AND state='starting'",
         [.text(id)])
     }
+    let ok = changes == 1
+    if ok { QueueNotify.postQueueChanged() }
+    return ok
+  }
+
+  /// Safely requeues a running new-conversation job after Gemini explicitly refused to start it
+  /// due to its concurrent task limit (e.g. 15 running tasks) without executing any turn work.
+  @discardableResult
+  func requeueAfterTaskLimit(
+    _ id: String, nowTS: Double = Date().timeIntervalSince1970
+  ) throws -> Bool {
+    try exec(
+      """
+      UPDATE jobs
+      SET state='queued', changed=?, conversation=NULL, actual_model=NULL, restored=0,
+          error=NULL, answer=NULL, incomplete=0
+      WHERE id=? AND state='running'
+      """,
+      [.double(nowTS), .text(id)])
     let ok = changes == 1
     if ok { QueueNotify.postQueueChanged() }
     return ok
