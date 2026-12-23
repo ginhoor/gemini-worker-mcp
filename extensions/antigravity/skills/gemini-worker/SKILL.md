@@ -60,7 +60,7 @@ description: >-
      ```
      任务健康运行期间完全静默（0 LLM Token）；任一任务完成/报错/超时或队列遇到持续 UI 阻塞时，命令立即退出并输出紧凑 JSON 唤醒原会话（即便主会话中途提前停止也能自愈续接）。唤醒后再对已完成的 `job_id` 调 `result_by_id(job_id=..., wait_seconds=0)` 取正文。
    - **短任务即时等待**：调 `result_by_id(job_id=..., wait_seconds=45)`；轻量查状态与运行中静默秒数（`idle_s`）用 `status(job_id=...)`。
-   - **输入框草稿静默排队等待**：若 `submit` / `result_by_id` 返回 `wait_reason` 为 `draft_present` / `busy_or_draft` / `existing_attachment`（且 `client_action: "watch_or_wait"`），说明当前 Gemini 输入框有未发送草稿或附件，任务已安全留在队列中；**不要打断用户或调用 `clear_blocker`**，直接继续挂着 `watch` 静默等待，前方草稿发送或清空后会自动续跑。
+   - **输入框草稿静默排队等待**：若 `submit` / `result_by_id` 返回 `wait_reason` 为 `draft_present` / `busy_or_draft` / `existing_attachment`（且 `client_action: "watch_or_wait"`），说明当前 Gemini 输入框有未发送草稿或附件，任务已安全留在队列中；**不要打断用户或调用 `clear_blocker`**，直接继续挂着 `watch` 静默等待（默认前 10 分钟完全静默，前方草稿发送或清空后自动续跑；仅当草稿连续无人处理满 10 分钟仍未消失时，`watch` 才会提前提醒，防止排队满 1 小时过期）。
    - **防死锁短路与远程授权清理**：若 `submit`、`watch` 或 `result_by_id` 返回了 `blocked_reason`（如 `menu_or_dialog_open` / `dialog_or_minimized` / `need_one_gemini_window` / `open_sidebar` / `open_gemini` / `paused` 等结构性阻塞，或取消中遇阻），**立即停止等待**，向用户汇报 `job_id` 与具体的 `blocked_reason`：
      - **严禁未经用户同意自动清空**：先询问用户是否授权远程清空未发送草稿/残留附件/菜单（或一并取消排队任务）；
      - **仅当用户本轮明确确认后**，调用 `clear_blocker(confirm_clear=True, clear_draft=True, cancel_queued=...)`，清理后再继续等待原任务。

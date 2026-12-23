@@ -3272,5 +3272,45 @@ final class GeminiWorkerTests: XCTestCase {
     XCTAssertEqual(cancelBlockedWatch["event"] as? String, "worker_blocked")
     XCTAssertEqual(cancelBlockedWatch["worker_state"] as? String, "draft_present")
     XCTAssertEqual(cancelBlockedWatch["cancel_requested_ids"] as? [String], [runID])
+
+    // 4. Media Studio gallery element matching and disabled send_button idle tolerance.
+    XCTAssertTrue(isMediaStudioGalleryElement(id: "media_gen_gallery_card_2ee3fac1"))
+    XCTAssertTrue(isMediaStudioGalleryElement(id: "media_gen_filter_tab_featured"))
+    XCTAssertTrue(isMediaStudioGalleryElement(id: "media_gen_template_cinematic"))
+    XCTAssertFalse(isMediaStudioGalleryElement(id: "tab_stop_model_selector"))
+    XCTAssertFalse(isMediaStudioGalleryElement(id: "send_button"))
+
+    XCTAssertFalse(
+      isBusyOrSendReady(
+        hasStopButton: false, leavingRunning: false, hasSendButton: true, sendButtonEnabled: false))
+    XCTAssertTrue(
+      isBusyOrSendReady(
+        hasStopButton: false, leavingRunning: false, hasSendButton: true, sendButtonEnabled: true))
+    XCTAssertTrue(
+      isBusyOrSendReady(
+        hasStopButton: true, leavingRunning: false, hasSendButton: false, sendButtonEnabled: false))
+    XCTAssertFalse(
+      isBusyOrSendReady(
+        hasStopButton: true, leavingRunning: true, hasSendButton: true, sendButtonEnabled: false))
+
+    // 5. Abandoned-draft escalation: watch waits quietly below composerBlockerGrace, then alerts once exceeded.
+    let abandonedSub = try client.enqueue(
+      request: try client.plan(prompt: "Abandoned draft escalation test", mode: "chat"),
+      requestID: "draft-abandoned-escalate"
+    )
+    let abandonedID = try XCTUnwrap(abandonedSub["job_id"] as? String)
+    try Data(#"{"state":"busy_or_draft","running":0,"queued":1}"#.utf8)
+      .write(to: dir.appendingPathComponent("ready.json"))
+    let escalated = try client.watch(
+      jobIDs: [abandonedID],
+      pollSeconds: 0.05,
+      maxWait: 2.0,
+      blockerGrace: 0.1,
+      composerBlockerGrace: 0.25
+    )
+    XCTAssertEqual(escalated["event"] as? String, "worker_blocked")
+    XCTAssertEqual(escalated["worker_state"] as? String, "busy_or_draft")
+    XCTAssertEqual(escalated["client_action"] as? String, "ask_user_before_clear_blocker")
+    XCTAssertNotNil(escalated["composer_wait_elapsed_s"] as? Int)
   }
 }

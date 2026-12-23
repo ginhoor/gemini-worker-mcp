@@ -684,8 +684,15 @@ struct Screen {
     }
     let activeBox = try requireBox()
     try require(ax(activeBox, "AXValue") as? String == "", "draft_present")
+    let sendBtn = button("send_button")
+    let sendEnabled = sendBtn.map { (ax($0, kAXEnabledAttribute) as? Bool) != false } ?? false
     try require(
-      (leavingRunning || button("stop_button") == nil) && button("send_button") == nil,
+      !isBusyOrSendReady(
+        hasStopButton: button("stop_button") != nil,
+        leavingRunning: leavingRunning,
+        hasSendButton: sendBtn != nil,
+        sendButtonEnabled: sendEnabled
+      ),
       "busy_or_draft")
     try require(
       !controls.contains { $0.role == "AXMenu" } && selector?.children.isEmpty == true,
@@ -696,6 +703,23 @@ struct Screen {
     return pane.children.filter { $0.role == "AXScrollArea" }.compactMap { $0.children.first }
       .flatMap { $0.children }.filter { $0.role == "AXRow" }
   }
+}
+
+func isBusyOrSendReady(
+  hasStopButton: Bool,
+  leavingRunning: Bool,
+  hasSendButton: Bool,
+  sendButtonEnabled: Bool
+) -> Bool {
+  let stopBlocking = hasStopButton && !leavingRunning
+  let sendBlocking = hasSendButton && sendButtonEnabled
+  return stopBlocking || sendBlocking
+}
+
+func isMediaStudioGalleryElement(id: String) -> Bool {
+  id.hasPrefix("media_gen_gallery_")
+    || id.hasPrefix("media_gen_filter_tab_")
+    || id.hasPrefix("media_gen_template_")
 }
 
 let builtInModelNames = ["hydrogen", "neon", "carbon"]
@@ -1176,15 +1200,29 @@ private let createVideoMenuItemLabels: Set<String> = [
 ]
 
 func hasActiveMediaToolComposer(in pane: AX) -> Bool {
-  for node in pane.walk(5, limit: 120) where node.role == "AXButton" {
+  var hasModelSelector = false
+  var hasMediaTool = false
+  for node in pane.walk(6, limit: 220) {
+    let id = node.id
+    if isMediaStudioGalleryElement(id: id) {
+      // Standalone Image/Video Studio sidebar tabs render gallery cards and filter tabs
+      // (and no model selector); treat them as unselected sidebar state so auto-recovery
+      // can switch cleanly back to New Chat when empty.
+      return false
+    }
+    guard node.role == "AXButton" else { continue }
+    if id == "tab_stop_model_selector" {
+      hasModelSelector = true
+      continue
+    }
     let lbl = node.label
     if isRemoveToolLabel(lbl) || videoDurationButtonLabels.contains(lbl)
       || videoAspectButtonLabels.contains(lbl) || videoFormatButtonLabels.contains(lbl)
     {
-      return true
+      hasMediaTool = true
     }
   }
-  return false
+  return hasModelSelector && hasMediaTool
 }
 
 private func hasRemoveAttachmentAction(_ button: AX) -> Bool {
@@ -3966,9 +4004,22 @@ private func tryRestoreSidebarSelectionIfEmpty(_ app: AX) -> Bool {
   else { return false }
   let left = split.children[0]
   let right = split.children[2]
-  // Never switch away if the user has an unsent draft in the composer.
-  if let resolved = resolveComposerPanel(in: right), !resolved.box.text.isEmpty {
-    return false
+  // Never switch away if the user has an unsent draft or active attachment in the composer.
+  if let resolved = resolveComposerPanel(in: right) {
+    if !resolved.box.text.isEmpty {
+      return false
+    }
+    let panelControls = resolved.panel.children
+    if let sendBtn = panelControls.first(where: { $0.id == "send_button" }),
+      (ax(sendBtn, kAXEnabledAttribute) as? Bool) != false
+    {
+      return false
+    }
+    if panelControls.contains(where: {
+      $0.role == "AXButton" && (isAttachmentPreviewLabel($0.label) || isRemoveSelectionLabel($0.label))
+    }) {
+      return false
+    }
   }
   let controls = left.children
   guard let target = findNewChatSidebarButton(in: controls) else { return false }
