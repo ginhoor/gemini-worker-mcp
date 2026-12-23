@@ -147,8 +147,11 @@ struct WorkerStatus {
   }
 }
 
-func idleProbeIntervalSeconds(state: String) -> Double {
-  (state == "ready" || state == "paused") ? 15.0 : 5.0
+func idleProbeIntervalSeconds(state: String, hasWaiting: Bool = false) -> Double {
+  if hasWaiting && (WorkerClient.composerWaitStates.contains(state) || state == "user_interacting") {
+    return 2.0
+  }
+  return (state == "ready" || state == "paused") ? 15.0 : 5.0
 }
 
 func pollIntervalSeconds(activeCount: Int) -> Double {
@@ -392,6 +395,8 @@ final class DesktopQueue {
   private var lastUsageAttempt = -1e9
   private var lastWindowAutoRecover = -1e9
   private var lastGeminiAutoRestart = -1e9
+  private var lastComposerWaitLogAt = -1e9
+  private var lastComposerWaitLogState: String?
   private var lastAutoPrune = -1e9
   private var lastAutoPrunePolicy: (Int, Int)?
   private var latestUsage: UsageSnapshot?
@@ -533,11 +538,24 @@ final class DesktopQueue {
       info["model"] = modelName(screen.selector?.label ?? "", extraModels: extraModels) ?? "unknown"
       info["mode"] = screen.mode ?? "conversation"
       snap.state = paused ? "paused" : (active.isEmpty ? "ready" : "busy")
+      let knownPrompts =
+        (!waiting.isEmpty || !active.isEmpty || retry != nil || snapshot.state == "draft_present"
+          || snapshot.state == "busy_or_draft")
+        ? recentWorkerPrompts(jobs)
+        : []
       if let retry {
-        try recover(jobs, app, retry, active: active, extraModels: extraModels)
+        try recover(
+          jobs, app, retry, active: active, extraModels: extraModels,
+          recentWorkerPrompts: knownPrompts)
       } else {
         do {
-          if active.isEmpty { try screen.idle() }
+          let readyScreen: Screen
+          if active.isEmpty {
+            readyScreen = try ensureIdleScreen(
+              app, screen, recentWorkerPrompts: knownPrompts)
+          } else {
+            readyScreen = screen
+          }
           if limit == nil { snap.state = "config_error" }
           if !probe && maint == nil {
             if active.isEmpty && waiting.isEmpty && !paused,
@@ -562,8 +580,8 @@ final class DesktopQueue {
               }
             } else {
               try schedule(
-                jobs, app, screen, active, waiting, paused ? 0 : (limit ?? 0),
-                extraModels: extraModels)
+                jobs, app, readyScreen, active, waiting, paused ? 0 : (limit ?? 0),
+                extraModels: extraModels, recentWorkerPrompts: knownPrompts)
               if usageDue {
                 attemptAutoUsageRefresh(
                   app,
@@ -576,14 +594,17 @@ final class DesktopQueue {
         } catch let e as Problem
           where e.message == "draft_present" || e.message == "busy_or_draft"
         {
-          if tryAutoClearReturnedWorkerDraft(app, recentWorkerPrompts: recentWorkerPrompts(jobs)) {
+          if !canDrive(app) {
+            throw Problem("user_interacting")
+          }
+          if tryAutoClearReturnedWorkerDraft(app, recentWorkerPrompts: knownPrompts) {
             let fresh = try Screen(app)
             if active.isEmpty { try fresh.idle() }
             if limit == nil { snap.state = "config_error" }
             if !probe && maint == nil {
               try schedule(
                 jobs, app, fresh, active, waiting, paused ? 0 : (limit ?? 0),
-                extraModels: extraModels)
+                extraModels: extraModels, recentWorkerPrompts: knownPrompts)
               if usageDue {
                 attemptAutoUsageRefresh(
                   app,
@@ -593,6 +614,16 @@ final class DesktopQueue {
               }
             }
           } else {
+            if !waiting.isEmpty
+              && (lastComposerWaitLogState != e.message || now - lastComposerWaitLogAt >= 60.0)
+            {
+              lastComposerWaitLogAt = now
+              lastComposerWaitLogState = e.message
+              let draftLen = (try? Screen(app))?.boxText.count ?? 0
+              log(
+                "检测到 Gemini 输入框占用（\(e.message)，字符数 \(draftLen)），\(waiting.count) 个排队任务保持等待，前方草稿消失后自动继续。"
+              )
+            }
             throw e
           }
         }
@@ -698,14 +729,15 @@ final class DesktopQueue {
   }
 
   private func recentWorkerPrompts(_ jobs: QueueStore) -> [String] {
-    guard
-      let rows = try? jobs.queryRecords("SELECT request FROM jobs ORDER BY rowid DESC LIMIT 50")
-    else {
-      return []
-    }
+    let activeRows =
+      (try? jobs.queryRecords(
+        "SELECT request FROM jobs WHERE state IN ('queued','starting','sending','running') ORDER BY rowid DESC LIMIT 100"
+      )) ?? []
+    let recentRows =
+      (try? jobs.queryRecords("SELECT request FROM jobs ORDER BY rowid DESC LIMIT 100")) ?? []
     var prompts: [String] = []
     var seen: Set<String> = []
-    for row in rows {
+    for row in activeRows + recentRows {
       guard let raw = row["request"],
         let req = try? JSONDecoder().decode(Request.self, from: Data(raw.utf8)),
         let prompt = req.prompt?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -719,7 +751,7 @@ final class DesktopQueue {
 
   private func schedule(
     _ jobs: QueueStore, _ app: AX, _ screen: Screen, _ active: [Record], _ waiting: [Record],
-    _ capacity: Int, extraModels: [String]
+    _ capacity: Int, extraModels: [String], recentWorkerPrompts: [String] = []
   ) throws {
     let activeIDs = Set(active.compactMap { $0["id"] })
     let liveIDs = activeIDs.union(waiting.compactMap { $0["id"] })
@@ -794,10 +826,13 @@ final class DesktopQueue {
         if let cid = r.conversation, active.contains(where: { $0["conversation"] == cid }) {
           continue
         }
-        try screen.idle(leavingRunning: leavingManagedRunning)
+        let readyForLaunch = try ensureIdleScreen(
+          app, screen, leavingRunning: leavingManagedRunning,
+          recentWorkerPrompts: recentWorkerPrompts)
         try require(canDrive(app), "user_interacting")
         try launch(
-          jobs, app, screen, job, r, leavingRunning: leavingManagedRunning, extraModels: extraModels
+          jobs, app, readyForLaunch, job, r, leavingRunning: leavingManagedRunning,
+          extraModels: extraModels
         )
         return
       }
@@ -850,7 +885,8 @@ final class DesktopQueue {
         previousFingerprint: lastFingerprint[id],
         stopIfStalled: stallCandidate,
         allowAutoApprove: true,
-        extraModels: extraModels
+        extraModels: extraModels,
+        recentWorkerPrompts: recentWorkerPrompts
       ) {
       case .complete(let reply):
         lastActivity.removeValue(forKey: id)
@@ -1189,7 +1225,8 @@ final class DesktopQueue {
   }
 
   private func recover(
-    _ jobs: QueueStore, _ app: AX, _ job: Record, active: [Record], extraModels: [String] = []
+    _ jobs: QueueStore, _ app: AX, _ job: Record, active: [Record], extraModels: [String] = [],
+    recentWorkerPrompts: [String] = []
   ) throws {
     guard let id = job["id"], let cid = job["conversation"] else { return }
     do {
@@ -1204,7 +1241,8 @@ final class DesktopQueue {
         currentOnly: !allowSwitch,
         allowFollowingTurns: allowFollowing,
         managedRunningConversations: managedRunning,
-        extraModels: extraModels
+        extraModels: extraModels,
+        recentWorkerPrompts: recentWorkerPrompts
       )
       switch inspection {
       case .complete(let reply):

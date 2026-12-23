@@ -2,6 +2,15 @@
 
 All notable changes to **Gemini Worker MCP** are documented in this file.
 
+## [3.7.1] - 2026-12-23
+
+### Fixed
+- **Silent queue-wait & auto-recovery for transient `draft_present` / composer-busy states (`App/Desktop.swift`, `App/Queue.swift`, `App/WorkerClient.swift`)**:
+  - Routed `Queue.tick`, `Queue.schedule`, and `Desktop.select` through `ensureIdleScreen` (0.25s SwiftUI AX settling + bounced Worker draft auto-clear) instead of raw `screen.idle()`, eliminating transient false `draft_present` hits during rapid concurrent multi-conversation polling.
+  - Hardened `shouldAutoClearReturnedDraft` (`normalizeDraftComparisonText`) to normalize `\r\n`, trailing line spaces, and attachment placeholder `\u{fffc}` when matching exact bounced Worker prompts (expanding `recentWorkerPrompts` to prioritize active/queued prompts + last 100 jobs), while strictly preserving genuine user drafts untouched.
+  - Stopped misclassifying active user typing/clicking (`!canDrive(app)`) as `draft_present` (reports `user_interacting` instead), shortened composer-wait probe intervals to `2.0s` when queued jobs are waiting, and added throttled privacy-clean diagnostic logging (no prompt content).
+  - Converted composer occupancy states (`draft_present`, `busy_or_draft`, `existing_attachment`) into non-interrupting queue-wait states (`wait_reason`, `client_action: "watch_or_wait"`): `submit`, `result_by_id`, and `watch` stay quietly parked in the queue at 0 LLM tokens and auto-resume the moment the draft clears, while structural blockers (`open_gemini`, `need_one_gemini_window`, `open_sidebar`, `dialog_or_minimized`, `paused`, etc.) and explicit `cancel_requested` stops continue to alert promptly.
+
 ## [3.7.0] - 2026-12-23
 
 ### Added

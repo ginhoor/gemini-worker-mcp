@@ -357,8 +357,9 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
         self.assertEqual(multi_evt["remaining_active_ids"], [job2["job_id"]])
         self.assertIn(f"watch {job2['job_id']}", multi_evt["watch_remaining_command"])
 
-        # Running-only job under persistent UI blocker (draft_present) surfaces blocked_reason & wakes watch,
-        # while 'paused' does NOT falsely block running job polling.
+        # Composer draft_present stays quietly in queue/watch (no hard blocker abort),
+        # while structural UI blockers (e.g. need_one_gemini_window) still surface blocked_reason & wake watch,
+        # and 'paused' does NOT falsely block running job polling.
         (self.data_dir / "ready.json").write_text(
             json.dumps({"state": "paused", "running": 1, "queued": 0, "max_running": 5}),
             encoding="utf-8",
@@ -370,22 +371,31 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
             json.dumps({"state": "draft_present", "running": 1, "queued": 0, "max_running": 5}),
             encoding="utf-8",
         )
+        draft_status = json.loads(self._run_cli("status", job2["job_id"]).stdout)
+        self.assertNotIn("blocked_reason", draft_status)
+        self.assertEqual(draft_status["wait_reason"], "draft_present")
+        self.assertEqual(draft_status["client_action"], "watch_or_wait")
+
+        (self.data_dir / "ready.json").write_text(
+            json.dumps({"state": "need_one_gemini_window", "running": 1, "queued": 0, "max_running": 5}),
+            encoding="utf-8",
+        )
         blocked_status = json.loads(self._run_cli("status", job2["job_id"]).stdout)
-        self.assertEqual(blocked_status["worker_state"], "draft_present")
+        self.assertEqual(blocked_status["worker_state"], "need_one_gemini_window")
         self.assertIn("blocked_reason", blocked_status)
         self.assertEqual(blocked_status["client_action"], "ask_user_before_clear_blocker")
 
         t0 = time.monotonic()
         short_res = json.loads(self._run_cli("result", job2["job_id"], "--wait", "10").stdout)
         self.assertLess(time.monotonic() - t0, 6.0)
-        self.assertEqual(short_res["worker_state"], "draft_present")
+        self.assertEqual(short_res["worker_state"], "need_one_gemini_window")
         self.assertIn("blocked_reason", short_res)
 
         blocked_evt = json.loads(
             self._run_cli("watch", job2["job_id"], "--poll", "0.1", "--max-wait", "8").stdout
         )
         self.assertEqual(blocked_evt["event"], "worker_blocked")
-        self.assertEqual(blocked_evt["worker_state"], "draft_present")
+        self.assertEqual(blocked_evt["worker_state"], "need_one_gemini_window")
         self.assertEqual(blocked_evt["client_action"], "ask_user_before_clear_blocker")
 
     def test_history_wal_and_prune_retention(self) -> None:
