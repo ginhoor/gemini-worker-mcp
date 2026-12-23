@@ -7,6 +7,8 @@ struct CollectedReply {
   var text: String
   var images: [ReplyImage] = []
   var imageError: String?
+  var videos: [ReplyVideo] = []
+  var videoError: String?
   var actualModel: String? = nil
 }
 

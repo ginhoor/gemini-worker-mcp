@@ -89,7 +89,7 @@ struct WorkerPaths {
       "retention_max_jobs": Preferences.defaultRetentionMaxJobs,
       "queue_expire_seconds": Preferences.defaultQueueExpireSeconds,
       "check_for_updates": Preferences.defaultCheckForUpdates,
-      "mcp_tools": ["generate_image": true],
+      "mcp_tools": ["generate_image": true, "generate_video": true],
       "custom_models": [String](),
       "folders": [String: String](),
     ]
@@ -859,7 +859,9 @@ final class DesktopQueue {
         awaitingInput.removeValue(forKey: id)
         attentionCooldown.removeValue(forKey: id)
         taskLimitRequeueCounts.removeValue(forKey: id)
-        try jobs.finishReply(id, reply, exportTo: r.imageOutputDirectory, from: ["running"])
+        try jobs.finishReply(
+          id, reply, exportTo: r.imageOutputDirectory, videoExportTo: r.videoOutputDirectory,
+          from: ["running"])
       case .taskLimitExceeded(let reportedLimit):
         lastActivity.removeValue(forKey: id)
         lastActivityWall.removeValue(forKey: id)
@@ -1194,9 +1196,10 @@ final class DesktopQueue {
       let allowFollowing = job["state"] == "done"
       let allowSwitch = (job["allow_switch"] ?? "1") != "0"
       let managedRunning = Set(active.compactMap { $0["conversation"] })
+      let req = try request(job)
       let inspection = try inspectTurn(
         app,
-        request(job),
+        req,
         cid,
         currentOnly: !allowSwitch,
         allowFollowingTurns: allowFollowing,
@@ -1205,7 +1208,13 @@ final class DesktopQueue {
       )
       switch inspection {
       case .complete(let reply):
-        try jobs.finishReply(id, reply, from: ["done", "unconfirmed"])
+        try jobs.finishReply(
+          id,
+          reply,
+          exportTo: req.imageOutputDirectory,
+          videoExportTo: req.videoOutputDirectory,
+          from: ["done", "unconfirmed"]
+        )
         try jobs.exec("DELETE FROM recovery WHERE id=?", [.text(id)])
         QueueNotify.postQueueChanged()
       case .taskLimitExceeded:

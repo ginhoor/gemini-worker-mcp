@@ -27,6 +27,11 @@ description: >-
 - **特殊情况**：如果用户口头说「交给 Gemini Chat 去调查」，但实际内容明确需要读取本机项目文件或代码库，改用 `mode="task"`（`chat` 无法访问本地目录），并在向用户回报时简短说明已切为 `task` 模式。
 - **只读与边界约束**：当用户要求「只读调查 / 分析 / 审阅 / 不修改文件」时，在 `prompt` 中明确写入：「本轮只读调查分析，不修改任何文件；如需改文件或额外系统权限，请列出待办并交回派单方。」
 
+### 图片与视频生成及回收（Worker 3.7.0+）
+
+- **生图**：调用 `generate_image(prompt=..., aspect_ratio="1:1", attachments=[...], request_id=...)`。仅本机 stdio 支持 `output_dir` 导出和最多 5 张参考图。
+- **生视频（Gemini Omni）**：调用 `generate_video(prompt=..., duration=10|15, aspect_ratio="16:9"|"9:16", format="video"|"gif", attachments=[最多5张参考图], output_dir=..., request_id=...)`；完成后调 `result_by_id(job_id=..., image_mode="preview")` 获取 `videos[]`（本机 MP4/GIF 路径与宽高/时长/fps/音轨元数据）及原生 **2×2 关键帧预览拼图**，并可直接 `followup` 续拍或编辑镜头。
+
 ## 2. 项目目录与多轨并行规范
 
 默认推荐开启 `task.fixed_home`（Gemini 固定关联当前 macOS 用户主目录 `$HOME`，`project` 标记本次任务的工作起点，不缩小关联范围，Gemini 可按需读取主目录下的同级项目并遵循对应 `AGENTS.md`）。派单方**不要**把大段无关仓库文档复制塞进 `prompt`。

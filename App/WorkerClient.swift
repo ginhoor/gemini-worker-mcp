@@ -541,6 +541,53 @@ struct WorkerClient {
     return request
   }
 
+  func planVideo(
+    prompt: String,
+    model: String?,
+    duration: Int? = 10,
+    aspectRatio: String? = "16:9",
+    format: String? = "video",
+    outputDir: String? = nil,
+    timeout: Int = 600,
+    attachments: [String]? = nil
+  ) throws -> [String: Any] {
+    let description = try validatePrompt(prompt, timeout: timeout).prompt
+    let normalizedFormat = (format ?? "video").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    try require(
+      normalizedFormat == "video" || normalizedFormat == "gif",
+      "Use video format 'video' (MP4) or 'gif'.")
+    let normalizedDuration: Int?
+    if normalizedFormat == "gif" {
+      normalizedDuration = nil
+    } else {
+      let dur = duration ?? 10
+      try require(dur == 10 || dur == 15, "Use video duration 10 or 15 seconds (Gemini Omni native durations).")
+      normalizedDuration = dur
+    }
+    let rawAspect = (aspectRatio ?? "16:9").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let normalizedAspect: String
+    switch rawAspect {
+    case "16:9", "landscape", "horizontal", "横向":
+      normalizedAspect = "16:9"
+    case "9:16", "portrait", "vertical", "纵向":
+      normalizedAspect = "9:16"
+    default:
+      throw Problem("Use video aspect_ratio '16:9' (landscape) or '9:16' (portrait).")
+    }
+    var request = try plan(
+      prompt: description, mode: "chat", model: model, timeout: timeout, attachments: attachments)
+    request["expectVideo"] = true
+    request["videoAspectRatio"] = normalizedAspect
+    request["videoFormat"] = normalizedFormat
+    if let normalizedDuration {
+      request["videoDuration"] = normalizedDuration
+    }
+    if let outputDir {
+      request["videoOutputDirectory"] = try resolveDirectory(outputDir, aliases: [:])
+    }
+    return request
+  }
+
   // MARK: - Queue Telemetry & Preview
 
   private func decodeJSONDict(_ text: String) -> [String: Any] {
@@ -919,6 +966,14 @@ struct WorkerClient {
             out["image_error"] = "invalid_image_manifest"
           }
         }
+        if let vJson = row.videoManifest {
+          let vStore = ReplyVideoStore(dataDir: dataDir, jobID: row.id)
+          if let vManifest = try? VideoManifest.decode(vJson) {
+            vManifest.addMetadata(to: &out, store: vStore)
+          } else {
+            out["video_error"] = "invalid_video_manifest"
+          }
+        }
       }
     } else if !Self.busyStates.contains(row.state) {
       let partial = row.answer?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1145,7 +1200,7 @@ struct WorkerClient {
       "defaults": ["chat": chatCfg, "task": taskCfg],
       "custom_models": customModels,
       "available_models": ["chat": ["auto"] + taskModels, "task": taskModels],
-      "mcp_tools": ["generate_image": mcpGenerateImageEnabled()],
+      "mcp_tools": ["generate_image": mcpGenerateImageEnabled(), "generate_video": true],
       "fixed_root": fixedRoot,
       "aliases": aliases,
       "usage": usageSnapshot() ?? NSNull(),
@@ -1252,9 +1307,14 @@ struct WorkerClient {
         throw Problem("Rephrase repeated prompts for unambiguous answer matching.")
       }
       var merged = old
-      // Export, image expectations, and per-turn attachments apply to a single call, never inherit them on followup.
+      // Export, media expectations, and per-turn attachments apply to a single call, never inherit them on followup.
       merged.removeValue(forKey: "imageOutputDirectory")
       merged.removeValue(forKey: "expectImage")
+      merged.removeValue(forKey: "videoOutputDirectory")
+      merged.removeValue(forKey: "expectVideo")
+      merged.removeValue(forKey: "videoDuration")
+      merged.removeValue(forKey: "videoAspectRatio")
+      merged.removeValue(forKey: "videoFormat")
       merged.removeValue(forKey: "attachments")
       if let newAtts = req["attachments"] as? [String], !newAtts.isEmpty {
         merged["attachments"] = newAtts
@@ -2791,6 +2851,45 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
     let req = try client.plan(
       prompt: text, mode: mode, model: model, thinking: thinking, folder: folder, timeout: timeout,
       project: project, attachments: attachments.isEmpty ? nil : attachments)
+    try printResult(try client.enqueue(request: req, requestID: requestID))
+    return 0
+  case "video":
+    var promptArg: String?
+    var model: String?
+    var duration: Int? = 10
+    var aspectRatio: String? = "16:9"
+    var format: String? = "video"
+    var outputDir: String?
+    var timeout = 600
+    var requestID: String?
+    var attachments: [String] = []
+    var i = 0
+    while i < rest.count {
+      let a = rest[i]
+      switch a {
+      case "--prompt": promptArg = try nextValue(&i, a)
+      case "--model": model = try nextValue(&i, a)
+      case "--duration":
+        guard let v = Int(try nextValue(&i, a)) else { throw CLIUsageError("Invalid --duration (use 10 or 15)") }
+        duration = v
+      case "--aspect-ratio", "--aspect": aspectRatio = try nextValue(&i, a)
+      case "--format": format = try nextValue(&i, a)
+      case "--output-dir": outputDir = try nextValue(&i, a)
+      case "--request-id": requestID = try nextValue(&i, a)
+      case "--attach", "--image", "--ref": attachments.append(try nextValue(&i, a))
+      case "--timeout":
+        guard let v = Int(try nextValue(&i, a)) else { throw CLIUsageError("Invalid --timeout") }
+        timeout = v
+      default:
+        throw CLIUsageError("Unknown option: \(a)")
+      }
+      i += 1
+    }
+    let text = readStdinIfNeeded(promptArg)
+    let req = try client.planVideo(
+      prompt: text, model: model, duration: duration, aspectRatio: aspectRatio,
+      format: format, outputDir: outputDir, timeout: timeout,
+      attachments: attachments.isEmpty ? nil : attachments)
     try printResult(try client.enqueue(request: req, requestID: requestID))
     return 0
   case "followup":

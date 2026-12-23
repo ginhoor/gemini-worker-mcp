@@ -25,6 +25,7 @@ EXPECTED_TOOLS = {
     "health_check",
     "submit",
     "generate_image",
+    "generate_video",
     "followup",
     "status",
     "result_by_id",
@@ -686,6 +687,56 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
         self.assertEqual(inline["content"][1]["mimeType"], "image/png")
         self.assertEqual(base64.b64decode(inline["content"][1]["data"]), png)
         self.assertTrue(call_image(815, "result_by_id", job_id=jid, image_mode="bad")["isError"])
+
+        # generate_video tool validation, enqueue, dedup, and preview retrieval.
+        bad_vid = call_image(820, "generate_video", prompt="test", duration=99)
+        self.assertTrue(bad_vid["isError"])
+        vid_args = dict(
+            prompt="handheld sunlight clip",
+            duration=15,
+            aspect_ratio="9:16",
+            format="video",
+            request_id="video-1",
+        )
+        v_created = call_image(821, "generate_video", **vid_args)
+        self.assertFalse(v_created["isError"])
+        v_job = json.loads(v_created["content"][0]["text"])
+        v_jid = v_job["job_id"]
+        v_dup = call_image(822, "generate_video", **vid_args)
+        self.assertEqual(json.loads(v_dup["content"][0]["text"])["job_id"], v_jid)
+        fake_mp4 = b"\x00\x00\x00\x18ftypisom" + (b"\x00" * 64)
+        v_digest = hashlib.sha256(fake_mp4).hexdigest()
+        v_path = self.data_dir / "videos" / v_jid / f"{v_digest}.mp4"
+        v_path.parent.mkdir(parents=True)
+        v_path.write_bytes(fake_mp4)
+        p_digest = hashlib.sha256(png).hexdigest()
+        p_path = self.data_dir / "videos" / v_jid / f"{p_digest}.preview.png"
+        p_path.write_bytes(png)
+        v_manifest = {
+            "entries": [{
+                "digest": v_digest,
+                "fileExtension": "mp4",
+                "mimeType": "video/mp4",
+                "width": 720,
+                "height": 1280,
+                "durationSeconds": 15.0,
+                "fps": 24.0,
+                "hasAudio": True,
+                "size": len(fake_mp4),
+                "previewDigest": p_digest,
+            }]
+        }
+        with sqlite3.connect(self.data_dir / "queue.sqlite") as db:
+            db.execute(
+                "UPDATE jobs SET state='done', answer='', video_manifest=? WHERE id=?",
+                (json.dumps(v_manifest), v_jid),
+            )
+        v_res = call_image(823, "result_by_id", job_id=v_jid, image_mode="preview")
+        self.assertEqual(len(v_res["content"]), 2)
+        self.assertEqual(v_res["content"][1]["type"], "image")
+        v_meta = json.loads(v_res["content"][0]["text"])
+        self.assertEqual(Path(v_meta["videos"][0]["path"]).resolve(), v_path.resolve())
+        self.assertEqual(v_meta["videos"][0]["duration_s"], 15.0)
 
         # SEP-1865 MCP App live panel resource is listed and readable.
         res_list = rpc({"jsonrpc": "2.0", "id": 81, "method": "resources/list", "params": {}})

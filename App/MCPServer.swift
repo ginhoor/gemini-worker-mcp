@@ -160,7 +160,7 @@ final class MCPServer {
 
   static let serverInstructions: String =
     "Gemini Worker bridges chat and local-folder task jobs to the official Gemini macOS desktop app. "
-    + "After submit, generate_image or followup, if you plan to review or continue the job, "
+    + "After submit, generate_image, generate_video or followup, if you plan to review or continue the job, "
     + "IMMEDIATELY arm a wakeup on the very next step — BEFORE starting local investigation or ending your turn: "
     + "run the returned watch_command in a background shell (0 LLM tokens, wakes immediately when any watched job finishes or hits a UI blocker, and self-heals even if the current turn stops early; pass multiple job_ids together for parallel jobs). "
     + "Only poll result_by_id(wait_seconds=45) directly for short tasks (<2 min) or inside a lightweight relay subagent. "
@@ -278,13 +278,19 @@ final class MCPServer {
         }
         var payload = try dispatchTool(name: name, args: args, isCancelled: isCancelled)
         var blocks: [[String: String]] = []
-        if readsReply, let id = payload["job_id"] as? String,
-          let images = payload["images"] as? [[String: Any]]
-        {
-          if mode == .none { payload.removeValue(forKey: "images") }
-          let store = ReplyImageStore(dataDir: client.dataDir, jobID: id)
-          do { blocks = try store.content(images, mode: mode) }
-          catch { payload["image_error"] = (error as? Problem)?.message ?? "image_read_failed" }
+        if readsReply, let id = payload["job_id"] as? String {
+          if let images = payload["images"] as? [[String: Any]] {
+            if mode == .none { payload.removeValue(forKey: "images") }
+            let store = ReplyImageStore(dataDir: client.dataDir, jobID: id)
+            do { blocks.append(contentsOf: try store.content(images, mode: mode)) }
+            catch { payload["image_error"] = (error as? Problem)?.message ?? "image_read_failed" }
+          }
+          if let videos = payload["videos"] as? [[String: Any]] {
+            if mode == .none { payload.removeValue(forKey: "videos") }
+            let vStore = ReplyVideoStore(dataDir: client.dataDir, jobID: id)
+            do { blocks.append(contentsOf: try vStore.previewContent(videos, mode: mode)) }
+            catch { payload["video_error"] = (error as? Problem)?.message ?? "video_preview_failed" }
+          }
         }
         let text = try formatWorkerJSON(payload, pretty: false)
         var result: [String: Any] = [
@@ -415,6 +421,23 @@ final class MCPServer {
         prompt: reqString(args, "prompt"), model: optString(args, "model"),
         aspectRatio: optString(args, "aspect_ratio"), outputDir: outputDir,
         timeout: optInt(args, "timeout", default: 600), attachments: attachments)
+      return try client.enqueue(request: req, requestID: optString(args, "request_id"))
+
+    case "generate_video":
+      let outputDir = try optString(args, "output_dir")
+      try require(allowLocalExport || outputDir == nil, "output_dir requires local stdio MCP")
+      let attachments = try optStringArray(args, "attachments")
+      try require(allowLocalExport || attachments == nil, "attachments require local stdio MCP")
+      let duration = try optInt(args, "duration", default: 10)
+      let req = try client.planVideo(
+        prompt: reqString(args, "prompt"),
+        model: optString(args, "model"),
+        duration: duration,
+        aspectRatio: optString(args, "aspect_ratio") ?? "16:9",
+        format: optString(args, "format") ?? "video",
+        outputDir: outputDir,
+        timeout: optInt(args, "timeout", default: 600),
+        attachments: attachments)
       return try client.enqueue(request: req, requestID: optString(args, "request_id"))
 
     case "submit":
@@ -572,7 +595,7 @@ final class MCPServer {
     FileHandle.standardOutput.write(bytes)
   }
 
-  // MARK: - Tool Schemas (13 MCP Tools: 12 Model-Facing + 1 App-Only UI Control)
+  // MARK: - Tool Schemas (14 MCP Tools: 13 Model-Facing + 1 App-Only UI Control)
 
   private static func annotations(
     title: String,
@@ -595,12 +618,12 @@ final class MCPServer {
     "items": ["type": "string"],
     "maxItems": SafeAttachmentReader.maxAttachments,
     "description":
-      "Up to 4 existing local PNG/JPEG/WebP/GIF/PDF paths to attach (local stdio only; symlinks and secret files rejected).",
+      "Up to 5 existing local PNG/JPEG/WebP/GIF/PDF paths to attach (local stdio only; symlinks and secret files rejected).",
   ]
 
   private static let imageModeSchema: [String: Any] = [
     "type": "string", "enum": ImageMode.allCases.map(\.rawValue), "default": "file",
-    "description": "file returns local PNG metadata, preview adds 768px MCP images, inline adds full images, none omits them.",
+    "description": "file returns local image/video metadata, preview adds 768px MCP image blocks (and 2x2 video keyframe sheets), inline adds full images, none omits them.",
   ]
 
   static let toolDefinitions: [[String: Any]] = [
@@ -635,6 +658,55 @@ final class MCPServer {
           "output_dir": ["type": "string", "description": "Existing local directory for extra PNG copies."],
           "attachments": attachmentsSchema,
           "format": ["type": "string", "enum": ["png"], "default": "png"],
+          "model": ["type": "string"],
+          "timeout": ["type": "integer", "default": 600],
+          "request_id": ["type": "string"],
+        ],
+        "required": ["prompt"], "additionalProperties": false,
+      ],
+    ],
+    [
+      "name": "generate_video",
+      "description":
+        "Generate a video (MP4 with native synchronized audio) or looping GIF using Gemini macOS app's native Video tool (Omni). "
+        + "Natively drives Gemini's UI selectors for duration (10s or 15s), aspect_ratio (16:9 landscape or 9:16 portrait), format (video or gif), "
+        + "and up to 5 local reference images via attachments (for opening frame, character, product, and style consistency). "
+        + "Returns a queued job_id; arm watch_command immediately, then call result_by_id (image_mode='preview' returns a 2x2 keyframe contact sheet alongside local MP4 metadata in videos[]). "
+        + "Use followup on the returned job_id to extend or edit the scene in the same conversation. Optional output_dir and attachments are local stdio only.",
+      "annotations": annotations(
+        title: "Generate Gemini Video", readOnly: false, destructive: false, idempotent: false,
+        openWorld: true),
+      "inputSchema": [
+        "type": "object",
+        "properties": [
+          "prompt": [
+            "type": "string",
+            "description":
+              "Detailed video prompt: subject/identity, camera & framing, timeline motion beats (e.g. 0s-5s, 5s-10s), lighting/texture, audio instructions (ambient/foley/dialogue/music or explicit silence), and negative constraints (no text/watermarks).",
+          ],
+          "duration": [
+            "type": "integer",
+            "enum": [10, 15],
+            "default": 10,
+            "description": "Native Gemini Omni video duration in seconds: 10 (standard) or 15 (extended, AI Ultra). Ignored when format='gif'.",
+          ],
+          "aspect_ratio": [
+            "type": "string",
+            "enum": ["16:9", "9:16"],
+            "default": "16:9",
+            "description": "Native video framing: '16:9' (landscape) or '9:16' (vertical portrait for TikTok/Reels/Shorts).",
+          ],
+          "format": [
+            "type": "string",
+            "enum": ["video", "gif"],
+            "default": "video",
+            "description": "Output format: 'video' (H.264 MP4 with synchronized audio) or 'gif' (~3s looping animation).",
+          ],
+          "attachments": attachmentsSchema,
+          "output_dir": [
+            "type": "string",
+            "description": "Existing local directory for extra MP4/GIF copies (local stdio only).",
+          ],
           "model": ["type": "string"],
           "timeout": ["type": "integer", "default": 600],
           "request_id": ["type": "string"],

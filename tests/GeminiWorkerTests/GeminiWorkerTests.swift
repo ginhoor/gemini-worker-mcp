@@ -575,16 +575,16 @@ final class GeminiWorkerTests: XCTestCase {
     let initResult = initResp["result"] as? [String: Any]
     XCTAssertEqual(initResult?["protocolVersion"] as? String, "2025-11-25")
 
-    // Verify all 13 tools (12 model-facing + 1 app-only worker_ui_action) & MCP Tool Annotations.
+    // Verify all 14 tools (13 model-facing + 1 app-only worker_ui_action) & MCP Tool Annotations.
     let listResp = server.handleRequest(id: 2, method: "tools/list", params: [:])
     let tools = (listResp["result"] as? [String: Any])?["tools"] as? [[String: Any]] ?? []
     let names = Set(tools.compactMap { $0["name"] as? String })
     XCTAssertEqual(
       names,
       Set([
-        "health_check", "submit", "generate_image", "followup", "status", "result_by_id",
-        "recover_answer", "cancel_job", "answer_question", "clear_blocker", "usage_limits",
-        "list_jobs", "worker_ui_action",
+        "health_check", "submit", "generate_image", "generate_video", "followup", "status",
+        "result_by_id", "recover_answer", "cancel_job", "answer_question", "clear_blocker",
+        "usage_limits", "list_jobs", "worker_ui_action",
       ]))
     for tool in tools {
       let ann = tool["annotations"] as? [String: Any]
@@ -2622,9 +2622,12 @@ final class GeminiWorkerTests: XCTestCase {
     XCTAssertTrue(SafeAttachmentReader.isProtectedSecretPath("/tmp/cert.pem"))
     XCTAssertTrue(SafeAttachmentReader.isProtectedSecretPath("/tmp/.git/config"))
 
-    // 5. > maxAttachments (5 paths) is rejected.
+    // 5. > maxAttachments (6 paths) is rejected while 5 paths (Gemini Omni max) succeeds.
+    XCTAssertEqual(
+      try SafeAttachmentReader.readAttachments(paths: Array(repeating: pngURL.path, count: 5)).count,
+      5)
     XCTAssertThrowsError(
-      try SafeAttachmentReader.readAttachments(paths: Array(repeating: pngURL.path, count: 5)))
+      try SafeAttachmentReader.readAttachments(paths: Array(repeating: pngURL.path, count: 6)))
 
     // 6. Remote MCP (allowLocalExport: false) forbids attachments.
     let client = WorkerClient(dataDir: dir, configURL: cfg, allowLaunch: false)
@@ -3002,5 +3005,174 @@ final class GeminiWorkerTests: XCTestCase {
     // Because parent was released on queued fast-fail, retrying followup succeeds after reset.
     let fuRetry = try client.followup(jobID: parentID, prompt: "follow up retry", requestID: "q-fu-2")
     XCTAssertNotNil(fuRetry["job_id"] as? String)
+  }
+
+  func testVideoGenerationPlanningCaptureHelpersStoreAndMCPTool() throws {
+    // 1. Magic-byte validation & menu matchers.
+    var fakeMP4 = Data([0x00, 0x00, 0x00, 0x18])
+    fakeMP4.append(contentsOf: "ftypisom".utf8)
+    fakeMP4.append(Data(repeating: 0x01, count: 64))
+    XCTAssertEqual(ReplyVideo.validateMediaBytes(fakeMP4)?.ext, "mp4")
+    XCTAssertEqual(ReplyVideo.validateMediaBytes(fakeMP4)?.mime, "video/mp4")
+
+    var fakeGIF = Data("GIF89a".utf8)
+    fakeGIF.append(Data(repeating: 0x00, count: 32))
+    XCTAssertEqual(ReplyVideo.validateMediaBytes(fakeGIF)?.ext, "gif")
+    XCTAssertEqual(ReplyVideo.validateMediaBytes(fakeGIF)?.mime, "image/gif")
+    XCTAssertNil(ReplyVideo.validateMediaBytes(Data("not-a-video-file".utf8)))
+
+    XCTAssertTrue(matchesVideoDurationMenuItem("10 秒", seconds: 10))
+    XCTAssertTrue(matchesVideoDurationMenuItem("15s", seconds: 15))
+    XCTAssertFalse(matchesVideoDurationMenuItem("10 秒", seconds: 15))
+    XCTAssertTrue(matchesVideoAspectMenuItem("纵向 (9:16)", aspectRatio: "9:16"))
+    XCTAssertTrue(matchesVideoAspectMenuItem("Portrait (9:16)", aspectRatio: "9:16"))
+    XCTAssertTrue(matchesVideoAspectMenuItem("横向 (16:9)", aspectRatio: "16:9"))
+    XCTAssertTrue(matchesVideoFormatMenuItem("视频", format: "video"))
+    XCTAssertTrue(matchesVideoFormatMenuItem("GIF", format: "gif"))
+
+    XCTAssertTrue(
+      GeminiVideoCapture.isCard(
+        role: "AXButton",
+        id: "video_generation_rich_video-video_generation_rich_video",
+        label: "Your video is ready!"
+      )
+    )
+    XCTAssertTrue(
+      GeminiVideoCapture.isLoadingCard(
+        role: "AXBusyIndicator",
+        id: "video_generation_rich_video-loading"
+      )
+    )
+    XCTAssertEqual(
+      GeminiVideoCapture.findDownloadAction(in: [
+        "AXPress",
+        "Name:显示菜单\nTarget:0x0\nSelector:(null)",
+        "Name:download\nTarget:0x0\nSelector:(null)",
+      ]),
+      "Name:download\nTarget:0x0\nSelector:(null)"
+    )
+    XCTAssertEqual(GeminiVideoCapture.detectExtension(fromSuggestedFilename: "video.mp4"), "mp4")
+    XCTAssertEqual(GeminiVideoCapture.detectExtension(fromSuggestedFilename: "loop.GIF"), "gif")
+
+    // 2. Contact sheet PNG generation from 4 synthetic frames.
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let frames: [CGImage] = (0..<4).compactMap { idx in
+      guard
+        let ctx = CGContext(
+          data: nil, width: 72, height: 128, bitsPerComponent: 8, bytesPerRow: 0,
+          space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+      else { return nil }
+      ctx.setFillColor(CGColor(red: Double(idx) * 0.25, green: 0.4, blue: 0.6, alpha: 1.0))
+      ctx.fill(CGRect(x: 0, y: 0, width: 72, height: 128))
+      return ctx.makeImage()
+    }
+    let sheetPNG = try XCTUnwrap(ReplyVideo.makeContactSheetPNG(frames: frames))
+    XCTAssertEqual(SafeAttachmentReader.detectMIME(bytes: sheetPNG), "image/png")
+
+    // 3. planVideo validation & MCP generate_video + ReplyVideoStore + preview block + prune.
+    let dir = try makeTempDir("video-gen")
+    let cfg = dir.appendingPathComponent("settings.json")
+    let exportDir = dir.appendingPathComponent("exports", isDirectory: true)
+    try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+    WorkerPaths.ensureDefaultSettingsIfNeeded(at: cfg)
+    let client = WorkerClient(dataDir: dir, configURL: cfg, allowLaunch: false)
+    let server = MCPServer(client: client, allowLocalExport: true)
+    let remoteServer = MCPServer(client: client, allowLocalExport: false)
+
+    // Invalid duration / aspect_ratio / format rejected cleanly.
+    XCTAssertThrowsError(
+      try client.planVideo(prompt: "test", model: nil, duration: 8, aspectRatio: "9:16", format: "video")
+    )
+    XCTAssertThrowsError(
+      try client.planVideo(prompt: "test", model: nil, duration: 10, aspectRatio: "4:3", format: "video")
+    )
+    XCTAssertThrowsError(
+      try client.planVideo(prompt: "test", model: nil, duration: 10, aspectRatio: "9:16", format: "avi")
+    )
+
+    // Remote HTTP MCP forbids output_dir on generate_video.
+    let remoteBlocked = remoteServer.handleRequest(
+      id: 901, method: "tools/call",
+      params: [
+        "name": "generate_video",
+        "arguments": ["prompt": "ocean waves", "output_dir": exportDir.path],
+      ]
+    )
+    XCTAssertEqual((remoteBlocked["result"] as? [String: Any])?["isError"] as? Bool, true)
+
+    // Local stdio MCP enqueues generate_video with 15s + 9:16 + output_dir.
+    let createResp = server.handleRequest(
+      id: 902, method: "tools/call",
+      params: [
+        "name": "generate_video",
+        "arguments": [
+          "prompt": "handheld morning sunlight video",
+          "duration": 15,
+          "aspect_ratio": "9:16",
+          "format": "video",
+          "output_dir": exportDir.path,
+          "request_id": "vid-req-1",
+        ],
+      ]
+    )
+    let createResult = try XCTUnwrap(createResp["result"] as? [String: Any])
+    XCTAssertEqual(createResult["isError"] as? Bool, false)
+    let createText = try XCTUnwrap(
+      ((createResult["content"] as? [[String: Any]])?.first?["text"]) as? String)
+    let createPayload =
+      try JSONSerialization.jsonObject(with: Data(createText.utf8)) as? [String: Any]
+    let vidJobID = try XCTUnwrap(createPayload?["job_id"] as? String)
+
+    // Simulate completion via QueueStore.finishReply with ReplyVideo + preview sheet.
+    let db = try QueueStore(inDataDir: dir)
+    try db.exec(
+      "UPDATE jobs SET state='running', conversation='sidebar.conversation.c_vid1' WHERE id=?",
+      [.text(vidJobID)])
+    let replyVideo = ReplyVideo(
+      data: fakeMP4,
+      fileExtension: "mp4",
+      mimeType: "video/mp4",
+      width: 720,
+      height: 1280,
+      durationSeconds: 15.0,
+      fps: 24.0,
+      hasAudio: true,
+      previewPNG: sheetPNG
+    )
+    let collected = CollectedReply(text: "Your video is ready!", videos: [replyVideo])
+    try db.finishReply(
+      vidJobID, collected, exportTo: nil, videoExportTo: exportDir.path, from: ["running"])
+
+    // result_by_id with image_mode="preview" returns videos[] metadata + 2x2 PNG image block.
+    let readResp = server.handleRequest(
+      id: 903, method: "tools/call",
+      params: [
+        "name": "result_by_id",
+        "arguments": ["job_id": vidJobID, "wait_seconds": 0, "image_mode": "preview"],
+      ]
+    )
+    let readResult = try XCTUnwrap(readResp["result"] as? [String: Any])
+    let blocks = try XCTUnwrap(readResult["content"] as? [[String: Any]])
+    XCTAssertEqual(blocks.count, 2)
+    XCTAssertEqual(blocks[1]["type"] as? String, "image")
+    XCTAssertEqual(blocks[1]["mimeType"] as? String, "image/png")
+    let metaText = try XCTUnwrap(blocks[0]["text"] as? String)
+    let meta = try XCTUnwrap(
+      try JSONSerialization.jsonObject(with: Data(metaText.utf8)) as? [String: Any])
+    let videos = try XCTUnwrap(meta["videos"] as? [[String: Any]])
+    XCTAssertEqual(videos.count, 1)
+    XCTAssertEqual(videos[0]["width"] as? Int, 720)
+    XCTAssertEqual(videos[0]["height"] as? Int, 1280)
+    XCTAssertEqual(videos[0]["duration_s"] as? Double, 15.0)
+    XCTAssertEqual(videos[0]["has_audio"] as? Bool, true)
+    let exportedPath = try XCTUnwrap(videos[0]["export_path"] as? String)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: exportedPath))
+
+    // Followup on a completed video job strips one-shot video expectation/export keys.
+    let fu = try client.followup(jobID: vidJobID, prompt: "Extend the scene by 5 seconds", requestID: "vid-fu-1")
+    let fuID = try XCTUnwrap(fu["job_id"] as? String)
+    let fuJob = try db.getJob(fuID)
+    XCTAssertFalse(fuJob.request.contains("videoOutputDirectory"))
+    XCTAssertFalse(fuJob.request.contains("expectVideo"))
   }
 }

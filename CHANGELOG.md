@@ -2,6 +2,21 @@
 
 All notable changes to **Gemini Worker MCP** are documented in this file.
 
+## [3.7.0] - 2026-12-23
+
+### Added
+- **Native Gemini Omni Video & GIF Generation (`generate_video` MCP tool + `video` CLI, `App/GeminiVideoCapture.swift`, `App/ReplyVideos.swift`, `App/Desktop.swift`, `App/WorkerClient.swift`, `App/MCPServer.swift`, `App/QueueStore.swift`)**:
+  - Drives Gemini macOS desktop app's native Video tool (`+ Attach → Create video`) via pure Accessibility APIs with full native UI parameter control:
+    - `duration`: `10` (standard) or `15` (extended on AI Ultra) seconds
+    - `aspect_ratio`: `16:9` (landscape) or `9:16` (vertical portrait for TikTok/Reels/Shorts)
+    - `format`: `video` (H.264 MP4 with synchronized native audio) or `gif` (~3s looping animation)
+    - `attachments`: up to **5** local reference images (opening frame, character, product, style) pasted into Gemini Omni for identity and visual consistency (local stdio only; `SafeAttachmentReader.maxAttachments` raised from 4 to 5, total budget 40 MiB).
+  - Captures completed `video_generation_rich_video` cards cleanly via the card's native `Name:download` AX action and controlled `save-panel` (`NSSavePanel`) staging without stealing focus or injecting keyboard shortcuts, storing verified MP4/GIF files under content-addressed `videos/<job_id>/<sha256>.{mp4,gif}` (mode `0600`) with automatic cleanup of temporary download staging and `queue.sqlite` `video_manifest` retention pruning.
+  - Zero-FFmpeg native `AVFoundation` + `CoreGraphics` video inspection (`width`, `height`, `duration_s`, `fps`, `has_audio`) and automatic **2×2 keyframe contact sheet** (`<sha256>.preview.png`) returned when calling `result_by_id` / `recover_answer` with `image_mode="preview"`.
+  - Supports multi-turn scene extension and editing via standard `followup` on the returned `job_id`.
+- **Fixed pasted image attachment tracking (`App/Desktop.swift`)**:
+  - Updated `attachLocalFiles`, `clearExactWorkerDraft`, `select`, and `clearComposer` to recognize Gemini's `AXButton(desc="预览附件" / "Preview attachment")` chip, wait until the attachment `AXBusyIndicator` finishes uploading before pressing Send, and cleanly invoke the native `移除附件` / `Remove attachment` AX action on rollback.
+
 ## [3.6.2] - 2026-12-23
 
 ### Fixed
