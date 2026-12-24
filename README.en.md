@@ -17,9 +17,9 @@
 | --- | --- |
 | Official Gemini desktop bridge | Drives the official Gemini macOS desktop app through Accessibility APIs. The default stdio MCP stays local and opens no network listener. |
 | Chat, Task, and follow-up work | Dispatches Chat or Task jobs from Codex, Antigravity, Claude Code, Cursor, Windsurf, Zed, OpenCode, DSH, and other clients, then collects Markdown results and follow-ups. |
-| Image & Video generation (Flow-first + Omni fallback) | Uses `generate_image` and `generate_video` (`10s`/`15s`, `16:9`/`9:16`, MP4/GIF, up to 5 reference images). Automatically routes to local Google Flow MCP first when installed/enabled and seamlessly falls back to Gemini App quota on any Flow failure, with local MP4/PNG capture and zero-FFmpeg 2×2 previews. |
+| Image & Video generation (Flow-first + Omni fallback) | Uses `generate_image` and `generate_video` (`10s`/`15s`, `16:9`/`9:16`, MP4/GIF, up to 5 reference images). Pairs automatically with our companion open-source plugin [**`google-flow-mcp`**](https://github.com/ginhoor/google-flow-mcp) to route media jobs to Google Flow credits first and seamlessly fall back to Gemini App quota on any failure, with local MP4/PNG capture and zero-FFmpeg 2×2 previews. |
 | Concurrent queue & tiered self-healing | Provides multi-conversation scheduling, project-overlap protection, a SQLite WAL queue, independent liveness/progress watchdogs with L1–L4 self-healing & circuit breaker, and zero-token `watch` events. |
-| CLI, menu-bar app, and optional remote mode | Includes the native menu-bar settings UI, CLI, 11 MCP tools, and an optional Tailscale-hardened HTTP MCP gateway. |
+| CLI, menu-bar app, and optional remote mode | Includes the native menu-bar settings UI, CLI, 12 MCP tools, and an optional Tailscale-hardened HTTP MCP gateway. |
 
 ![Gemini Worker MCP Architecture Overview](docs/images/architecture.png)
 
@@ -201,6 +201,8 @@ WORKER="/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker"
 "$WORKER" doctor [--ax]
 "$WORKER" submit --mode chat --model carbon --thinking high --prompt "Compare two caching architectures"
 "$WORKER" submit --mode task --model carbon --project "$PWD" --prompt "Read-only architecture review"
+"$WORKER" image --aspect-ratio 1:1 --provider auto --prompt "Paper-craft lighthouse in warm morning mist"
+"$WORKER" video --duration 10 --aspect-ratio 9:16 --provider auto --prompt "Gentle sunlight shimmering across calm ocean waves"
 "$WORKER" watch <JOB_ID_1> [JOB_ID_2 ...]
 "$WORKER" result <JOB_ID> --wait 30
 "$WORKER" usage [--refresh]
@@ -216,6 +218,13 @@ WORKER="/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker"
 Runtime data (`settings.json`, `queue.sqlite`, `rules.json`, `ready.json`, `usage.json`) is stored in `~/Library/Application Support/Gemini Worker/` (auto-migrated from legacy `Gemini Desktop Worker` on upgrade).
 
 See [README.md](README.md), [docs/CONTRACTS_AND_LIMITS.md](docs/CONTRACTS_AND_LIMITS.md), [extensions/antigravity/README.md](extensions/antigravity/README.md), [CHANGELOG.md](CHANGELOG.md), [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [skills/gemini-worker/SKILL.md](skills/gemini-worker/SKILL.md) for full CLI usage, multi-track parallel workflows, SwiftPM development (`swift test -Xswiftc -warnings-as-errors`), Homebrew Cask template (`packaging/homebrew/gemini-worker.rb`), and zero-token `watch` integration.
+
+## Companion Open-Source MCP Plugin
+
+If your Google AI Pro / Ultra plan includes monthly **Google Flow credits**, pair Gemini Worker with our companion open-source project:
+
+- **[`ginhoor/google-flow-mcp`](https://github.com/ginhoor/google-flow-mcp)** — Zero-dependency local MCP server & isolated Chrome `--app` background worker for Google Flow (`flow.google.com`), supporting Omni 1.2 Flash / Veo 3.1 Lite video, Nano Banana 3 image, start/end frame animation, and 720p/1080p/4K/8K export without touching your daily Chrome profile.
+- **Automatic Federation (`v3.9.0+`)**: Once `google-flow-mcp` is installed locally, `Gemini Worker` auto-discovers it and routes `generate_image` / `generate_video` (default `provider="auto"`) to Google Flow first in an isolated parallel queue—preserving Gemini App's 5h/weekly quota and 15-task cap—and automatically falls back once to Gemini App on any Flow error, blocker, or credit limit. Configurable via **Menu Bar → Settings…** or per-call `provider: "auto" | "flow" | "gemini"`.
 
 ## Acknowledgements & License
 
