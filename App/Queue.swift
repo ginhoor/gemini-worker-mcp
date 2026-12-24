@@ -416,6 +416,10 @@ final class DesktopQueue {
   private let flowQueue = DispatchQueue(
     label: "GeminiWorker.flowUpstream", qos: .userInitiated, attributes: .concurrent)
   private var activeFlowJobIDs = Set<String>()
+  private var flowGlobalCircuitUntil: Double = -1e9
+  private var flowGlobalCircuitReason: String?
+  private var flowKindCircuitUntil = [String: Double]()
+  private var flowKindCircuitReason = [String: String]()
   var onStatus: ((WorkerStatus) -> Void)?
   var onUsage: ((UsageSnapshot) -> Void)?
   var onRequestAXReconnect: (() -> Void)?
@@ -427,6 +431,7 @@ final class DesktopQueue {
   static let maxTaskLimitRequeues: Int = 5
   static let taskLimitCooldownSeconds: Double = 25.0
   static let maxParallelFlowJobs: Int = 2
+  static let flowCircuitCooldownSeconds: Double = 90.0
 
   deinit {
     timer?.cancel()
@@ -517,14 +522,16 @@ final class DesktopQueue {
       let maint = try jobs.queryRecords(
         "SELECT id,op,payload FROM maintenance WHERE done IS NULL ORDER BY requested LIMIT 1"
       ).first
+      var flowWaitingCount = 0
       if !paused && !probe && !waiting.isEmpty {
         let flowCfg = loadedPrefs?.googleFlowConfig ?? GoogleFlowConfig()
-        let dispatchedIDs = launchGoogleFlowJobsIfNeeded(
+        let flowDispatch = launchGoogleFlowJobsIfNeeded(
           jobs: jobs, waiting: waiting, config: flowCfg)
-        if !dispatchedIDs.isEmpty {
+        flowWaitingCount = flowDispatch.heldForFlow.count
+        if !flowDispatch.excludeFromGemini.isEmpty {
           waiting.removeAll { row in
             guard let id = row["id"] else { return false }
-            return dispatchedIDs.contains(id)
+            return flowDispatch.excludeFromGemini.contains(id)
           }
           let refreshedActive = try jobs.queryRecords(
             "SELECT id,changed,conversation,request FROM jobs WHERE state='running' ORDER BY changed")
@@ -533,13 +540,13 @@ final class DesktopQueue {
         }
       }
       snap.running = active.count + flowActive.count
-      snap.waiting = waiting.count
+      snap.waiting = waiting.count + flowWaitingCount
       let restartThresholdMB =
         loadedPrefs?.autoRestartGeminiMB ?? Preferences.defaultAutoRestartGeminiMB
       let retentionDays = loadedPrefs?.retentionDays ?? Preferences.defaultRetentionDays
       let retentionMaxJobs = loadedPrefs?.retentionMaxJobs ?? Preferences.defaultRetentionMaxJobs
       snap.limit = limit ?? 1
-      if active.isEmpty && flowActive.isEmpty && waiting.isEmpty && retry == nil && maint == nil {
+      if active.isEmpty && flowActive.isEmpty && waiting.isEmpty && flowWaitingCount == 0 && retry == nil && maint == nil {
         observedGeminiTaskLimit = nil
         taskLimitCooldownRunning = nil
         taskLimitCooldownUntil = -1e9
@@ -574,7 +581,7 @@ final class DesktopQueue {
         !paused && retry == nil && maint == nil
         && (now - lastUsageRefresh >= usageInterval)
         && (now - lastUsageAttempt >= 60)
-      if !probe && active.isEmpty && flowActive.isEmpty && waiting.isEmpty && retry == nil && maint == nil && !usageDue
+      if !probe && active.isEmpty && flowActive.isEmpty && waiting.isEmpty && flowWaitingCount == 0 && retry == nil && maint == nil && !usageDue
         && now - lastProbe < idleProbeIntervalSeconds(state: snapshot.state)
         && snap.running == snapshot.running && snap.waiting == snapshot.waiting
         && snap.limit == snapshot.limit && paused == (snapshot.state == "paused")
@@ -586,8 +593,13 @@ final class DesktopQueue {
       if !flowActive.isEmpty {
         info["flow_running"] = flowActive.count
       }
-      if !probe && active.isEmpty && waiting.isEmpty && retry == nil && maint == nil && !flowActive.isEmpty {
-        // Only Google Flow upstream jobs are running: never stall them on Gemini.app window state.
+      if flowWaitingCount > 0 {
+        info["flow_queued"] = flowWaitingCount
+      }
+      if !probe && active.isEmpty && waiting.isEmpty && retry == nil && maint == nil
+        && (!flowActive.isEmpty || flowWaitingCount > 0)
+      {
+        // Only Google Flow upstream jobs are active/queued: never stall them on Gemini.app window state.
         snap.state = paused ? "paused" : "busy"
         lastQueueProgressAt = now
       } else {
@@ -872,12 +884,47 @@ final class DesktopQueue {
     return prompts
   }
 
+  private func activeFlowCircuitReason(forKind kind: String) -> String? {
+    if now < flowGlobalCircuitUntil {
+      return flowGlobalCircuitReason ?? "flow_temporarily_unavailable"
+    }
+    if let until = flowKindCircuitUntil[kind], now < until {
+      return flowKindCircuitReason[kind] ?? "flow_\(kind)_temporarily_unavailable"
+    }
+    return nil
+  }
+
+  private func recordFlowSuccess(kind: String) {
+    flowGlobalCircuitUntil = -1e9
+    flowGlobalCircuitReason = nil
+    flowKindCircuitUntil.removeValue(forKey: kind)
+    flowKindCircuitReason.removeValue(forKey: kind)
+  }
+
+  private func recordFlowFailureCircuit(code: String, kind: String) {
+    switch GoogleFlowRouter.classifyFailureCircuitScope(code: code, kind: kind) {
+    case .none:
+      break
+    case .allMedia:
+      flowGlobalCircuitUntil = now + Self.flowCircuitCooldownSeconds
+      flowGlobalCircuitReason = code
+    case .kindOnly(let k):
+      flowKindCircuitUntil[k] = now + Self.flowCircuitCooldownSeconds
+      flowKindCircuitReason[k] = code
+    }
+  }
+
+  private struct FlowDispatchResult {
+    var excludeFromGemini = Set<String>()
+    var heldForFlow = Set<String>()
+  }
+
   private func launchGoogleFlowJobsIfNeeded(
     jobs: QueueStore,
     waiting: [Record],
     config: GoogleFlowConfig
-  ) -> Set<String> {
-    var claimedOrHandled = Set<String>()
+  ) -> FlowDispatchResult {
+    var result = FlowDispatchResult()
     var cachedSpec: GoogleFlowServerSpec?
     var specResolved = false
 
@@ -895,6 +942,7 @@ final class DesktopQueue {
         GoogleFlowRouter.shouldAttemptFlow(request: req, config: config)
       else { continue }
 
+      let kind = req.expectVideo == true ? "video" : "image"
       let explicitFlowOnly =
         (req.mediaProvider ?? "auto").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         == "flow"
@@ -903,22 +951,43 @@ final class DesktopQueue {
         if explicitFlowOnly {
           _ = try? jobs.finish(
             id, "error", error: "google_flow_not_installed", onlyFromStates: ["queued"])
-          claimedOrHandled.insert(id)
+          result.excludeFromGemini.insert(id)
+        }
+        continue
+      }
+
+      if let circuitReason = activeFlowCircuitReason(forKind: kind) {
+        if explicitFlowOnly {
+          _ = try? jobs.finish(
+            id, "error", error: "google_flow_circuit_open:\(circuitReason)",
+            onlyFromStates: ["queued"])
+          result.excludeFromGemini.insert(id)
+        } else {
+          // Flow is in global/kind circuit cooldown (blocked/credits exhausted): immediately spill over to Gemini App.
+          _ = try? jobs.markQueuedFlowCircuitFallback(
+            id, fallbackReason: "flow_circuit_open:\(circuitReason)")
         }
         continue
       }
 
       guard activeFlowJobIDs.count < Self.maxParallelFlowJobs else {
-        break
+        // Hold excess Flow-eligible jobs in the Flow queue instead of prematurely spilling them onto Gemini App.
+        if GoogleFlowRouter.shouldHoldInFlowQueue(
+          request: req, config: config, serverAvailable: true, circuitOpenForKind: false)
+        {
+          result.excludeFromGemini.insert(id)
+          result.heldForFlow.insert(id)
+        }
+        continue
       }
       guard !activeFlowJobIDs.contains(id) else {
-        claimedOrHandled.insert(id)
+        result.excludeFromGemini.insert(id)
         continue
       }
       let previousChanged = Double(job["changed"] ?? job["created"] ?? "")
       guard (try? jobs.claimForFlow(id)) == true else { continue }
       activeFlowJobIDs.insert(id)
-      claimedOrHandled.insert(id)
+      result.excludeFromGemini.insert(id)
       lastActivity[id] = now
       lastActivityWall[id] = Date().timeIntervalSince1970
       recordQueueProgress()
@@ -954,6 +1023,7 @@ final class DesktopQueue {
 
           switch outcome {
           case .success(let reply):
+            self.recordFlowSuccess(kind: kind)
             do {
               try store.finishReply(
                 id,
@@ -975,22 +1045,25 @@ final class DesktopQueue {
             if isCancelled() || code == "canceled_by_user" {
               _ = try? store.finish(id, "canceled", error: nil, onlyFromStates: ["running"])
               log("任务 \(id.prefix(8)) 在 Google Flow 执行期间已被用户取消。")
-            } else if explicitFlowOnly {
-              _ = try? store.finish(
-                id, "error", error: "google_flow_failed:\(code)", onlyFromStates: ["running"])
-              log("任务 \(id.prefix(8)) 指定仅使用 Google Flow 但执行失败：\(code)")
             } else {
-              do {
-                let requeued = try store.requeueFromFlowFallback(
-                  id, fallbackReason: code, restoreChanged: previousChanged)
-                if requeued {
-                  log(
-                    "Google Flow MCP 执行失败（\(code)），任务 \(id.prefix(8)) 已自动回退至 Gemini App 额度继续执行。"
-                  )
-                }
-              } catch {
+              self.recordFlowFailureCircuit(code: code, kind: kind)
+              if explicitFlowOnly {
                 _ = try? store.finish(
-                  id, "error", error: "flow_fallback_failed:\(code)", onlyFromStates: ["running"])
+                  id, "error", error: "google_flow_failed:\(code)", onlyFromStates: ["running"])
+                log("任务 \(id.prefix(8)) 指定仅使用 Google Flow 但执行失败：\(code)")
+              } else {
+                do {
+                  let requeued = try store.requeueFromFlowFallback(
+                    id, fallbackReason: code, restoreChanged: previousChanged)
+                  if requeued {
+                    log(
+                      "Google Flow MCP 执行失败（\(code)），任务 \(id.prefix(8)) 已自动回退至 Gemini App 额度继续执行。"
+                    )
+                  }
+                } catch {
+                  _ = try? store.finish(
+                    id, "error", error: "flow_fallback_failed:\(code)", onlyFromStates: ["running"])
+                }
               }
             }
           }
@@ -998,7 +1071,7 @@ final class DesktopQueue {
         }
       }
     }
-    return claimedOrHandled
+    return result
   }
 
   private func recordQueueProgress() {

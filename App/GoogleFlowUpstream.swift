@@ -167,7 +167,35 @@ struct GoogleFlowToolPlan: Equatable {
   }
 }
 
+enum FlowCircuitScope: Equatable {
+  case none
+  case kindOnly(String)
+  case allMedia
+}
+
 enum GoogleFlowRouter {
+  /// Classify whether a Flow failure is global/environmental (so other queued `--provider auto` jobs
+  /// should spill over immediately to Gemini App during cooldown) vs single-job transient (only that job falls back).
+  static func classifyFailureCircuitScope(code: String, kind: String) -> FlowCircuitScope {
+    let lower = code.lowercased()
+    if lower.contains("flow_blocked")
+      || lower.contains("flow_auth_required")
+      || lower.contains("flow_spawn_failed")
+      || lower.contains("worker_blocked")
+      || lower.contains("captcha")
+      || lower.contains("sign_in_required")
+      || lower.contains("logged_out")
+    {
+      return .allMedia
+    }
+    if lower.contains("credits_exhausted")
+      || lower.contains("flow_tool_unavailable")
+    {
+      return .kindOnly(kind)
+    }
+    return .none
+  }
+
   /// Decide whether a queued media request should be attempted via Google Flow MCP first.
   static func shouldAttemptFlow(request: Request, config: GoogleFlowConfig) -> Bool {
     let isMedia = request.expectVideo == true || request.expectImage == true
@@ -178,6 +206,23 @@ enum GoogleFlowRouter {
     if provider == "gemini" { return false }
     if provider == "flow" { return true }
     return config.enabled
+  }
+
+  /// Decide whether a queued media request must be held in the Google Flow queue (and withheld from Gemini App)
+  /// when all Flow parallel slots are currently occupied. Prevents burst `--provider auto` batches from
+  /// prematurely spilling over onto Gemini App quota while Flow is healthy and actively draining jobs.
+  static func shouldHoldInFlowQueue(
+    request: Request,
+    config: GoogleFlowConfig,
+    serverAvailable: Bool,
+    circuitOpenForKind: Bool
+  ) -> Bool {
+    guard shouldAttemptFlow(request: request, config: config) else { return false }
+    let provider = (request.mediaProvider ?? "auto").trimmingCharacters(in: .whitespacesAndNewlines)
+      .lowercased()
+    if provider == "flow" { return serverAvailable }
+    guard serverAvailable else { return false }
+    return !circuitOpenForKind
   }
 
   /// Build the exact MCP `tools/call` payload for Google Flow given its advertised `tools/list` names.

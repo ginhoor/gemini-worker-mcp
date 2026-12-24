@@ -3838,5 +3838,37 @@ final class GeminiWorkerTests: XCTestCase {
     let crashed = try db.getJob(jid3)
     XCTAssertEqual(crashed.state, "unconfirmed")
     XCTAssertEqual(crashed.error, "google_flow_interrupted_check_flow")
+
+    // 7. Burst `--provider auto` holding & failure circuit scoping (prevents premature Gemini App spillover).
+    XCTAssertEqual(
+      GoogleFlowRouter.classifyFailureCircuitScope(code: "flow_blocked:captcha", kind: "video"),
+      .allMedia)
+    XCTAssertEqual(
+      GoogleFlowRouter.classifyFailureCircuitScope(code: "flow_credits_exhausted:0 credits", kind: "video"),
+      .kindOnly("video"))
+    XCTAssertEqual(
+      GoogleFlowRouter.classifyFailureCircuitScope(code: "flow_tool_error:generation_blocked_by_policy", kind: "image"),
+      .none)
+
+    // When Flow is healthy and slots are full, excess --provider auto jobs stay in Flow queue (not Gemini App).
+    XCTAssertTrue(
+      GoogleFlowRouter.shouldHoldInFlowQueue(
+        request: imgReq, config: GoogleFlowConfig(), serverAvailable: true, circuitOpenForKind: false))
+    // When Flow circuit is open for that kind, --provider auto jobs immediately spill over to Gemini App.
+    XCTAssertFalse(
+      GoogleFlowRouter.shouldHoldInFlowQueue(
+        request: imgReq, config: GoogleFlowConfig(), serverAvailable: true, circuitOpenForKind: true))
+    // Circuit fallback marker on a queued job cleanly stamps flowAttempted + flowFallbackReason.
+    let sub4 = try client.enqueue(request: imgPlan, requestID: "flow-burst-hold-test-4")
+    let jid4 = try XCTUnwrap(sub4["job_id"] as? String)
+    let sub5 = try client.enqueue(request: imgPlan, requestID: "flow-burst-hold-test-5")
+    let jid5 = try XCTUnwrap(sub5["job_id"] as? String)
+    XCTAssertTrue(try db.claimForFlow(jid4))
+    let heldStatus = try client.result(jobID: jid5, waitSeconds: 0)
+    XCTAssertEqual(heldStatus["wait_reason"] as? String, "flow_concurrency_limit")
+    XCTAssertTrue(try db.markQueuedFlowCircuitFallback(jid5, fallbackReason: "flow_circuit_open:captcha"))
+    let afterCircuit = try client.result(jobID: jid5, waitSeconds: 0)
+    XCTAssertEqual(afterCircuit["fallback_from"] as? String, "google_flow")
+    XCTAssertEqual(afterCircuit["fallback_reason"] as? String, "flow_circuit_open:captcha")
   }
 }

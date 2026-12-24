@@ -721,6 +721,21 @@ struct WorkerClient {
       return ["wait_reason": state, "wait_hint": composerHint]
     }
     let req = decodeJSONDict(row.request)
+    let isFlowCandidate =
+      ((req["expectImage"] as? Bool) == true || (req["expectVideo"] as? Bool) == true)
+      && (req["flowAttempted"] as? Bool) != true
+      && ((req["mediaProvider"] as? String) ?? "auto").lowercased() != "gemini"
+    let flowInflight = inflight.filter { ($0.conversation ?? "").hasPrefix("google-flow:") }
+    let flowRunningCount = max(flowInflight.count, (snap?["flow_running"] as? Int) ?? 0)
+    if isFlowCandidate && flowRunningCount > 0 {
+      return [
+        "wait_reason": "flow_concurrency_limit",
+        "wait_hint": L(
+          "Google Flow 并行通道已满（\(flowRunningCount)/\(DesktopQueue.maxParallelFlowJobs)），任务在 Flow 队列等待空闲槽位（不会提前溢出消耗 Gemini App 额度）。",
+          "Google Flow parallel slots are full (\(flowRunningCount)/\(DesktopQueue.maxParallelFlowJobs)); queued for the next Flow slot without spilling onto Gemini App quota.",
+          lang: lang),
+      ]
+    }
     let scope = workScope(req)
     let conv = req["conversation"] as? String
     let peers = inflight + priorQueued
