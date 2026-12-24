@@ -134,6 +134,9 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
       self.state.usage = usage
       self.refreshIcon()
     }
+    worker.onRequestAXReconnect = { [weak self] in
+      self?.connect(force: true)
+    }
     worker.start()
     if Array(CommandLine.arguments.dropFirst()) == ["--settings"] {
       openSettings()

@@ -1026,6 +1026,22 @@ enum MCPAppUI {
       );
     }
 
+    if (h.self_heal && (h.self_heal.circuit_open || (h.self_heal.liveness_stalled_s || 0) > 0)) {
+      const shReason = h.self_heal.circuit_open
+        ? String(h.self_heal.circuit_reason || 'self_heal_circuit_open')
+        : ('serial_queue_stalled (' + String(h.self_heal.liveness_stalled_s) + 's)');
+      root.appendChild(
+        el('div', { class: 'banner warn' },
+          el('div', { style: 'font-weight:600;' },
+            h.self_heal.circuit_open
+              ? t('队列自愈已触发熔断保护（L4）', 'Queue Self-Heal Circuit Breaker Open (L4)')
+              : t('看门狗检测到串行调度队列短暂阻塞', 'Watchdog Detected Serial Queue Stall')),
+          el('div', {}, shReason),
+          h.self_heal.incident_file ? el('div', { class: 'mono faint' }, String(h.self_heal.incident_file)) : null,
+        )
+      );
+    }
+
     if (h.blocked_reason) {
       const clearBtns = state.confirmClearBlocker
         ? [
