@@ -332,6 +332,11 @@ struct WorkerClient {
     if trimmed.isEmpty || prompt.count > 24000 || prompt.contains("\0") {
       throw Problem("Use 1–24000 characters of plain text.")
     }
+    if let secretKind = SecretRedactor.detectBlockedOutboundSecret(in: trimmed) {
+      throw Problem(
+        "[SECRET_IN_PROMPT_BLOCKED] Outbound prompt appears to contain a sensitive credential (\(secretKind)). Remove private keys or Gemini Worker gateway keys before sending."
+      )
+    }
     guard (30...3600).contains(timeout) else {
       throw Problem("Choose a 30–3600 second timeout.")
     }
@@ -1312,6 +1317,14 @@ struct WorkerClient {
       "available_models": ["chat": ["auto"] + taskModels, "task": taskModels],
       "mcp_tools": ["generate_image": mcpGenerateImageEnabled(), "generate_video": true],
       "google_flow": googleFlowInfo,
+      "security_guardrails": [
+        "double_esc_kill_switch": (config["double_esc_kill_switch"] as? Bool)
+          ?? Preferences.defaultDoubleEscKillSwitch,
+        "physical_confirm_gate": (config["physical_confirm_gate"] as? Bool)
+          ?? Preferences.defaultPhysicalConfirmGate,
+        "secret_redaction": true,
+        "observation_anchoring": true,
+      ],
       "fixed_root": fixedRoot,
       "aliases": aliases,
       "self_heal_auto_restart": (config["self_heal_auto_restart"] as? Bool)
@@ -1397,6 +1410,157 @@ struct WorkerClient {
     var fallback: [String: Any] = ["state": "busy_or_unresponsive"]
     for (k, v) in extra { fallback[k] = v }
     return attachPreview(fallback)
+  }
+
+  /// Read-only `--dry-run` preflight simulation (Freefall-inspired): validates prompt, secret guard,
+  /// paths, attachments, parent followup eligibility, queue concurrency/overlap prediction, and
+  /// Google Flow vs Gemini App routing WITHOUT writing to queue.sqlite or touching Gemini UI.
+  func dryRunPlan(request: [String: Any], parent: String? = nil, requestID: String? = nil) throws
+    -> [String: Any]
+  {
+    if let requestID {
+      guard requestID.range(of: #"^[a-zA-Z0-9._:-]{1,120}$"#, options: .regularExpression) != nil
+      else {
+        throw Problem("Invalid request_id")
+      }
+    }
+    let config = try loadSettings()
+    let flowCfg = (try? Preferences.load(configURL))?.googleFlowConfig ?? GoogleFlowConfig()
+    let flowSpec = GoogleFlowDiscovery.resolveServer(config: flowCfg)
+    let snap = runnerSnapshot()
+    let maxRunning = config["max_running"] as? Int
+
+    var req = request
+    var dedupHitJobID: String? = nil
+    var inflight: [JobRow] = []
+    var priorQueued: [JobRow] = []
+
+    if FileManager.default.fileExists(atPath: dataDir.appendingPathComponent("queue.sqlite").path),
+      let db = try? openStore()
+    {
+      if let parent {
+        let prior = try db.getJob(parent)
+        guard prior.state == "done", let conv = prior.conversation, !conv.isEmpty else {
+          throw Problem("Follow up only a completed job.")
+        }
+        if conv.hasPrefix("google-flow:") {
+          throw Problem(
+            "Follow-up requires a Gemini App conversation; this media job was completed via Google Flow. Call generate_video or generate_image with the previous output attached instead."
+          )
+        }
+        let old = decodeJSONDict(prior.request)
+        guard let newPromptRaw = req["prompt"] as? String else {
+          throw Problem("Use 1–24000 characters of plain text.")
+        }
+        let newTimeout = (req["timeout"] as? Int) ?? 600
+        let oldProject = old["project"] as? String
+        _ = try projectPrompt(newPromptRaw, project: oldProject)
+        req["conversation"] = conv
+        req["mode"] = old["mode"] ?? "chat"
+        req["model"] = old["model"]
+        if let f = old["folder"] { req["folder"] = f }
+        if let p = oldProject { req["project"] = p }
+        req["timeout"] = newTimeout
+      }
+      if let requestID {
+        let existing = try db.query("SELECT id FROM jobs WHERE dedup=?", [.text(requestID)])
+        dedupHitJobID = existing.first?["id"] as? String
+      }
+      inflight = try db.query(
+        "SELECT * FROM jobs WHERE state IN ('starting','sending','running') ORDER BY rowid ASC"
+      ).map(db.parseJob)
+      priorQueued = try db.query(
+        "SELECT * FROM jobs WHERE state='queued' ORDER BY rowid ASC"
+      ).map(db.parseJob)
+    } else if parent != nil {
+      throw Problem("Follow up only a completed job.")
+    }
+
+    let reqJSONData = try JSONSerialization.data(
+      withJSONObject: req, options: [.sortedKeys, .withoutEscapingSlashes])
+    let reqJSON = String(decoding: reqJSONData, as: UTF8.self)
+    let decodedReq = try? JSONDecoder().decode(Request.self, from: reqJSONData)
+
+    let wouldTryFlow =
+      decodedReq.map { GoogleFlowRouter.shouldAttemptFlow(request: $0, config: flowCfg) } ?? false
+    let explicitFlowOnly =
+      ((req["mediaProvider"] as? String) ?? "auto").lowercased() == "flow"
+    let wouldRouteTo: String
+    if wouldTryFlow && flowSpec != nil {
+      wouldRouteTo = "google_flow"
+    } else if explicitFlowOnly && flowSpec == nil {
+      wouldRouteTo = "error:google_flow_not_installed"
+    } else {
+      wouldRouteTo = "gemini_app"
+    }
+
+    let nowTS = Date().timeIntervalSince1970
+    let syntheticRow = JobRow(
+      id: "00000000000000000000000000000000",
+      created: nowTS,
+      changed: nowTS,
+      state: "queued",
+      request: reqJSON,
+      conversation: req["conversation"] as? String,
+      answer: nil,
+      imageManifest: nil,
+      videoManifest: nil,
+      error: nil,
+      parent: parent,
+      restored: false,
+      dedup: requestID,
+      actualModel: nil,
+      incomplete: false
+    )
+    let waitInfo = queueWaitInfo(
+      row: syntheticRow,
+      inflight: inflight,
+      priorQueued: priorQueued,
+      snap: snap,
+      maxRunning: maxRunning
+    )
+    let blk = blockerInfo(snap, ignoreComposerWait: false)
+    let usage = usageSnapshot()
+    let quotaExhausted = (snap?["quota_exhausted"] as? Bool) == true
+
+    var out: [String: Any] = [
+      "dry_run": true,
+      "enqueued": false,
+      "valid": wouldRouteTo != "error:google_flow_not_installed",
+      "mode": req["mode"] ?? "chat",
+      "model": req["model"] ?? NSNull(),
+      "would_route_to": wouldRouteTo,
+      "google_flow_available": flowSpec != nil,
+      "google_flow_fallback_enabled": (wouldRouteTo == "google_flow" && !explicitFlowOnly),
+      "runner_online": isOnline(),
+      "worker_state": snap?["state"] ?? "unknown",
+      "running": inflight.count,
+      "queued": priorQueued.count,
+      "max_running": maxRunning ?? Preferences.defaultMaxRunning,
+      "quota_exhausted": quotaExhausted,
+      "attachments_count": (req["attachments"] as? [String])?.count ?? 0,
+    ]
+    if let project = req["project"] as? String { out["project"] = project }
+    if let conv = req["conversation"] as? String { out["conversation"] = conv }
+    if let dedupHitJobID {
+      out["dedup_existing_job_id"] = dedupHitJobID
+    }
+    if let waitReason = waitInfo["wait_reason"] as? String {
+      out["would_wait_reason"] = waitReason
+      if let hint = waitInfo["wait_hint"] { out["would_wait_hint"] = hint }
+    } else {
+      out["would_wait_reason"] = NSNull()
+    }
+    if let blockedReason = blk["blocked_reason"] {
+      out["blocked_reason"] = blockedReason
+    }
+    if let draftSHA = snap?["draft_sha256"] {
+      out["draft_sha256"] = draftSHA
+    }
+    if let usageSummary = usage?["summary"] {
+      out["usage_summary"] = usageSummary
+    }
+    return out
   }
 
   func enqueue(request: [String: Any], parent: String? = nil, requestID: String? = nil) throws
@@ -1499,7 +1663,7 @@ struct WorkerClient {
 
   func followup(
     jobID: String, prompt: String, timeout: Int = 600, requestID: String? = nil,
-    attachments: [String]? = nil
+    attachments: [String]? = nil, dryRun: Bool = false
   ) throws
     -> [String: Any]
   {
@@ -1507,6 +1671,9 @@ struct WorkerClient {
     var payload: [String: Any] = ["prompt": msg.prompt, "timeout": msg.timeout]
     if let attachments, !attachments.isEmpty {
       payload["attachments"] = try SafeAttachmentReader.validatePaths(attachments)
+    }
+    if dryRun {
+      return try dryRunPlan(request: payload, parent: jobID, requestID: requestID)
     }
     return try enqueue(request: payload, parent: jobID, requestID: requestID)
   }
@@ -1961,6 +2128,7 @@ struct WorkerClient {
     choice: Int? = nil,
     text: String? = nil,
     dismiss: Bool = false,
+    expectedQuestionSHA256: String? = nil,
     isCancelled: () -> Bool = { false }
   ) throws -> [String: Any] {
     let trimmedID = jobID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1988,6 +2156,11 @@ struct WorkerClient {
     if let choice { payload["choice"] = choice }
     if let trimmedText, !trimmedText.isEmpty { payload["text"] = trimmedText }
     if dismiss { payload["dismiss"] = true }
+    if let anchor = expectedQuestionSHA256?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !anchor.isEmpty
+    {
+      payload["expected_question_sha256"] = anchor
+    }
     var res = try runMaintenance(
       "answer_question", payload: payload, timeoutSteps: 90, isCancelled: isCancelled)
     let watchCmd = Self.watchCommand(for: [trimmedID])
@@ -2047,6 +2220,7 @@ struct WorkerClient {
     confirmClear: Bool,
     clearDraft: Bool = true,
     cancelQueued: Bool = false,
+    expectedDraftSHA256: String? = nil,
     isCancelled: () -> Bool = { false }
   ) throws -> [String: Any] {
     guard confirmClear else {
@@ -2078,8 +2252,14 @@ struct WorkerClient {
     }
     var composerReport: Any = NSNull()
     if clearDraft {
+      var maintPayload: [String: Any]? = nil
+      if let anchor = expectedDraftSHA256?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !anchor.isEmpty
+      {
+        maintPayload = ["expected_draft_sha256": anchor]
+      }
       composerReport = try runMaintenance(
-        "clear_composer", timeoutSteps: 75, isCancelled: isCancelled)
+        "clear_composer", payload: maintPayload, timeoutSteps: 120, isCancelled: isCancelled)
     }
     let snap = runnerSnapshot() ?? [:]
     var out: [String: Any] = [
@@ -2945,17 +3125,23 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
     var confirm = false
     var keepDraft = false
     var cancelQueued = false
-    for a in rest {
+    var expectedDraftSHA256: String?
+    var i = 0
+    while i < rest.count {
+      let a = rest[i]
       switch a {
       case "--confirm": confirm = true
       case "--keep-draft": keepDraft = true
       case "--cancel-queued": cancelQueued = true
+      case "--expected-draft-sha256": expectedDraftSHA256 = try nextValue(&i, a)
       default: throw Problem("Unknown option: \(a)")
       }
+      i += 1
     }
     try printResult(
       try client.clearBlocker(
-        confirmClear: confirm, clearDraft: !keepDraft, cancelQueued: cancelQueued))
+        confirmClear: confirm, clearDraft: !keepDraft, cancelQueued: cancelQueued,
+        expectedDraftSHA256: expectedDraftSHA256))
     return 0
   case "watch":
     var ids: [String] = []
@@ -2999,6 +3185,7 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
     var timeout = 600
     var requestID: String?
     var attachments: [String] = []
+    var dryRun = false
     var i = 0
     while i < rest.count {
       let a = rest[i]
@@ -3011,6 +3198,7 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
       case "--project": project = try nextValue(&i, a)
       case "--request-id": requestID = try nextValue(&i, a)
       case "--attach", "--image": attachments.append(try nextValue(&i, a))
+      case "--dry-run": dryRun = true
       case "--timeout":
         guard let v = Int(try nextValue(&i, a)) else { throw CLIUsageError("Invalid --timeout") }
         timeout = v
@@ -3023,7 +3211,10 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
     let req = try client.plan(
       prompt: text, mode: mode, model: model, thinking: thinking, folder: folder, timeout: timeout,
       project: project, attachments: attachments.isEmpty ? nil : attachments)
-    try printResult(try client.enqueue(request: req, requestID: requestID))
+    try printResult(
+      dryRun
+        ? try client.dryRunPlan(request: req, requestID: requestID)
+        : try client.enqueue(request: req, requestID: requestID))
     return 0
   case "image":
     var promptArg: String?
@@ -3034,6 +3225,7 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
     var timeout = 600
     var requestID: String?
     var attachments: [String] = []
+    var dryRun = false
     var i = 0
     while i < rest.count {
       let a = rest[i]
@@ -3045,6 +3237,7 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
       case "--provider": provider = try nextValue(&i, a)
       case "--request-id": requestID = try nextValue(&i, a)
       case "--attach", "--image", "--ref": attachments.append(try nextValue(&i, a))
+      case "--dry-run": dryRun = true
       case "--timeout":
         guard let v = Int(try nextValue(&i, a)) else { throw CLIUsageError("Invalid --timeout") }
         timeout = v
@@ -3058,7 +3251,10 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
       prompt: text, model: model, aspectRatio: aspectRatio, outputDir: outputDir,
       timeout: timeout, attachments: attachments.isEmpty ? nil : attachments,
       provider: provider)
-    try printResult(try client.enqueue(request: req, requestID: requestID))
+    try printResult(
+      dryRun
+        ? try client.dryRunPlan(request: req, requestID: requestID)
+        : try client.enqueue(request: req, requestID: requestID))
     return 0
   case "video":
     var promptArg: String?
@@ -3071,6 +3267,7 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
     var timeout = 600
     var requestID: String?
     var attachments: [String] = []
+    var dryRun = false
     var i = 0
     while i < rest.count {
       let a = rest[i]
@@ -3086,6 +3283,7 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
       case "--provider": provider = try nextValue(&i, a)
       case "--request-id": requestID = try nextValue(&i, a)
       case "--attach", "--image", "--ref": attachments.append(try nextValue(&i, a))
+      case "--dry-run": dryRun = true
       case "--timeout":
         guard let v = Int(try nextValue(&i, a)) else { throw CLIUsageError("Invalid --timeout") }
         timeout = v
@@ -3099,7 +3297,10 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
       prompt: text, model: model, duration: duration, aspectRatio: aspectRatio,
       format: format, outputDir: outputDir, timeout: timeout,
       attachments: attachments.isEmpty ? nil : attachments, provider: provider)
-    try printResult(try client.enqueue(request: req, requestID: requestID))
+    try printResult(
+      dryRun
+        ? try client.dryRunPlan(request: req, requestID: requestID)
+        : try client.enqueue(request: req, requestID: requestID))
     return 0
   case "followup":
     var jobID: String?
@@ -3107,6 +3308,7 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
     var timeout = 600
     var requestID: String?
     var attachments: [String] = []
+    var dryRun = false
     var i = 0
     while i < rest.count {
       let a = rest[i]
@@ -3114,6 +3316,7 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
       case "--prompt": promptArg = try nextValue(&i, a)
       case "--request-id": requestID = try nextValue(&i, a)
       case "--attach", "--image": attachments.append(try nextValue(&i, a))
+      case "--dry-run": dryRun = true
       case "--timeout":
         guard let v = Int(try nextValue(&i, a)) else { throw CLIUsageError("Invalid --timeout") }
         timeout = v
@@ -3124,19 +3327,20 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
       i += 1
     }
     guard let jobID else {
-      throw CLIUsageError("Usage: GeminiWorker followup <job_id> [--attach FILE]... [--prompt TEXT]")
+      throw CLIUsageError("Usage: GeminiWorker followup <job_id> [--dry-run] [--attach FILE]... [--prompt TEXT]")
     }
     let text = readStdinIfNeeded(promptArg)
     try printResult(
       try client.followup(
         jobID: jobID, prompt: text, timeout: timeout, requestID: requestID,
-        attachments: attachments.isEmpty ? nil : attachments))
+        attachments: attachments.isEmpty ? nil : attachments, dryRun: dryRun))
     return 0
   case "answer":
     var jobID: String?
     var choice: Int?
     var textArg: String?
     var dismiss = false
+    var expectedQuestionSHA256: String?
     var i = 0
     while i < rest.count {
       let a = rest[i]
@@ -3148,6 +3352,8 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
         textArg = try nextValue(&i, a)
       case "--dismiss":
         dismiss = true
+      case "--expected-question-sha256":
+        expectedQuestionSHA256 = try nextValue(&i, a)
       default:
         if a.hasPrefix("--") { throw Problem("Unknown option: \(a)") }
         if jobID == nil { jobID = a } else { throw Problem("Unexpected argument: \(a)") }
@@ -3156,10 +3362,12 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
     }
     guard let jobID else {
       throw Problem(
-        "Usage: GeminiWorker answer <job_id> (--choice <1..N> | --text TEXT | --dismiss)")
+        "Usage: GeminiWorker answer <job_id> (--choice <1..N> | --text TEXT | --dismiss) [--expected-question-sha256 HASH]")
     }
     try printResult(
-      try client.answerQuestion(jobID: jobID, choice: choice, text: textArg, dismiss: dismiss))
+      try client.answerQuestion(
+        jobID: jobID, choice: choice, text: textArg, dismiss: dismiss,
+        expectedQuestionSHA256: expectedQuestionSHA256))
     return 0
   default:
     return 2

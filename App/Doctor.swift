@@ -255,8 +255,16 @@ enum WorkerDoctor {
       addCheck("self_heal", "warn", "incident_file=\(incidentURL.path)")
     }
 
-    let flowCfg = (try? Preferences.load(client.configURL))?.googleFlowConfig ?? GoogleFlowConfig()
+    let loadedPrefs = try? Preferences.load(client.configURL)
+    let flowCfg = loadedPrefs?.googleFlowConfig ?? GoogleFlowConfig()
     let flowSpec = GoogleFlowDiscovery.resolveServer(config: flowCfg)
+    let doubleEscEnabled = loadedPrefs?.doubleEscKillSwitch ?? Preferences.defaultDoubleEscKillSwitch
+    let physicalGateEnabled = loadedPrefs?.physicalConfirmGate ?? Preferences.defaultPhysicalConfirmGate
+    addCheck(
+      "security_guardrails",
+      "ok",
+      "double_esc_kill_switch=\(doubleEscEnabled), physical_confirm_gate=\(physicalGateEnabled), secret_redaction=enabled, observation_anchoring=enabled"
+    )
     var googleFlowInfo: [String: Any] = [
       "enabled": flowCfg.enabled,
       "available": flowSpec != nil,
@@ -319,6 +327,12 @@ enum WorkerDoctor {
       "gemini_app": geminiInfo,
       "cli_symlink": cliInfo,
       "google_flow": googleFlowInfo,
+      "security_guardrails": [
+        "double_esc_kill_switch": doubleEscEnabled,
+        "physical_confirm_gate": physicalGateEnabled,
+        "secret_redaction": true,
+        "observation_anchoring": true,
+      ],
       "self_heal": selfHealInfo ?? NSNull(),
       "self_heal_incident_file": hasIncidentFile ? incidentURL.path : NSNull(),
       "update": cachedUpdate ?? NSNull(),

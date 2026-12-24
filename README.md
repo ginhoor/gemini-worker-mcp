@@ -11,7 +11,7 @@
 
 ## 项目状态与功能概览
 
-**维护状态：活跃维护中。** 当前稳定版为 [v3.9.1](https://github.com/ginhoor/gemini-worker-mcp/releases/tag/v3.9.1)。稳定版本经本机全量验证与 Universal 2 打包后通过 [GitHub Releases](https://github.com/ginhoor/gemini-worker-mcp/releases) 发布。欢迎通过 [Issues](https://github.com/ginhoor/gemini-worker-mcp/issues) 报告问题或提出功能建议，也欢迎按 [CONTRIBUTING.md](CONTRIBUTING.md) 提交 Pull Request。
+**维护状态：活跃维护中。** 当前稳定版为 [v4.0.0](https://github.com/ginhoor/gemini-worker-mcp/releases/tag/v4.0.0)。稳定版本经本机全量验证与 Universal 2 打包后通过 [GitHub Releases](https://github.com/ginhoor/gemini-worker-mcp/releases) 发布。欢迎通过 [Issues](https://github.com/ginhoor/gemini-worker-mcp/issues) 报告问题或提出功能建议，也欢迎按 [CONTRIBUTING.md](CONTRIBUTING.md) 提交 Pull Request。
 
 | 能力 | 说明 |
 | --- | --- |
@@ -399,11 +399,17 @@ agy plugin validate --strict extensions/antigravity
 
 ---
 
-## 安全与使用边界
+## 安全与使用边界（v4.0.0 纵深护栏 · 区别于通用视觉 GUI Agent）
 
+- **零录屏、零抢鼠标的后台 15 路并发 AX 引擎**：不索要高敏「屏幕录制」权限、不注入全局键鼠事件；纯语义 Accessibility IPC + `BackgroundFocusGuard` 后台保活，用户前台写代码零干扰。
+- **确定性事务状态机与崩溃对账**：SQLite WAL 严格区分状态，进程中断自动转 `unconfirmed` 绝不盲重放，配合只读 `recover_answer` 精准核对。
+- **出模护栏、观测锚定与硬件级急停/确认**：
+  - **密钥脱敏与出站硬拦截**：`SecretRedactor` 自动清洗系统日志与 `worker.log` 中的高危密钥，并硬拦截误贴 PEM 私钥与本机网关密钥的出站 prompt；「全部自动允许」模式同样严格受限于敏感路径护栏（`.env` / `~/.ssh` / `rules.json`）。
+  - **NOCA 观测锚定（Observation Anchoring）**：`clear_blocker`（`expected_draft_sha256`）、`answer_question`（`expected_question_sha256`）与内嵌授权卡片 `recheck` 在写动作前二次核验会话与内容一致性，防止 SwiftUI 异步重排与盲清草稿。
+  - **Freefall 风格 `--dry-run` 预检 + 双击 `Esc` 全局急停**：`submit` / `image` / `video` / `followup` 均支持零副作用只读预检；双击物理 `Esc`（80–350ms）立即暂停派单并中止在途 AX 等待循环。
+  - **DeskDive 风格本地物理确认门禁（可选开关）**：在设置中开启 `physical_confirm_gate` 后，清空非空用户草稿必须由本地物理鼠标点击确认（拒绝 `AXPress` 与合成 `CGEventPost`，30s 超时自动 Fail-Closed）。
 - **外部输出视为不可信文本**：Gemini 返回的 `answer` 不应直接当作特权命令执行，仍应由主 Agent 或人工审阅验收。
 - **仅操作官方桌面端界面**：本项目不逆向私有 API、不保存或转发账号凭据；但仍请遵守 Google / Gemini 的服务条款，合理控制并发与使用频率。
-- **不自动越权**：`clear_blocker` 强制要求显式确认且绝不点击发送或系统权限弹窗；审批模块默认保守，所有自动放行规则由用户在本地设置中显式开启。
 
 ---
 

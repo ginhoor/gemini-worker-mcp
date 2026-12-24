@@ -54,7 +54,9 @@ description: >-
 ## 3. 标准调用步骤
 
 1. **派单 `submit`**：
-   - 为每次新请求生成唯一 `request_id`（如 `gw-<时间戳>-<短随机串>`），确保安全去重。
+   - 为每次新请求生成唯一 `request_id`（如 `gw-<时间戳>-<短随机串>`），确保安全去重；需要先做零副作用预检时可传 `dry_run=true`（CLI `--dry-run`），不写队列、不触碰 UI 即返回目录重叠、路由与窗口就绪诊断。
+   - 严禁在 `prompt` 中粘贴 PEM 私钥或本机 `gwk_`/`gwt1.` 网关密钥（出站前会自动硬拦截 `[SECRET_IN_PROMPT_BLOCKED]`）。
+   - 调 `clear_blocker` 或 `answer_question` 时，可顺带传入 `health_check`/`status` 返回的 `expected_draft_sha256` / `expected_question_sha256` 观测锚点，防止 UI 异步变更造成误操作。
    - **模型选择**：仅在用户明确指定时传 `model`（`hydrogen` / `neon` / `carbon`；`auto` 仅限 `chat`）；未指定则省略 `model`，沿用本机设置（默认 `carbon`）。
    - **`timeout` 口径**：`timeout` 为**无进展/静默超时**（默认 `600` 秒 = 10 分钟，范围 `30`–`3600`），**不设总时长硬上限**。只要 Gemini 持续有新输出或工具进展就会一直自动续期直到完成（长工程任务直接沿用默认 `600` 秒即可，无需为了总时长改大）；若连续 `timeout` 秒完全无进展，Worker 会自动停止卡死任务并记为 `stalled_timeout`。
    - 拿到 `job_id` 后：若用户要求「先返回任务号 / 后台跑」，直接汇报 `job_id`；否则进入步骤 2。

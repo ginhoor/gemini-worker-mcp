@@ -15,6 +15,8 @@ struct Preferences: Equatable {
   static let defaultGoogleFlowMaxCredits = 100
   static let googleFlowMaxCreditsRange = 0...1000
   static let googleFlowVideoResolutions = ["720p", "360p"]
+  static let defaultDoubleEscKillSwitch = true
+  static let defaultPhysicalConfirmGate = false
   static let defaultRetentionDays = 30
   static let retentionDaysRange = 1...3650
   static let defaultRetentionMaxJobs = 1000
@@ -36,6 +38,8 @@ struct Preferences: Equatable {
   var googleFlowCommand = ""
   var googleFlowVideoResolution = Preferences.defaultGoogleFlowVideoResolution
   var googleFlowMaxCredits = Preferences.defaultGoogleFlowMaxCredits
+  var doubleEscKillSwitch = Preferences.defaultDoubleEscKillSwitch
+  var physicalConfirmGate = Preferences.defaultPhysicalConfirmGate
   var retentionDays = Preferences.defaultRetentionDays
   var retentionMaxJobs = Preferences.defaultRetentionMaxJobs
   var queueExpireSeconds = Preferences.defaultQueueExpireSeconds
@@ -139,6 +143,10 @@ struct Preferences: Equatable {
       ? rawFlowRes : Self.defaultGoogleFlowVideoResolution
     let googleFlowMaxCredits =
       json["google_flow_max_credits"] as? Int ?? Self.defaultGoogleFlowMaxCredits
+    let doubleEscKillSwitch =
+      json["double_esc_kill_switch"] as? Bool ?? Self.defaultDoubleEscKillSwitch
+    let physicalConfirmGate =
+      json["physical_confirm_gate"] as? Bool ?? Self.defaultPhysicalConfirmGate
     let retentionDays = json["retention_days"] as? Int ?? Self.defaultRetentionDays
     let retentionMaxJobs = json["retention_max_jobs"] as? Int ?? Self.defaultRetentionMaxJobs
     let queueExpireSeconds = json["queue_expire_seconds"] as? Int ?? Self.defaultQueueExpireSeconds
@@ -168,6 +176,8 @@ struct Preferences: Equatable {
       googleFlowCommand: googleFlowCommand,
       googleFlowVideoResolution: googleFlowVideoResolution,
       googleFlowMaxCredits: googleFlowMaxCredits,
+      doubleEscKillSwitch: doubleEscKillSwitch,
+      physicalConfirmGate: physicalConfirmGate,
       retentionDays: retentionDays,
       retentionMaxJobs: retentionMaxJobs,
       queueExpireSeconds: queueExpireSeconds,
@@ -243,6 +253,8 @@ struct Preferences: Equatable {
     json["google_flow_enabled"] = googleFlowEnabled
     json["google_flow_video_resolution"] = googleFlowVideoResolution
     json["google_flow_max_credits"] = googleFlowMaxCredits
+    json["double_esc_kill_switch"] = doubleEscKillSwitch
+    json["physical_confirm_gate"] = physicalConfirmGate
     if googleFlowCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       json.removeValue(forKey: "google_flow_command")
     } else {
@@ -972,10 +984,22 @@ struct SettingsView: View {
             }
           }
         }
+        Toggle(
+          t(
+            "双击 Esc 全局急停开关（立即暂停派单并中止当前 AX 等待）",
+            "Double-Esc global emergency stop (pause dispatch & abort active AX wait)"),
+          isOn: $config.doubleEscKillSwitch
+        )
+        Toggle(
+          t(
+            "清空非空用户草稿时启用本地物理鼠标确认门禁（不可由 MCP 绕过）",
+            "Require local physical mouse confirmation before clearing non-empty user draft"),
+          isOn: $config.physicalConfirmGate
+        )
         Text(
           t(
-            "默认并发 5（可调 1–15，对齐 Gemini 官方 15 任务并发硬上限）；独立项目并行，同项目或父子项目排队。空闲自动重启与队列 L3 自愈重启均仅在无真实用户草稿且 Gemini 不在最前台时触发（冷却 30 分钟，1 小时最多 2 次熔断）。",
-            "Default concurrency is 5 (1–15, matching Gemini's official 15-task concurrency cap). Disjoint project directories run in parallel; overlapping paths serialize. Idle memory restart and L3 queue self-heal restart only trigger when no user draft exists and Gemini is in the background (30-min cooldown, max 2/hour circuit breaker)."
+            "默认并发 5（可调 1–15，对齐 Gemini 官方 15 任务并发硬上限）；独立项目并行，同项目或父子项目排队。空闲自动重启与队列 L3 自愈重启均仅在无真实用户草稿且 Gemini 不在最前台时触发（冷却 30 分钟，1 小时最多 2 次熔断）。本地物理确认门禁开启后，远程无人值守清障将超时自动拒绝（Fail-Closed）。",
+            "Default concurrency is 5 (1–15, matching Gemini's official 15-task concurrency cap). Disjoint project directories run in parallel; overlapping paths serialize. Idle memory restart and L3 queue self-heal restart only trigger when no user draft exists and Gemini is in the background (30-min cooldown, max 2/hour circuit breaker). When local physical confirmation gate is enabled, unattended remote draft clearing fails closed after 30s."
           )
         )
         .foregroundStyle(.secondary)

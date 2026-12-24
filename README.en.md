@@ -11,7 +11,7 @@
 
 ## Project Status & Capabilities
 
-**Maintenance status: actively maintained.** The current stable release is [v3.9.1](https://github.com/ginhoor/gemini-worker-mcp/releases/tag/v3.9.1). Stable releases are verified, packaged as Universal 2 binaries locally on macOS, and published through [GitHub Releases](https://github.com/ginhoor/gemini-worker-mcp/releases). Bug reports and feature requests are welcome through [Issues](https://github.com/ginhoor/gemini-worker-mcp/issues), and contributions can follow [CONTRIBUTING.md](CONTRIBUTING.md).
+**Maintenance status: actively maintained.** The current stable release is [v4.0.0](https://github.com/ginhoor/gemini-worker-mcp/releases/tag/v4.0.0). Stable releases are verified, packaged as Universal 2 binaries locally on macOS, and published through [GitHub Releases](https://github.com/ginhoor/gemini-worker-mcp/releases). Bug reports and feature requests are welcome through [Issues](https://github.com/ginhoor/gemini-worker-mcp/issues), and contributions can follow [CONTRIBUTING.md](CONTRIBUTING.md).
 
 | Capability | What it provides |
 | --- | --- |
@@ -218,6 +218,13 @@ WORKER="/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker"
 Runtime data (`settings.json`, `queue.sqlite`, `rules.json`, `ready.json`, `usage.json`) is stored in `~/Library/Application Support/Gemini Worker/` (auto-migrated from legacy `Gemini Desktop Worker` on upgrade).
 
 See [README.md](README.md), [docs/CONTRACTS_AND_LIMITS.md](docs/CONTRACTS_AND_LIMITS.md), [extensions/antigravity/README.md](extensions/antigravity/README.md), [CHANGELOG.md](CHANGELOG.md), [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [skills/gemini-worker/SKILL.md](skills/gemini-worker/SKILL.md) for full CLI usage, multi-track parallel workflows, SwiftPM development (`swift test -Xswiftc -warnings-as-errors`), Homebrew Cask template (`packaging/homebrew/gemini-worker.rb`), and zero-token `watch` integration.
+
+## Security Guardrails (v4.0.0 · Out-of-Model Safety vs Generic GUI Agents)
+
+- **Zero Screen Recording & Background Focus Isolation**: Pure semantic macOS Accessibility IPC + `BackgroundFocusGuard` (up to 15 concurrent sessions without stealing your foreground cursor or requiring Screen Recording permission).
+- **Deterministic Secret Redaction & Protected Path Invariant**: `SecretRedactor` scrubs high-confidence secrets from unified/file logs and blocks outbound prompts containing PEM private keys or Worker gateway keys; protected secret paths (`.env`, `~/.ssh`, `rules.json`) are enforced even when Auto-Allow All is enabled.
+- **Observation Anchoring & `--dry-run` Preflight**: `clear_blocker` (`expected_draft_sha256`), `answer_question` (`expected_question_sha256`), and inline card `recheck` verify live UI consistency right before acting; `dry_run: true` / `--dry-run` simulates validation, routing, and queue overlap with zero writes or UI touches.
+- **Double-Esc Global Kill Switch & Optional Hardware Physical Confirm Gate**: Double-tapping physical `Esc` (80–350ms) pauses dispatch and aborts active AX waits immediately; optional `physical_confirm_gate` requires a genuine hardware mouse click (rejecting `AXPress` & synthetic `CGEventPost`, fail-closed in 30s) before clearing non-empty user drafts.
 
 ## Companion Open-Source MCP Plugin
 
