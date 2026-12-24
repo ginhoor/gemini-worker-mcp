@@ -949,26 +949,43 @@ private struct Sidebar {
         guard let located = locate(in: window) else { return nil }
         let newChatSelected = located.newChat.map { axValue($0, kAXSelectedAttribute) as? Bool == true } ?? false
         var selectedRowIDs: [String] = []
+        var selectedRowFallbackIDs: [String] = []
         if let selectedRows = axValue(located.outline, kAXSelectedRowsAttribute) as? [AXUIElement] {
             for row in selectedRows {
-                if let btn = sidebarConversationButton(fromRow: row), btn.selected {
-                    selectedRowIDs.append(btn.id)
+                if let btn = sidebarConversationButton(fromRow: row) {
+                    if btn.selected {
+                        selectedRowIDs.append(btn.id)
+                    } else {
+                        selectedRowFallbackIDs.append(btn.id)
+                    }
                 }
             }
         }
         var visibleSelectedIDs: [String] = []
+        var visitedVisibleIndices = Set<Int>()
         if !newChatSelected && selectedRowIDs.isEmpty,
            let visibleRows = axValue(located.outline, kAXVisibleRowsAttribute) as? [AXUIElement] {
             for row in visibleRows {
+                if let idx = axValue(row, kAXIndexAttribute) as? Int {
+                    visitedVisibleIndices.insert(idx)
+                }
                 if let btn = sidebarConversationButton(fromRow: row), btn.selected {
                     visibleSelectedIDs.append(btn.id)
                 }
             }
         }
+        var offscreenSelectedIDs: [String] = []
+        if !newChatSelected && selectedRowIDs.isEmpty && visibleSelectedIDs.isEmpty && selectedRowFallbackIDs.isEmpty {
+            offscreenSelectedIDs = findOffscreenSelectedConversationButtons(
+                in: located.outline, skippingIndices: visitedVisibleIndices
+            ).map(\.id)
+        }
         return resolveSidebarSelection(
             newChatSelected: newChatSelected,
             selectedRowIDs: selectedRowIDs,
-            visibleSelectedIDs: visibleSelectedIDs
+            visibleSelectedIDs: visibleSelectedIDs,
+            selectedRowFallbackIDs: selectedRowFallbackIDs,
+            offscreenSelectedIDs: offscreenSelectedIDs
         )
     }
 
@@ -996,7 +1013,9 @@ private struct Sidebar {
         guard let located = Self.locate(in: window) else { return nil }
         var buttons: [String: AXUIElement] = [:]
         var selectedRowIDs: [String] = []
+        var selectedRowFallbackIDs: [String] = []
         var visibleSelectedIDs: [String] = []
+        var visitedVisibleIndices = Set<Int>()
         var pending: [String] = []
         let newChatSelected = located.newChat.map { axValue($0, kAXSelectedAttribute) as? Bool == true } ?? false
         if let newChat = located.newChat {
@@ -1008,13 +1027,20 @@ private struct Sidebar {
             for row in selectedRows {
                 guard let btn = sidebarConversationButton(fromRow: row, includeDescription: true) else { continue }
                 buttons[btn.id] = btn.element
-                if btn.selected { selectedRowIDs.append(btn.id) }
+                if btn.selected {
+                    selectedRowIDs.append(btn.id)
+                } else {
+                    selectedRowFallbackIDs.append(btn.id)
+                }
             }
         }
 
         // Inspect only materialized visible rows (AXVisibleRows) to avoid off-screen SwiftUI row churn.
         if let visibleRows = axValue(located.outline, kAXVisibleRowsAttribute) as? [AXUIElement] {
             for row in visibleRows {
+                if let idx = axValue(row, kAXIndexAttribute) as? Int {
+                    visitedVisibleIndices.insert(idx)
+                }
                 guard let btn = sidebarConversationButton(fromRow: row, includeDescription: true) else { continue }
                 let isNew = buttons[btn.id] == nil
                 if isNew { buttons[btn.id] = btn.element }
@@ -1025,10 +1051,22 @@ private struct Sidebar {
             }
         }
 
+        var offscreenSelectedIDs: [String] = []
+        if !newChatSelected && selectedRowIDs.isEmpty && visibleSelectedIDs.isEmpty && selectedRowFallbackIDs.isEmpty {
+            let offscreen = findOffscreenSelectedConversationButtons(
+                in: located.outline, skippingIndices: visitedVisibleIndices)
+            for btn in offscreen {
+                if buttons[btn.id] == nil { buttons[btn.id] = btn.element }
+                offscreenSelectedIDs.append(btn.id)
+            }
+        }
+
         guard let resolvedSelected = resolveSidebarSelection(
             newChatSelected: newChatSelected,
             selectedRowIDs: selectedRowIDs,
-            visibleSelectedIDs: visibleSelectedIDs
+            visibleSelectedIDs: visibleSelectedIDs,
+            selectedRowFallbackIDs: selectedRowFallbackIDs,
+            offscreenSelectedIDs: offscreenSelectedIDs
         ) else { return nil }
         self.window = window
         self.buttons = buttons
@@ -1580,6 +1618,12 @@ final class Monitor {
                 for _ in 0..<8 {
                     Thread.sleep(forTimeInterval: 0.1)
                     if let restored = Sidebar.selectedID(in: window), restored != id { break }
+                }
+                // Never strand Gemini in an unselected/ambiguous sidebar state after restoring off-screen original.
+                if Sidebar.selectedID(in: window) == nil, canSwitch(window), emptyComposer(window) {
+                    if let fallback = Sidebar.button(for: id, in: window) ?? Sidebar.button(for: Sidebar.newChat, in: window) {
+                        AXUIElementPerformAction(fallback, kAXPressAction as CFString)
+                    }
                 }
             }
         }

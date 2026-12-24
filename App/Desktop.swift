@@ -365,7 +365,9 @@ func axOutlineRowCount(_ outline: AX) -> Int {
 func resolveSidebarSelection(
   newChatSelected: Bool,
   selectedRowIDs: [String],
-  visibleSelectedIDs: [String]
+  visibleSelectedIDs: [String],
+  selectedRowFallbackIDs: [String] = [],
+  offscreenSelectedIDs: [String] = []
 ) -> String? {
   var ids: [String] = []
   func appendUnique(_ id: String) {
@@ -376,7 +378,101 @@ func resolveSidebarSelection(
   if ids.isEmpty {
     for id in visibleSelectedIDs { appendUnique(id) }
   }
+  if ids.isEmpty {
+    for id in selectedRowFallbackIDs { appendUnique(id) }
+  }
+  if ids.isEmpty {
+    for id in offscreenSelectedIDs { appendUnique(id) }
+  }
   return ids.count == 1 ? ids[0] : nil
+}
+
+struct SidebarSelectionDiagnostics: Equatable {
+  let newChatSelected: Bool
+  let selectedRowsCount: Int
+  let selectedRowIDs: [String]
+  let selectedRowFallbackIDs: [String]
+  let visibleSelectedIDs: [String]
+  let offscreenSelectedIDs: [String]
+  let outlineRowCount: Int
+
+  var kind: String {
+    var ids: [String] = []
+    func appendUnique(_ id: String) {
+      if !ids.contains(id) { ids.append(id) }
+    }
+    if newChatSelected { appendUnique("new") }
+    for id in selectedRowIDs { appendUnique(id) }
+    if ids.isEmpty {
+      for id in visibleSelectedIDs { appendUnique(id) }
+    }
+    if ids.isEmpty {
+      for id in selectedRowFallbackIDs { appendUnique(id) }
+    }
+    if ids.isEmpty {
+      for id in offscreenSelectedIDs { appendUnique(id) }
+    }
+    if ids.isEmpty { return "empty" }
+    if ids.count > 1 { return "multi(\(ids.count))" }
+    return "single"
+  }
+
+  var summary: String {
+    "kind=\(kind) newChat=\(newChatSelected) axSelectedRows=\(selectedRowsCount) confirmed=\(selectedRowIDs.count) fallback=\(selectedRowFallbackIDs.count) visible=\(visibleSelectedIDs.count) offscreen=\(offscreenSelectedIDs.count) totalRows=\(outlineRowCount)"
+  }
+}
+
+private enum AmbiguousSelectionLogGuard {
+  private static let lock = NSLock()
+  private static var lastLogAt: [String: Double] = [:]
+
+  static func logThrottled(key: String, interval: Double = 15.0, _ message: () -> String) {
+    lock.lock()
+    let prev = lastLogAt[key] ?? -1e9
+    let shouldEmit = (now - prev >= interval)
+    if shouldEmit { lastLogAt[key] = now }
+    lock.unlock()
+    if shouldEmit {
+      log(message())
+    }
+  }
+}
+
+func findOffscreenSelectedConversationButtons(
+  in outline: AX,
+  skippingIndices: Set<Int> = [],
+  maxRows: Int = 96
+) -> [SidebarRowButton] {
+  var totalRows = 0
+  guard
+    AXUIElementGetAttributeValueCount(outline, kAXRowsAttribute as CFString, &totalRows)
+      == .success, totalRows > 0
+  else { return [] }
+  let scanLimit = min(totalRows, maxRows)
+  var matches: [SidebarRowButton] = []
+  var seenIDs = Set<String>()
+  let batchSize = 16
+  var offset = 0
+  while offset < scanLimit {
+    let len = min(batchSize, scanLimit - offset)
+    var cfRows: CFArray?
+    guard
+      AXUIElementCopyAttributeValues(outline, kAXRowsAttribute as CFString, offset, len, &cfRows)
+        == .success,
+      let rows = cfRows as? [AX], !rows.isEmpty
+    else { break }
+    for (i, row) in rows.enumerated() {
+      if skippingIndices.contains(offset + i) { continue }
+      if let btn = sidebarConversationButton(fromRow: row), btn.selected,
+        seenIDs.insert(btn.id).inserted
+      {
+        matches.append(btn)
+        if matches.count >= 2 { return matches }
+      }
+    }
+    offset += rows.count
+  }
+  return matches
 }
 
 struct SidebarRowButton {
@@ -449,7 +545,7 @@ struct Screen {
   let current: String
   private let knownButtons: [String: AX]
 
-  init(_ app: AX) throws {
+  init(_ app: AX, settleAmbiguousSelection: Bool = true) throws {
     let windows = geminiMainWindows(app)
     try require(windows.count == 1, "need_one_gemini_window")
     let w = windows[0]
@@ -473,42 +569,101 @@ struct Screen {
     var cached: [String: AX] = [:]
     if let newChat { cached["new"] = newChat }
 
-    // Resolve current selection via AXSelectedRows (O(1)) without materializing off-screen rows.
-    let newChatSelected = newChat?.selected == true
-    var selectedRowIDs: [String] = []
-    if let selectedRows = ax(outline, kAXSelectedRowsAttribute) as? [AX] {
-      for row in selectedRows {
-        if let btn = sidebarConversationButton(fromRow: row) {
-          cached[btn.id] = btn.element
-          if btn.selected { selectedRowIDs.append(btn.id) }
+    func sampleSelection() -> (resolved: String?, diagnostics: SidebarSelectionDiagnostics) {
+      // Resolve current selection via AXSelectedRows (O(1)) without materializing off-screen rows.
+      let newChatSelected = newChat?.selected == true
+      var selectedRowIDs: [String] = []
+      var selectedRowFallbackIDs: [String] = []
+      var selectedRowsCount = 0
+      if let selectedRows = ax(outline, kAXSelectedRowsAttribute) as? [AX] {
+        selectedRowsCount = selectedRows.count
+        for row in selectedRows {
+          if let btn = sidebarConversationButton(fromRow: row) {
+            cached[btn.id] = btn.element
+            if btn.selected {
+              selectedRowIDs.append(btn.id)
+            } else {
+              selectedRowFallbackIDs.append(btn.id)
+            }
+          }
         }
       }
+
+      var visibleSelectedIDs: [String] = []
+      var visitedVisibleIndices = Set<Int>()
+      if !newChatSelected && selectedRowIDs.isEmpty,
+        let visibleRows = ax(outline, kAXVisibleRowsAttribute) as? [AX]
+      {
+        for row in visibleRows {
+          if let idx = ax(row, kAXIndexAttribute) as? Int {
+            visitedVisibleIndices.insert(idx)
+          }
+          if let btn = sidebarConversationButton(fromRow: row) {
+            cached[btn.id] = btn.element
+            if btn.selected { visibleSelectedIDs.append(btn.id) }
+          }
+        }
+      }
+
+      var offscreenSelectedIDs: [String] = []
+      if resolveSidebarSelection(
+        newChatSelected: newChatSelected,
+        selectedRowIDs: selectedRowIDs,
+        visibleSelectedIDs: visibleSelectedIDs,
+        selectedRowFallbackIDs: selectedRowFallbackIDs
+      ) == nil
+        && !newChatSelected && selectedRowIDs.isEmpty && visibleSelectedIDs.isEmpty
+        && selectedRowFallbackIDs.isEmpty
+        && !hasActiveMediaToolComposer(in: right)
+      {
+        // Rare error-path fallback: when high concurrency pushes the currently selected
+        // conversation below AXVisibleRows and AXSelectedRows is empty, run a bounded chunked scan.
+        let offscreen = findOffscreenSelectedConversationButtons(
+          in: outline, skippingIndices: visitedVisibleIndices)
+        for btn in offscreen {
+          cached[btn.id] = btn.element
+          offscreenSelectedIDs.append(btn.id)
+        }
+      }
+
+      let resolved = resolveSidebarSelection(
+        newChatSelected: newChatSelected,
+        selectedRowIDs: selectedRowIDs,
+        visibleSelectedIDs: visibleSelectedIDs,
+        selectedRowFallbackIDs: selectedRowFallbackIDs,
+        offscreenSelectedIDs: offscreenSelectedIDs
+      )
+      let diag = SidebarSelectionDiagnostics(
+        newChatSelected: newChatSelected,
+        selectedRowsCount: selectedRowsCount,
+        selectedRowIDs: selectedRowIDs,
+        selectedRowFallbackIDs: selectedRowFallbackIDs,
+        visibleSelectedIDs: visibleSelectedIDs,
+        offscreenSelectedIDs: offscreenSelectedIDs,
+        outlineRowCount: axOutlineRowCount(outline)
+      )
+      return (resolved, diag)
     }
 
-    var visibleSelectedIDs: [String] = []
-    if !newChatSelected && selectedRowIDs.isEmpty,
-      let visibleRows = ax(outline, kAXVisibleRowsAttribute) as? [AX]
+    var attempt = sampleSelection()
+    if attempt.resolved == nil
+      && !(attempt.diagnostics.kind == "empty" && hasActiveMediaToolComposer(in: right))
+      && settleAmbiguousSelection
     {
-      for row in visibleRows {
-        if let btn = sidebarConversationButton(fromRow: row) {
-          cached[btn.id] = btn.element
-          if btn.selected { visibleSelectedIDs.append(btn.id) }
-        }
-      }
+      // Absorb single-frame SwiftUI AXOutline transition/re-sort races before declaring ambiguous_selection.
+      nap(0.15)
+      attempt = sampleSelection()
     }
 
     let resolvedCurrent: String
-    if let resolved = resolveSidebarSelection(
-      newChatSelected: newChatSelected,
-      selectedRowIDs: selectedRowIDs,
-      visibleSelectedIDs: visibleSelectedIDs
-    ) {
+    if let resolved = attempt.resolved {
       resolvedCurrent = resolved
-    } else if !newChatSelected && selectedRowIDs.isEmpty && visibleSelectedIDs.isEmpty
-      && hasActiveMediaToolComposer(in: right)
-    {
+    } else if attempt.diagnostics.kind == "empty" && hasActiveMediaToolComposer(in: right) {
       resolvedCurrent = "new"
     } else {
+      AmbiguousSelectionLogGuard.logThrottled(key: "screen_ambiguous_selection") {
+        "侧边栏选中状态解析失败（ambiguous_selection）：\(attempt.diagnostics.summary)"
+      }
       throw Problem("ambiguous_selection")
     }
 
@@ -2093,6 +2248,11 @@ func restore(_ app: AX, _ cid: String, _ original: String) -> Bool {
       return true
     }
   }
+  // If restoring an off-screen original left the sidebar unselected/ambiguous,
+  // recover non-destructively so the next tick does not surface a transient blocker.
+  if (try? Screen(app, settleAmbiguousSelection: false)) == nil {
+    _ = tryRestoreSidebarSelection(app)
+  }
   return false
 }
 
@@ -3418,6 +3578,8 @@ func tryAutoClearReturnedWorkerDraft(_ app: AX, recentWorkerPrompts: [String]) -
 
 struct ClearReport: Encodable {
   var unminimized = false
+  var recoveredWindow = false
+  var recoveredSelection = false
   var closedMenus = 0
   var clearedDraft = false
   var removedAttachments = 0
@@ -3451,7 +3613,28 @@ func clearComposer(
     }
     report.unminimized = true
   }
-  var s = try Screen(app)
+  var s: Screen
+  do {
+    s = try Screen(app)
+  } catch let e as Problem where isAutoRecoverableWindowError(e.message) {
+    // Explicit user-authorized clear_blocker may resolve sidebar/window blockers
+    // (such as ambiguous_selection, collapsed sidebar, or mini mode) before clearing composer state.
+    // Respect v4.0.0 observation anchoring and physical confirmation gate when armed.
+    let allowOverride = !requirePhysicalConfirm && (expectedDraftHash?.isEmpty ?? true)
+    let recovered = tryAutoRecoverGeminiWindowState(
+      app,
+      reason: e.message,
+      recentWorkerPrompts: recentWorkerPrompts,
+      allowComposerDraftOverride: allowOverride
+    )
+    guard recovered else { throw e }
+    if e.message == "ambiguous_selection" {
+      report.recoveredSelection = true
+    } else {
+      report.recoveredWindow = true
+    }
+    s = try Screen(app)
+  }
   report.current = s.current
   for menu in s.controls where menu.role == "AXMenu" || menu.role == "AXPopover" {
     AXUIElementPerformAction(menu, "AXCancel" as CFString)
@@ -4041,7 +4224,34 @@ private func pressGeminiMenuItem(
   return false
 }
 
-private func tryRestoreSidebarSelectionIfEmpty(_ app: AX) -> Bool {
+enum SidebarSelectionRecoveryTarget: Equatable {
+  case newChat
+  case firstVisibleConversationThenNewChat
+  case firstVisibleConversation
+}
+
+func chooseSidebarSelectionRecoveryTarget(
+  newChatSelected: Bool,
+  hasNewChatButton: Bool,
+  hasVisibleConversationButton: Bool
+) -> SidebarSelectionRecoveryTarget? {
+  if newChatSelected {
+    // Clicking an already-selected New Chat button is often a no-op during dual-selection
+    // (newChat + a conversation row both selected). Break out via a visible conversation first.
+    if hasVisibleConversationButton {
+      return hasNewChatButton ? .firstVisibleConversationThenNewChat : .firstVisibleConversation
+    }
+    return hasNewChatButton ? .newChat : nil
+  }
+  if hasNewChatButton { return .newChat }
+  return hasVisibleConversationButton ? .firstVisibleConversation : nil
+}
+
+private func tryRestoreSidebarSelection(
+  _ app: AX,
+  recentWorkerPrompts: [String] = [],
+  allowComposerDraftOverride: Bool = false
+) -> Bool {
   let windows = geminiMainWindows(app)
   guard windows.count == 1 else { return false }
   let w = windows[0]
@@ -4056,40 +4266,111 @@ private func tryRestoreSidebarSelectionIfEmpty(_ app: AX) -> Bool {
   else { return false }
   let left = split.children[0]
   let right = split.children[2]
-  // Never switch away if the user has an unsent draft or active attachment in the composer.
-  if let resolved = resolveComposerPanel(in: right) {
-    if !resolved.box.text.isEmpty {
+  // Never switch away automatically if the user has a genuine unsent draft or active attachment.
+  if !allowComposerDraftOverride, let resolved = resolveComposerPanel(in: right) {
+    let text = resolved.box.text
+    let isReturnedWorkerDraft =
+      !text.isEmpty
+      && recentWorkerPrompts.contains {
+        shouldAutoClearReturnedDraft(composerText: text, jobPrompt: $0)
+      }
+    if !text.isEmpty && !isReturnedWorkerDraft {
+      AmbiguousSelectionLogGuard.logThrottled(key: "restore_skip_draft") {
+        "跳过侧边栏选中自动恢复：检测到用户输入草稿（len=\(text.count)）。"
+      }
       return false
     }
     let panelControls = resolved.panel.children
     if let sendBtn = panelControls.first(where: { $0.id == "send_button" }),
-      (ax(sendBtn, kAXEnabledAttribute) as? Bool) != false
+      (ax(sendBtn, kAXEnabledAttribute) as? Bool) != false,
+      !isReturnedWorkerDraft
     {
+      AmbiguousSelectionLogGuard.logThrottled(key: "restore_skip_send_enabled") {
+        "跳过侧边栏选中自动恢复：发送按钮处于可发送状态。"
+      }
       return false
     }
     if panelControls.contains(where: {
       $0.role == "AXButton" && (isAttachmentPreviewLabel($0.label) || isRemoveSelectionLabel($0.label))
     }) {
+      AmbiguousSelectionLogGuard.logThrottled(key: "restore_skip_attachment") {
+        "跳过侧边栏选中自动恢复：输入框存在附件或目录选择芯片。"
+      }
       return false
     }
   }
   let controls = left.children
-  guard let target = findNewChatSidebarButton(in: controls) else { return false }
-  target.press(1.0)
-  let restored: Bool =
-    (try? until(2.0, "restore_selection_timeout") {
-      (try? Screen(app)) != nil ? true : nil
+  let newChat = findNewChatSidebarButton(in: controls)
+  let newChatSelected = newChat?.selected == true
+  let outline = controls.filter { $0.role == kAXScrollAreaRole }
+    .flatMap { $0.children }
+    .first { $0.role == kAXOutlineRole }
+  var visibleConversationButtons: [SidebarRowButton] = []
+  if let outline, let visibleRows = ax(outline, kAXVisibleRowsAttribute) as? [AX] {
+    for row in visibleRows {
+      if let btn = sidebarConversationButton(fromRow: row) {
+        visibleConversationButtons.append(btn)
+      }
+    }
+  }
+  // Prefer an unselected visible conversation when breaking out of dual-selection so AXPress triggers a real transition.
+  let chosenVisibleConv =
+    visibleConversationButtons.first(where: { !$0.selected })?.element
+    ?? visibleConversationButtons.first?.element
+
+  guard
+    let targetPlan = chooseSidebarSelectionRecoveryTarget(
+      newChatSelected: newChatSelected,
+      hasNewChatButton: newChat != nil,
+      hasVisibleConversationButton: chosenVisibleConv != nil
+    )
+  else {
+    AmbiguousSelectionLogGuard.logThrottled(key: "restore_no_target") {
+      "侧边栏选中自动恢复未找到可点击目标（newChat=\(newChat != nil) visibleConvs=\(visibleConversationButtons.count)）。"
+    }
+    return false
+  }
+
+  func waitForScreen(_ timeout: Double) -> Bool {
+    (try? until(timeout, "restore_selection_timeout") {
+      (try? Screen(app, settleAmbiguousSelection: false)) != nil ? true : nil
     }) ?? false
-  return restored
+  }
+
+  switch targetPlan {
+  case .newChat:
+    newChat?.press(1.0)
+    if waitForScreen(2.0) { return true }
+  case .firstVisibleConversation:
+    chosenVisibleConv?.press(1.0)
+    if waitForScreen(2.0) { return true }
+  case .firstVisibleConversationThenNewChat:
+    chosenVisibleConv?.press(1.0)
+    if waitForScreen(1.5) { return true }
+    newChat?.press(1.0)
+    if waitForScreen(1.5) { return true }
+  }
+
+  AmbiguousSelectionLogGuard.logThrottled(key: "restore_timeout") {
+    "侧边栏选中自动恢复点击后仍未收敛（plan=\(targetPlan) newChatSelected=\(newChatSelected)）。"
+  }
+  return false
 }
 
 /// Non-destructively attempt to restore Gemini.app from accidental window minimization,
-/// app hiding (`⌘H`), mini/compact mode, collapsed sidebar, or unselected sidebar state.
-/// Never touches drafts, Send buttons, `open-panel` dialogs, or `AXSheet` dialogs, and preserves
-/// the user's frontmost application when recovering in the background.
+/// app hiding (`⌘H`), mini/compact mode, collapsed sidebar, or unselected/ambiguous sidebar state.
+/// Never touches drafts, Send buttons, `open-panel` dialogs, or `AXSheet` dialogs unless explicitly
+/// authorized by `clear_blocker`, and preserves the user's frontmost application when recovering in the background.
 @discardableResult
-func tryAutoRecoverGeminiWindowState(_ app: AX, reason: String) -> Bool {
-  guard isAutoRecoverableWindowError(reason), canRecoverWindow(app) else { return false }
+func tryAutoRecoverGeminiWindowState(
+  _ app: AX,
+  reason: String,
+  recentWorkerPrompts: [String] = [],
+  allowComposerDraftOverride: Bool = false
+) -> Bool {
+  guard isAutoRecoverableWindowError(reason),
+    allowComposerDraftOverride || canRecoverWindow(app)
+  else { return false }
   let plan = windowRecoveryPlan(for: reason)
   let focusGuard = BackgroundFocusGuard.capture()
   defer { _ = focusGuard.restoreIfGeminiStoleFocus() }
@@ -4239,16 +4520,20 @@ func tryAutoRecoverGeminiWindowState(_ app: AX, reason: String) -> Bool {
     }
   }
 
-  // 5. Restore sidebar selection if lost (e.g. returned from mini mode or viewing Library/Images tab)
-  // without touching any unsent draft.
-  if plan.allowSidebarSelectionRestore && (try? Screen(app)) == nil {
-    if tryRestoreSidebarSelectionIfEmpty(app) {
+  // 5. Restore sidebar selection if lost or dual-selected (e.g. returned from mini mode,
+  // viewing Library/Images tab, or SwiftUI sidebar desync) without touching any unsent user draft.
+  if plan.allowSidebarSelectionRestore && (try? Screen(app, settleAmbiguousSelection: false)) == nil {
+    if tryRestoreSidebarSelection(
+      app,
+      recentWorkerPrompts: recentWorkerPrompts,
+      allowComposerDraftOverride: allowComposerDraftOverride
+    ) {
       didAct = true
-      log("检测到 Gemini 侧栏未选中具体对话，已自动切回「发起新对话」恢复正常调度。")
+      log("检测到 Gemini 侧栏选中状态异常，已自动切回单个有效会话/「发起新对话」恢复正常调度。")
     }
   }
 
-  return didAct && (try? Screen(app)) != nil
+  return didAct && (try? Screen(app, settleAmbiguousSelection: false)) != nil
 }
 
 struct ComposerAuditFacts: Equatable {
@@ -4378,9 +4663,11 @@ func trySelfHealNonDestructiveUI(
 
   // 1. If Screen(app) cannot even be constructed, run full window/sidebar/selection recovery.
   if initialScreen == nil {
-    if tryAutoRecoverGeminiWindowState(app, reason: "open_full_window") {
+    if tryAutoRecoverGeminiWindowState(
+      app, reason: "open_full_window", recentWorkerPrompts: recentWorkerPrompts)
+    {
       didAct = true
-    } else if tryRestoreSidebarSelectionIfEmpty(app) {
+    } else if tryRestoreSidebarSelection(app, recentWorkerPrompts: recentWorkerPrompts) {
       didAct = true
     }
   }
@@ -4440,7 +4727,7 @@ func trySelfHealNonDestructiveUI(
         _ = focusGuard.restoreIfGeminiStoleFocus()
       }
     }
-  } else if tryRestoreSidebarSelectionIfEmpty(app) {
+  } else if tryRestoreSidebarSelection(app, recentWorkerPrompts: recentWorkerPrompts) {
     didAct = true
     _ = focusGuard.restoreIfGeminiStoleFocus()
   }
