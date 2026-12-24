@@ -27,10 +27,11 @@ description: >-
 - **特殊情况**：如果用户口头说「交给 Gemini Chat 去调查」，但实际内容明确需要读取本机项目文件或代码库，改用 `mode="task"`（`chat` 无法访问本地目录），并在向用户回报时简短说明已切为 `task` 模式。
 - **只读与边界约束**：当用户要求「只读调查 / 分析 / 审阅 / 不修改文件」时，在 `prompt` 中明确写入：「本轮只读调查分析，不修改任何文件；如需改文件或额外系统权限，请列出待办并交回派单方。」
 
-### 图片与视频生成及回收（Worker 3.7.0+）
+### 图片与视频生成及回收（Worker 3.9.0+：支持 Google Flow MCP 优先 + Gemini App 自动回退）
 
-- **生图**：调用 `generate_image(prompt=..., aspect_ratio="1:1", attachments=[...], request_id=...)`。仅本机 stdio 支持 `output_dir` 导出 PNG 和最多 5 张本地参考图。立即挂起返回的 `watch_command`，完成后用 `result_by_id` 检查 `images` 和 `image_error`（`image_mode="file"` 返回本机路径，`preview` 返回 768px 预览图，`inline` 返回原图，`none` 仅取文字）。
-- **生视频（Gemini Omni 原生视频工具）**：调用 `generate_video(prompt=..., duration=10|15, aspect_ratio="16:9"|"9:16", format="video"|"gif", attachments=[最多5张本地参考图], output_dir=..., request_id=...)`（CLI：`GeminiWorker video --duration 10 --aspect-ratio 9:16 --attach ref.png --prompt "..."`）：
+- **自动上游路由（默认 `provider="auto"`）**：若本机已安装并启用 `google-flow-mcp`，`generate_image` 与 `generate_video` 会**优先通过标准 stdio MCP 走 Google Flow**（消耗 Flow 月度点数，不占用 Gemini App 5h/周额度与 15 并发上限，且允许 Flow 自动在后台拉起独立 Chrome）；若 Flow 未安装、未暴露对应工具、被登录/人机校验阻塞、点数不足、超 `max_credits` 门禁或生成失败，**自动单次回退至 Gemini App 额度**完成（绝不重复扣点重试）。也可通过可选参数 `provider="flow"` 或 `provider="gemini"` 显式指定后端；`result_by_id` 会返回 `provider` 与可选 `fallback_from` / `fallback_reason`。
+- **生图**：调用 `generate_image(prompt=..., aspect_ratio="1:1", attachments=[...], provider="auto", request_id=...)`（CLI：`GeminiWorker image --aspect-ratio 1:1 --prompt "..."`）。仅本机 stdio 支持 `output_dir` 导出 PNG 和最多 5 张本地参考图。立即挂起返回的 `watch_command`，完成后用 `result_by_id` 检查 `images` 和 `image_error`（`image_mode="file"` 返回本机路径，`preview` 返回 768px 预览图，`inline` 返回原图，`none` 仅取文字）。
+- **生视频（Google Flow 优先 / Gemini Omni 原生视频工具自动回退）**：调用 `generate_video(prompt=..., duration=10|15, aspect_ratio="16:9"|"9:16", format="video"|"gif", provider="auto", attachments=[最多5张本地参考图], output_dir=..., request_id=...)`（CLI：`GeminiWorker video --duration 10 --aspect-ratio 9:16 --attach ref.png --prompt "..."`）：
   - **可控参数**：`duration` 支持 `10`（标准）与 `15` 秒（AI Ultra 扩展）；`aspect_ratio` 支持原生 `16:9`（横屏）与 `9:16`（竖屏短视频）；`format` 支持 `video`（H.264 MP4 含同步原生音轨）与 `gif`（约 3 秒循环动图）；`attachments` 支持最多 5 张本地参考图锁定人物、产品、首帧或画风。
   - **提示词控制建议**：在 `prompt` 中明确写清主体与参考图对应关系、分段时间轴动作（如 `0s-4s`、`4s-10s`）、运镜与光线质感、音频要求（明确指定环境音/口播/配乐，或显式要求 `NO spoken dialogue and NO background music` 便于后期混音）以及负面约束（`NO text overlays, NO watermarks`）。
   - **回收与验片**：立即挂起 `watch_command`，完成后调 `result_by_id(job_id=..., image_mode="preview")`：JSON 返回 `videos[]`（含本机 MP4/GIF 路径、宽高、时长、fps、是否含音轨、SHA-256、可选 `export_path`），并自动附带一张由 macOS 原生 `AVFoundation` 生成的 **2×2 关键帧预览拼图** 供直接验片；如需在同一对话中续拍或微调镜头，可直接对该 `job_id` 调 `followup`。

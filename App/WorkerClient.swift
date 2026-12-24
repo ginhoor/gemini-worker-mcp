@@ -120,6 +120,7 @@ struct WorkerClient {
     guard let reqRaw = requested?.trimmingCharacters(in: .whitespacesAndNewlines), !reqRaw.isEmpty,
       let actRaw = actual?.trimmingCharacters(in: .whitespacesAndNewlines), !actRaw.isEmpty
     else { return false }
+    if actRaw.lowercased().hasPrefix("google-flow:") { return false }
     let req = normalizeModelSlug(reqRaw)
     let act = normalizeModelSlug(actRaw)
     guard !req.isEmpty, req != "auto", !act.isEmpty, act != "unknown" else { return false }
@@ -546,12 +547,21 @@ struct WorkerClient {
     return req
   }
 
+  private static func normalizeMediaProvider(_ raw: String?) throws -> String {
+    let normalized = (raw ?? "auto").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    try require(
+      ["auto", "flow", "gemini"].contains(normalized),
+      "Use provider 'auto' (Google Flow first, fallback to Gemini App), 'flow', or 'gemini'.")
+    return normalized
+  }
+
   func planImage(
     prompt: String, model: String?, aspectRatio: String?, outputDir: String?,
-    timeout: Int, attachments: [String]? = nil
+    timeout: Int, attachments: [String]? = nil, provider: String? = nil
   ) throws -> [String: Any]
   {
     let description = try validatePrompt(prompt, timeout: timeout).prompt
+    let mediaProvider = try Self.normalizeMediaProvider(provider)
     var instruction = "Use Gemini's built-in image generation to create and display the requested image."
     if let ratio = aspectRatio {
       try require(ratio.range(of: #"^[1-9][0-9]{0,2}:[1-9][0-9]{0,2}\z"#, options: .regularExpression) != nil,
@@ -563,6 +573,11 @@ struct WorkerClient {
       prompt: instruction + "\n\n" + description, model: model, timeout: timeout,
       attachments: attachments)
     request["expectImage"] = true
+    request["mediaRawPrompt"] = description
+    request["mediaProvider"] = mediaProvider
+    if let ratio = aspectRatio {
+      request["imageAspectRatio"] = ratio
+    }
     if let outputDir {
       request["imageOutputDirectory"] = try resolveDirectory(outputDir, aliases: [:])
     }
@@ -577,9 +592,11 @@ struct WorkerClient {
     format: String? = "video",
     outputDir: String? = nil,
     timeout: Int = 600,
-    attachments: [String]? = nil
+    attachments: [String]? = nil,
+    provider: String? = nil
   ) throws -> [String: Any] {
     let description = try validatePrompt(prompt, timeout: timeout).prompt
+    let mediaProvider = try Self.normalizeMediaProvider(provider)
     let normalizedFormat = (format ?? "video").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     try require(
       normalizedFormat == "video" || normalizedFormat == "gif",
@@ -589,7 +606,11 @@ struct WorkerClient {
       normalizedDuration = nil
     } else {
       let dur = duration ?? 10
-      try require(dur == 10 || dur == 15, "Use video duration 10 or 15 seconds (Gemini Omni native durations).")
+      if mediaProvider == "flow" {
+        try require((3...15).contains(dur), "Use video duration 3 to 15 seconds for Google Flow.")
+      } else {
+        try require(dur == 10 || dur == 15, "Use video duration 10 or 15 seconds (Gemini Omni native durations).")
+      }
       normalizedDuration = dur
     }
     let rawAspect = (aspectRatio ?? "16:9").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -605,6 +626,8 @@ struct WorkerClient {
     var request = try plan(
       prompt: description, mode: "chat", model: model, timeout: timeout, attachments: attachments)
     request["expectVideo"] = true
+    request["mediaRawPrompt"] = description
+    request["mediaProvider"] = mediaProvider
     request["videoAspectRatio"] = normalizedAspect
     request["videoFormat"] = normalizedFormat
     if let normalizedDuration {
@@ -966,18 +989,21 @@ struct WorkerClient {
     var waitReason: String? = nil
     var hasBlocker = false
     if row.state == "running" {
+      let isFlowRunning = (row.conversation ?? "").hasPrefix("google-flow:")
       let snap = runnerSnapshot()
       for (k, v) in activeJobTelemetry(snap, jobID: row.id, req: req) { out[k] = v }
-      let blk = blockerInfo(snap, ignorePaused: true, ignoreComposerWait: !cancelRequested)
-      hasBlocker = !blk.isEmpty
-      for (k, v) in blk { out[k] = v }
-      if !hasBlocker, let state = snap?["state"] as? String,
-        let composerHint = Self.composerWaitHint(
-          for: state, lang: configuredLanguage(from: try? loadSettings()))
-      {
-        waitReason = state
-        out["wait_reason"] = state
-        out["wait_hint"] = composerHint
+      if !isFlowRunning {
+        let blk = blockerInfo(snap, ignorePaused: true, ignoreComposerWait: !cancelRequested)
+        hasBlocker = !blk.isEmpty
+        for (k, v) in blk { out[k] = v }
+        if !hasBlocker, let state = snap?["state"] as? String,
+          let composerHint = Self.composerWaitHint(
+            for: state, lang: configuredLanguage(from: try? loadSettings()))
+        {
+          waitReason = state
+          out["wait_reason"] = state
+          out["wait_hint"] = composerHint
+        }
       }
     } else if row.state == "queued" {
       let snap = runnerSnapshot()
@@ -1034,6 +1060,18 @@ struct WorkerClient {
     let requestedModel = req["model"] as? String
     if let actual = row.actualModel, !actual.isEmpty {
       out["actual_model"] = actual
+    }
+    let isMediaJob = (req["expectVideo"] as? Bool) == true || (req["expectImage"] as? Bool) == true
+    if (row.actualModel ?? "").lowercased().hasPrefix("google-flow:")
+      || (row.conversation ?? "").hasPrefix("google-flow:")
+    {
+      out["provider"] = "google_flow"
+    } else if isMediaJob {
+      out["provider"] = "gemini_app"
+    }
+    if let fallbackReason = req["flowFallbackReason"] as? String, !fallbackReason.isEmpty {
+      out["fallback_from"] = "google_flow"
+      out["fallback_reason"] = fallbackReason
     }
     let modelDowngraded = Self.isModelDowngraded(requested: requestedModel, actual: row.actualModel)
     if modelDowngraded {
@@ -1238,6 +1276,18 @@ struct WorkerClient {
       (taskCfg["fixed_home"] as? Bool) == true
       ? FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath().path
       : NSNull()
+    let flowCfg = (try? Preferences.load(configURL))?.googleFlowConfig ?? GoogleFlowConfig()
+    let flowSpec = GoogleFlowDiscovery.resolveServer(config: flowCfg)
+    var googleFlowInfo: [String: Any] = [
+      "enabled": flowCfg.enabled,
+      "available": flowSpec != nil,
+      "video_resolution": flowCfg.videoResolution,
+      "max_credits": flowCfg.maxCredits,
+    ]
+    if let flowSpec {
+      googleFlowInfo["source"] = flowSpec.source
+      googleFlowInfo["command"] = flowSpec.command
+    }
     let extra: [String: Any] = [
       "client_version": clientVersion,
       "config_path": configURL.path,
@@ -1246,6 +1296,7 @@ struct WorkerClient {
       "custom_models": customModels,
       "available_models": ["chat": ["auto"] + taskModels, "task": taskModels],
       "mcp_tools": ["generate_image": mcpGenerateImageEnabled(), "generate_video": true],
+      "google_flow": googleFlowInfo,
       "fixed_root": fixedRoot,
       "aliases": aliases,
       "self_heal_auto_restart": (config["self_heal_auto_restart"] as? Bool)
@@ -1356,6 +1407,11 @@ struct WorkerClient {
       guard prior.state == "done", let conv = prior.conversation, !conv.isEmpty else {
         throw Problem("Follow up only a completed job.")
       }
+      if conv.hasPrefix("google-flow:") {
+        throw Problem(
+          "Follow-up requires a Gemini App conversation; this media job was completed via Google Flow. Call generate_video or generate_image with the previous output attached instead."
+        )
+      }
       let old = decodeJSONDict(prior.request)
       guard let newPromptRaw = req["prompt"] as? String else {
         throw Problem("Use 1–24000 characters of plain text.")
@@ -1457,10 +1513,14 @@ struct WorkerClient {
       let row = try db.getJob(jobID)
       let mono = ProcessInfo.processInfo.systemUptime
       if row.state == "queued" || row.state == "running" {
+        let isFlowRunning = row.state == "running" && (row.conversation ?? "").hasPrefix("google-flow:")
         let snap = runnerSnapshot()
         let cancelPending = isCancelRequested(row.id)
-        let blk = blockerInfo(
-          snap, ignorePaused: row.state == "running", ignoreComposerWait: !cancelPending)
+        let blk =
+          isFlowRunning
+          ? [String: Any]()
+          : blockerInfo(
+            snap, ignorePaused: row.state == "running", ignoreComposerWait: !cancelPending)
         if !blk.isEmpty {
           if blockedSince == nil {
             blockedSince = mono
@@ -1626,7 +1686,9 @@ struct WorkerClient {
       }
 
       let hasQueued = rows.contains { $0.state == "queued" }
-      let hasRunning = rows.contains { $0.state == "running" }
+      let hasGeminiRunning = rows.contains {
+        $0.state == "running" && !($0.conversation ?? "").hasPrefix("google-flow:")
+      }
       let hasCancelPending = rows.contains {
         Self.busyStates.contains($0.state) && isCancelRequested($0.id)
       }
@@ -1634,7 +1696,7 @@ struct WorkerClient {
       if hasQueued {
         blocker = blockerInfo(
           snap, ignorePaused: false, ignoreComposerWait: !hasCancelPending)
-      } else if hasRunning {
+      } else if hasGeminiRunning {
         blocker = blockerInfo(
           snap, ignorePaused: true, ignoreComposerWait: !hasCancelPending)
       } else {
@@ -1673,7 +1735,7 @@ struct WorkerClient {
         // Allow genuine user drafts/attachments to wait quietly for `composerBlockerGrace` (default 10m),
         // then escalate once so abandoned overnight drafts never silently burn through queue_expired.
         let composerBlocker =
-          (hasQueued || hasRunning)
+          (hasQueued || hasGeminiRunning)
           ? blockerInfo(snap, ignorePaused: !hasQueued, ignoreComposerWait: false)
           : [:]
         if composerBlockerGrace > 0, !composerBlocker.isEmpty {
@@ -2948,6 +3010,41 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
       project: project, attachments: attachments.isEmpty ? nil : attachments)
     try printResult(try client.enqueue(request: req, requestID: requestID))
     return 0
+  case "image":
+    var promptArg: String?
+    var model: String?
+    var aspectRatio: String?
+    var outputDir: String?
+    var provider: String?
+    var timeout = 600
+    var requestID: String?
+    var attachments: [String] = []
+    var i = 0
+    while i < rest.count {
+      let a = rest[i]
+      switch a {
+      case "--prompt": promptArg = try nextValue(&i, a)
+      case "--model": model = try nextValue(&i, a)
+      case "--aspect-ratio", "--aspect": aspectRatio = try nextValue(&i, a)
+      case "--output-dir": outputDir = try nextValue(&i, a)
+      case "--provider": provider = try nextValue(&i, a)
+      case "--request-id": requestID = try nextValue(&i, a)
+      case "--attach", "--image", "--ref": attachments.append(try nextValue(&i, a))
+      case "--timeout":
+        guard let v = Int(try nextValue(&i, a)) else { throw CLIUsageError("Invalid --timeout") }
+        timeout = v
+      default:
+        throw CLIUsageError("Unknown option: \(a)")
+      }
+      i += 1
+    }
+    let text = readStdinIfNeeded(promptArg)
+    let req = try client.planImage(
+      prompt: text, model: model, aspectRatio: aspectRatio, outputDir: outputDir,
+      timeout: timeout, attachments: attachments.isEmpty ? nil : attachments,
+      provider: provider)
+    try printResult(try client.enqueue(request: req, requestID: requestID))
+    return 0
   case "video":
     var promptArg: String?
     var model: String?
@@ -2955,6 +3052,7 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
     var aspectRatio: String? = "16:9"
     var format: String? = "video"
     var outputDir: String?
+    var provider: String?
     var timeout = 600
     var requestID: String?
     var attachments: [String] = []
@@ -2970,6 +3068,7 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
       case "--aspect-ratio", "--aspect": aspectRatio = try nextValue(&i, a)
       case "--format": format = try nextValue(&i, a)
       case "--output-dir": outputDir = try nextValue(&i, a)
+      case "--provider": provider = try nextValue(&i, a)
       case "--request-id": requestID = try nextValue(&i, a)
       case "--attach", "--image", "--ref": attachments.append(try nextValue(&i, a))
       case "--timeout":
@@ -2984,7 +3083,7 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
     let req = try client.planVideo(
       prompt: text, model: model, duration: duration, aspectRatio: aspectRatio,
       format: format, outputDir: outputDir, timeout: timeout,
-      attachments: attachments.isEmpty ? nil : attachments)
+      attachments: attachments.isEmpty ? nil : attachments, provider: provider)
     try printResult(try client.enqueue(request: req, requestID: requestID))
     return 0
   case "followup":

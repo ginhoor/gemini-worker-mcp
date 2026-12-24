@@ -420,7 +420,8 @@ final class MCPServer {
       let req = try client.planImage(
         prompt: reqString(args, "prompt"), model: optString(args, "model"),
         aspectRatio: optString(args, "aspect_ratio"), outputDir: outputDir,
-        timeout: optInt(args, "timeout", default: 600), attachments: attachments)
+        timeout: optInt(args, "timeout", default: 600), attachments: attachments,
+        provider: optString(args, "provider"))
       return try client.enqueue(request: req, requestID: optString(args, "request_id"))
 
     case "generate_video":
@@ -437,7 +438,8 @@ final class MCPServer {
         format: optString(args, "format") ?? "video",
         outputDir: outputDir,
         timeout: optInt(args, "timeout", default: 600),
-        attachments: attachments)
+        attachments: attachments,
+        provider: optString(args, "provider"))
       return try client.enqueue(request: req, requestID: optString(args, "request_id"))
 
     case "submit":
@@ -644,8 +646,9 @@ final class MCPServer {
     [
       "name": "generate_image",
       "description":
-        "Ask Gemini Chat to generate images. Returns a queued job_id. Arm watch_command immediately, "
-        + "then call result_by_id and check images and image_error. Aspect ratio is a prompt hint. "
+        "Generate images. When a local Google Flow MCP server is available and enabled (provider='auto', default), "
+        + "attempts Google Flow first (preserving Gemini App quota) and automatically falls back to Gemini App if Flow is unavailable or fails. "
+        + "Returns a queued job_id. Arm watch_command immediately, then call result_by_id and check images, provider, and image_error. "
         + "Optional output_dir is local stdio only and never sent to Gemini.",
       "annotations": annotations(
         title: "Generate Gemini Image", readOnly: false, destructive: false, idempotent: false,
@@ -658,6 +661,12 @@ final class MCPServer {
           "output_dir": ["type": "string", "description": "Existing local directory for extra PNG copies."],
           "attachments": attachmentsSchema,
           "format": ["type": "string", "enum": ["png"], "default": "png"],
+          "provider": [
+            "type": "string",
+            "enum": ["auto", "flow", "gemini"],
+            "default": "auto",
+            "description": "Media backend routing: 'auto' (Google Flow MCP first, automatic fallback to Gemini App), 'flow' (Google Flow only), or 'gemini' (Gemini App only).",
+          ],
           "model": ["type": "string"],
           "timeout": ["type": "integer", "default": 600],
           "request_id": ["type": "string"],
@@ -668,11 +677,12 @@ final class MCPServer {
     [
       "name": "generate_video",
       "description":
-        "Generate a video (MP4 with native synchronized audio) or looping GIF using Gemini macOS app's native Video tool (Omni). "
-        + "Natively drives Gemini's UI selectors for duration (10s or 15s), aspect_ratio (16:9 landscape or 9:16 portrait), format (video or gif), "
-        + "and up to 5 local reference images via attachments (for opening frame, character, product, and style consistency). "
-        + "Returns a queued job_id; arm watch_command immediately, then call result_by_id (image_mode='preview' returns a 2x2 keyframe contact sheet alongside local MP4 metadata in videos[]). "
-        + "Use followup on the returned job_id to extend or edit the scene in the same conversation. Optional output_dir and attachments are local stdio only.",
+        "Generate a video (MP4 with native synchronized audio) or looping GIF. When a local Google Flow MCP server is available and enabled (provider='auto', default), "
+        + "routes to Google Flow first (consuming Flow credits rather than Gemini App 5h/weekly quota) and automatically falls back to Gemini macOS app's native Video tool (Omni) on any Flow failure. "
+        + "Supports duration (10s or 15s; 3-15s when provider='flow'), aspect_ratio (16:9 landscape or 9:16 portrait), format (video or gif), "
+        + "and up to 5 local reference images via attachments. "
+        + "Returns a queued job_id; arm watch_command immediately, then call result_by_id (image_mode='preview' returns a 2x2 keyframe contact sheet alongside local MP4 metadata in videos[] and provider/fallback telemetry). "
+        + "Optional output_dir and attachments are local stdio only.",
       "annotations": annotations(
         title: "Generate Gemini Video", readOnly: false, destructive: false, idempotent: false,
         openWorld: true),
@@ -686,9 +696,10 @@ final class MCPServer {
           ],
           "duration": [
             "type": "integer",
-            "enum": [10, 15],
+            "minimum": 3,
+            "maximum": 15,
             "default": 10,
-            "description": "Native Gemini Omni video duration in seconds: 10 (standard) or 15 (extended, AI Ultra). Ignored when format='gif'.",
+            "description": "Video duration in seconds: 10 or 15 for 'auto'/'gemini' (Gemini Omni native durations), or 3–15 when provider='flow'. Ignored when format='gif'.",
           ],
           "aspect_ratio": [
             "type": "string",
@@ -701,6 +712,12 @@ final class MCPServer {
             "enum": ["video", "gif"],
             "default": "video",
             "description": "Output format: 'video' (H.264 MP4 with synchronized audio) or 'gif' (~3s looping animation).",
+          ],
+          "provider": [
+            "type": "string",
+            "enum": ["auto", "flow", "gemini"],
+            "default": "auto",
+            "description": "Media backend routing: 'auto' (Google Flow MCP first, automatic fallback to Gemini App), 'flow' (Google Flow only), or 'gemini' (Gemini App only).",
           ],
           "attachments": attachmentsSchema,
           "output_dir": [

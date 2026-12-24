@@ -255,6 +255,36 @@ enum WorkerDoctor {
       addCheck("self_heal", "warn", "incident_file=\(incidentURL.path)")
     }
 
+    let flowCfg = (try? Preferences.load(client.configURL))?.googleFlowConfig ?? GoogleFlowConfig()
+    let flowSpec = GoogleFlowDiscovery.resolveServer(config: flowCfg)
+    var googleFlowInfo: [String: Any] = [
+      "enabled": flowCfg.enabled,
+      "available": flowSpec != nil,
+      "video_resolution": flowCfg.videoResolution,
+      "max_credits": flowCfg.maxCredits,
+    ]
+    if let flowSpec {
+      googleFlowInfo["source"] = flowSpec.source
+      googleFlowInfo["command"] = flowSpec.command
+      addCheck(
+        "google_flow",
+        "ok",
+        flowCfg.enabled
+          ? "enabled=true, source=\(flowSpec.source), res=\(flowCfg.videoResolution), max_credits=\(flowCfg.maxCredits)"
+          : "installed (source=\(flowSpec.source)) but disabled in settings"
+      )
+    } else {
+      addCheck(
+        "google_flow",
+        "info",
+        L(
+          "未检测到本机 google-flow-mcp；图片与视频任务将直接使用 Gemini App 额度。",
+          "Local google-flow-mcp not detected; image/video jobs will route directly to Gemini App.",
+          lang: configuredLang
+        )
+      )
+    }
+
     addCheck(
       "gemini_hygiene",
       "info",
@@ -288,6 +318,7 @@ enum WorkerDoctor {
       "queue_db": queueInfo,
       "gemini_app": geminiInfo,
       "cli_symlink": cliInfo,
+      "google_flow": googleFlowInfo,
       "self_heal": selfHealInfo ?? NSNull(),
       "self_heal_incident_file": hasIncidentFile ? incidentURL.path : NSNull(),
       "update": cachedUpdate ?? NSNull(),

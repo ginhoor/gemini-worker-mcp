@@ -11,13 +11,13 @@
 
 ## Project Status & Capabilities
 
-**Maintenance status: actively maintained.** The current stable release is [v3.8.0](https://github.com/ginhoor/gemini-worker-mcp/releases/tag/v3.8.0). Stable releases are verified, packaged as Universal 2 binaries locally on macOS, and published through [GitHub Releases](https://github.com/ginhoor/gemini-worker-mcp/releases). Bug reports and feature requests are welcome through [Issues](https://github.com/ginhoor/gemini-worker-mcp/issues), and contributions can follow [CONTRIBUTING.md](CONTRIBUTING.md).
+**Maintenance status: actively maintained.** The current stable release is [v3.9.0](https://github.com/ginhoor/gemini-worker-mcp/releases/tag/v3.9.0). Stable releases are verified, packaged as Universal 2 binaries locally on macOS, and published through [GitHub Releases](https://github.com/ginhoor/gemini-worker-mcp/releases). Bug reports and feature requests are welcome through [Issues](https://github.com/ginhoor/gemini-worker-mcp/issues), and contributions can follow [CONTRIBUTING.md](CONTRIBUTING.md).
 
 | Capability | What it provides |
 | --- | --- |
 | Official Gemini desktop bridge | Drives the official Gemini macOS desktop app through Accessibility APIs. The default stdio MCP stays local and opens no network listener. |
 | Chat, Task, and follow-up work | Dispatches Chat or Task jobs from Codex, Antigravity, Claude Code, Cursor, Windsurf, Zed, OpenCode, DSH, and other clients, then collects Markdown results and follow-ups. |
-| Image & Video generation (Omni) | Uses `generate_image` for images and `generate_video` to drive Gemini's native Omni Video tool (`10s`/`15s`, `16:9`/`9:16`, MP4/GIF, up to 5 reference images) with local MP4 capture and zero-FFmpeg 2×2 keyframe previews. |
+| Image & Video generation (Flow-first + Omni fallback) | Uses `generate_image` and `generate_video` (`10s`/`15s`, `16:9`/`9:16`, MP4/GIF, up to 5 reference images). Automatically routes to local Google Flow MCP first when installed/enabled and seamlessly falls back to Gemini App quota on any Flow failure, with local MP4/PNG capture and zero-FFmpeg 2×2 previews. |
 | Concurrent queue & tiered self-healing | Provides multi-conversation scheduling, project-overlap protection, a SQLite WAL queue, independent liveness/progress watchdogs with L1–L4 self-healing & circuit breaker, and zero-token `watch` events. |
 | CLI, menu-bar app, and optional remote mode | Includes the native menu-bar settings UI, CLI, 11 MCP tools, and an optional Tailscale-hardened HTTP MCP gateway. |
 

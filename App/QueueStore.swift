@@ -359,6 +359,10 @@ final class QueueStore {
     try exec(
       "UPDATE jobs SET state='unconfirmed', error='runner_interrupted_check_gemini', changed=? WHERE state IN ('starting','sending')",
       [.double(nowTS)])
+    // A daemon restart mid-Google-Flow call must never double-spend Flow credits or leave an unpolled zombie row.
+    try exec(
+      "UPDATE jobs SET state='unconfirmed', error='google_flow_interrupted_check_flow', changed=? WHERE state='running' AND conversation LIKE 'google-flow:%'",
+      [.double(nowTS)])
     try expireStaleQueued(maxAge: TimeInterval(queueExpireSeconds), capacity: capacity, nowTS: nowTS)
   }
 
@@ -436,6 +440,58 @@ final class QueueStore {
       "UPDATE jobs SET state='starting', changed=? WHERE id=? AND state='queued'",
       [.double(Date().timeIntervalSince1970), .text(id)])
     let ok = changes == 1
+    if ok { QueueNotify.postQueueChanged() }
+    return ok
+  }
+
+  /// Atomically claim a queued media job for Google Flow MCP upstream execution.
+  func claimForFlow(_ id: String) throws -> Bool {
+    try exec(
+      """
+      UPDATE jobs
+      SET state='running', changed=?, conversation=?, actual_model='google-flow:pending'
+      WHERE id=? AND state='queued'
+      """,
+      [.double(Date().timeIntervalSince1970), .text("google-flow:\(id)"), .text(id)])
+    let ok = changes == 1
+    if ok { QueueNotify.postQueueChanged() }
+    return ok
+  }
+
+  /// Atomically return a failed Google Flow media job back to `queued` so Gemini App executes it
+  /// as an automatic fallback (recording `flowAttempted=true` so Flow is never retried in a loop).
+  @discardableResult
+  func requeueFromFlowFallback(
+    _ id: String,
+    fallbackReason: String,
+    restoreChanged: Double? = nil
+  ) throws -> Bool {
+    try exec("BEGIN IMMEDIATE")
+    var committed = false
+    defer { if !committed { try? exec("ROLLBACK") } }
+    let job = try getJob(id)
+    guard job.state == "running", (job.conversation ?? "").hasPrefix("google-flow:") else {
+      return false
+    }
+    var dict =
+      (try? JSONSerialization.jsonObject(with: Data(job.request.utf8)) as? [String: Any]) ?? [:]
+    dict["flowAttempted"] = true
+    dict["flowFallbackReason"] = String(fallbackReason.prefix(300))
+    let updatedData = try JSONSerialization.data(
+      withJSONObject: dict, options: [.sortedKeys, .withoutEscapingSlashes])
+    let updatedJSON = String(decoding: updatedData, as: UTF8.self)
+    let ts = restoreChanged ?? Date().timeIntervalSince1970
+    try exec(
+      """
+      UPDATE jobs
+      SET state='queued', changed=?, conversation=NULL, actual_model=NULL, restored=0,
+          error=NULL, answer=NULL, incomplete=0, request=?
+      WHERE id=? AND state='running'
+      """,
+      [.double(ts), .text(updatedJSON), .text(id)])
+    let ok = changes == 1
+    try exec("COMMIT")
+    committed = true
     if ok { QueueNotify.postQueueChanged() }
     return ok
   }
