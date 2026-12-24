@@ -77,11 +77,16 @@ struct Request: Decodable {
   var cancelFile: String?
   var expectImage: Bool?
   var imageOutputDirectory: String?
+  var imageAspectRatio: String?
   var expectVideo: Bool?
   var videoDuration: Int?
   var videoAspectRatio: String?
   var videoFormat: String?
   var videoOutputDirectory: String?
+  var mediaRawPrompt: String?
+  var mediaProvider: String?
+  var flowAttempted: Bool?
+  var flowFallbackReason: String?
   var attachments: [String]?
 }
 func checkAX() throws -> AX {

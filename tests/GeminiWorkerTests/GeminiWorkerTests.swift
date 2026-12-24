@@ -3608,4 +3608,235 @@ final class GeminiWorkerTests: XCTestCase {
     SelfHealIncidentRecorder.clearIncident(at: incidentURL)
     XCTAssertNil(SelfHealIncidentRecorder.readIncident(from: incidentURL))
   }
+
+  func testGoogleFlowUpstreamDiscoveryRoutingMCPBridgeAndGeminiFallback() throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    // 1. Settings backward-compatibility + round-trip for Google Flow config.
+    let cfg = dir.appendingPathComponent("settings.json")
+    try Data(
+      #"{"chat":{"model":"carbon","thinking":"high"},"task":{"model":"carbon"},"max_running":5,"folders":{}}"#
+        .utf8
+    ).write(to: cfg)
+    var prefs = try Preferences.load(cfg)
+    XCTAssertTrue(prefs.googleFlowEnabled)
+    XCTAssertEqual(prefs.googleFlowVideoResolution, "720p")
+    XCTAssertEqual(prefs.googleFlowMaxCredits, 100)
+    let orig = prefs
+    prefs.googleFlowVideoResolution = "360p"
+    prefs.googleFlowMaxCredits = 60
+    try prefs.save(orig, file: cfg)
+    let reloaded = try Preferences.load(cfg)
+    XCTAssertEqual(reloaded.googleFlowVideoResolution, "360p")
+    XCTAssertEqual(reloaded.googleFlowMaxCredits, 60)
+
+    // 2. Discovery priority: MCP config fallback & explicit settings command.
+    let fakeBin = dir.appendingPathComponent("fake-google-flow-mcp.py")
+    let outPNG = dir.appendingPathComponent("flow-output.png")
+    let outGIF = dir.appendingPathComponent("flow-output.gif")
+    // Generate a genuine 4x4 PNG via CoreGraphics + tiny valid GIF89a.
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let ctx = try XCTUnwrap(
+      CGContext(
+        data: nil, width: 4, height: 4, bitsPerComponent: 8, bytesPerRow: 0,
+        space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    ctx.setFillColor(CGColor(red: 0.2, green: 0.5, blue: 0.9, alpha: 1.0))
+    ctx.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
+    let cgImg = try XCTUnwrap(ctx.makeImage())
+    let pngBuf = NSMutableData()
+    let pngDest = try XCTUnwrap(
+      CGImageDestinationCreateWithData(pngBuf, "public.png" as CFString, 1, nil))
+    CGImageDestinationAddImage(pngDest, cgImg, nil)
+    XCTAssertTrue(CGImageDestinationFinalize(pngDest))
+    try (pngBuf as Data).write(to: outPNG)
+
+    let tinyGIF = Data([
+      0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x21, 0xF9, 0x04, 0x01, 0x00,
+      0x00, 0x00, 0x00, 0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00,
+      0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3B,
+    ])
+    try tinyGIF.write(to: outGIF)
+
+    let mockScript = """
+      #!/usr/bin/env python3
+      import json, os, sys
+      mode = os.environ.get("MOCK_FLOW_MODE", "ok")
+      out_png = os.environ.get("MOCK_OUT_PNG", "")
+      out_gif = os.environ.get("MOCK_OUT_GIF", "")
+      for line in sys.stdin:
+          line = line.strip()
+          if not line:
+              continue
+          req = json.loads(line)
+          rid = req.get("id")
+          method = req.get("method")
+          if method == "initialize":
+              resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}}}
+          elif method == "notifications/initialized":
+              continue
+          elif method == "tools/list":
+              tools = [{"name": "flow_health"}, {"name": "flow_generate_video"}, {"name": "flow_generate_image"}]
+              if mode == "video_only":
+                  tools = [{"name": "flow_health"}, {"name": "flow_generate_video"}]
+              resp = {"jsonrpc": "2.0", "id": rid, "result": {"tools": tools}}
+          elif method == "tools/call":
+              name = req["params"]["name"]
+              args = req["params"].get("arguments", {})
+              if name == "flow_health":
+                  if mode == "blocked":
+                      payload = {"ok": False, "blocked": True, "auth_state": "captcha", "action_required": "captcha"}
+                  elif mode == "credits_exhausted":
+                      payload = {"ok": True, "blocked": False, "credits_exhausted": True, "credits_exhausted_reason": "0 credits"}
+                  else:
+                      payload = {"ok": True, "chrome_running": False, "blocked": False, "auth_state": "authenticated"}
+                  resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": json.dumps(payload)}]}}
+              elif mode == "fail_tool":
+                  resp = {"jsonrpc": "2.0", "id": rid, "result": {"isError": True, "content": [{"type": "text", "text": "generation_blocked_by_policy"}]}}
+              elif name == "flow_generate_image":
+                  payload = {"job_id": "flow-img-1", "kind": "image", "state": "done", "model": "Nano Banana 3", "estimated_credits": 0, "credits_after": 25000, "downloads": [{"path": out_png}], "echo_prompt": args.get("prompt")}
+                  resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": json.dumps(payload)}]}}
+              elif name == "flow_generate_video":
+                  payload = {"job_id": "flow-vid-1", "kind": "video", "state": "done", "model": "Omni 1.2 Flash", "estimated_credits": 3, "credits_after": 24997, "downloads": [{"path": out_gif}]}
+                  resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": json.dumps(payload)}]}}
+              else:
+                  resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "unknown tool"}}
+          else:
+              resp = {"jsonrpc": "2.0", "id": rid, "result": {}}
+          sys.stdout.write(json.dumps(resp) + "\\n")
+          sys.stdout.flush()
+      """
+    try mockScript.write(to: fakeBin, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeBin.path)
+
+    let mcpCfgPath = dir.appendingPathComponent("mcp_config.json")
+    try Data(
+      """
+      {"mcpServers":{"google_flow":{"command":"\(fakeBin.path)","args":["mcp"],"disabled":false}}}
+      """.utf8
+    ).write(to: mcpCfgPath)
+
+    let discovered = GoogleFlowDiscovery.resolveServer(
+      config: GoogleFlowConfig(),
+      env: ["PATH": "/usr/bin:/bin"],
+      homeDir: dir.path,
+      mcpConfigPaths: [mcpCfgPath.path]
+    )
+    XCTAssertEqual(discovered?.command, fakeBin.path)
+    XCTAssertEqual(discovered?.source, "mcp_config")
+
+    // 3. Plan + Routing rules: raw prompt preserved, provider='gemini' skips Flow, flowAttempted=true skips Flow.
+    let client = WorkerClient(dataDir: dir, configURL: cfg, allowLaunch: false)
+    let imgPlan = try client.planImage(
+      prompt: "A minimal watercolor mountain", model: nil, aspectRatio: "16:9",
+      outputDir: nil, timeout: 180, provider: "auto")
+    XCTAssertEqual(imgPlan["mediaRawPrompt"] as? String, "A minimal watercolor mountain")
+    XCTAssertEqual(imgPlan["imageAspectRatio"] as? String, "16:9")
+    XCTAssertEqual(imgPlan["mediaProvider"] as? String, "auto")
+
+    let imgReqData = try JSONSerialization.data(withJSONObject: imgPlan)
+    var imgReq = try JSONDecoder().decode(Request.self, from: imgReqData)
+    XCTAssertTrue(GoogleFlowRouter.shouldAttemptFlow(request: imgReq, config: GoogleFlowConfig()))
+    imgReq.flowAttempted = true
+    XCTAssertFalse(GoogleFlowRouter.shouldAttemptFlow(request: imgReq, config: GoogleFlowConfig()))
+    imgReq.flowAttempted = false
+    imgReq.mediaProvider = "gemini"
+    XCTAssertFalse(GoogleFlowRouter.shouldAttemptFlow(request: imgReq, config: GoogleFlowConfig()))
+    imgReq.mediaProvider = "auto"
+
+    // 4. End-to-end stdio MCP execution: Image success + Video (GIF) success + Option A (chrome_running=false allowed!).
+    let specOK = GoogleFlowServerSpec(
+      command: fakeBin.path, args: ["mcp"],
+      env: ["MOCK_FLOW_MODE": "ok", "MOCK_OUT_PNG": outPNG.path, "MOCK_OUT_GIF": outGIF.path],
+      source: "test")
+    let imgReply = try GoogleFlowUpstream.execute(
+      request: imgReq, jobID: "0123456789abcdef0123456789abcdef",
+      config: GoogleFlowConfig(), serverSpec: specOK, isCancelled: { false })
+    XCTAssertEqual(imgReply.images.count, 1)
+    XCTAssertEqual(imgReply.actualModel, "google-flow:Nano Banana 3")
+    XCTAssertFalse(WorkerClient.isModelDowngraded(requested: "carbon", actual: imgReply.actualModel))
+
+    let gifPlan = try client.planVideo(
+      prompt: "Subtle breeze over water", model: nil, duration: 10,
+      aspectRatio: "9:16", format: "gif", outputDir: nil, timeout: 180, provider: "auto")
+    let gifReq = try JSONDecoder().decode(Request.self, from: try JSONSerialization.data(withJSONObject: gifPlan))
+    let gifReply = try GoogleFlowUpstream.execute(
+      request: gifReq, jobID: "abcdef0123456789abcdef0123456789",
+      config: GoogleFlowConfig(), serverSpec: specOK, isCancelled: { false })
+    XCTAssertEqual(gifReply.videos.count, 1)
+    XCTAssertEqual(gifReply.videos[0].fileExtension, "gif")
+    XCTAssertEqual(gifReply.actualModel, "google-flow:Omni 1.2 Flash")
+
+    // 5. Preflight failure & tool-error failure trigger clean fallback (blocked, credits_exhausted, missing image tool, tool error).
+    let specBlocked = GoogleFlowServerSpec(command: fakeBin.path, args: ["mcp"], env: ["MOCK_FLOW_MODE": "blocked"], source: "test")
+    XCTAssertThrowsError(
+      try GoogleFlowUpstream.execute(
+        request: gifReq, jobID: "11111111111111111111111111111111",
+        config: GoogleFlowConfig(), serverSpec: specBlocked, isCancelled: { false })
+    ) { err in
+      XCTAssertTrue(((err as? Problem)?.message ?? "").contains("flow_blocked"))
+    }
+
+    let specNoCredits = GoogleFlowServerSpec(command: fakeBin.path, args: ["mcp"], env: ["MOCK_FLOW_MODE": "credits_exhausted"], source: "test")
+    XCTAssertThrowsError(
+      try GoogleFlowUpstream.execute(
+        request: gifReq, jobID: "22222222222222222222222222222222",
+        config: GoogleFlowConfig(), serverSpec: specNoCredits, isCancelled: { false })
+    ) { err in
+      XCTAssertTrue(((err as? Problem)?.message ?? "").contains("flow_credits_exhausted"))
+    }
+
+    let specVideoOnly = GoogleFlowServerSpec(command: fakeBin.path, args: ["mcp"], env: ["MOCK_FLOW_MODE": "video_only"], source: "test")
+    XCTAssertThrowsError(
+      try GoogleFlowUpstream.execute(
+        request: imgReq, jobID: "33333333333333333333333333333333",
+        config: GoogleFlowConfig(), serverSpec: specVideoOnly, isCancelled: { false })
+    ) { err in
+      XCTAssertTrue(((err as? Problem)?.message ?? "").contains("flow_tool_unavailable:flow_generate_image"))
+    }
+
+    // 6. QueueStore claimForFlow -> requeueFromFlowFallback -> telemetry + bootstrap orphan safety + followup guard.
+    let db = try QueueStore(at: dir.appendingPathComponent("queue.sqlite"))
+    let sub1 = try client.enqueue(request: gifPlan, requestID: "flow-fallback-test-1")
+    let jid1 = try XCTUnwrap(sub1["job_id"] as? String)
+    XCTAssertTrue(try db.claimForFlow(jid1))
+    let runningRow = try db.getJob(jid1)
+    XCTAssertEqual(runningRow.state, "running")
+    XCTAssertEqual(runningRow.conversation, "google-flow:\(jid1)")
+
+    XCTAssertTrue(try db.requeueFromFlowFallback(jid1, fallbackReason: "flow_credits_exhausted"))
+    let fallbackRow = try db.getJob(jid1)
+    XCTAssertEqual(fallbackRow.state, "queued")
+    XCTAssertNil(fallbackRow.conversation)
+    let fallbackReq = try JSONDecoder().decode(Request.self, from: Data(fallbackRow.request.utf8))
+    XCTAssertEqual(fallbackReq.flowAttempted, true)
+    XCTAssertEqual(fallbackReq.flowFallbackReason, "flow_credits_exhausted")
+    XCTAssertFalse(GoogleFlowRouter.shouldAttemptFlow(request: fallbackReq, config: GoogleFlowConfig()))
+
+    let fallbackRes = try client.result(jobID: jid1, waitSeconds: 0)
+    XCTAssertEqual(fallbackRes["fallback_from"] as? String, "google_flow")
+    XCTAssertEqual(fallbackRes["fallback_reason"] as? String, "flow_credits_exhausted")
+
+    // Completed Google Flow job exposes provider=google_flow and rejects Gemini App followup cleanly.
+    let sub2 = try client.enqueue(request: imgPlan, requestID: "flow-done-test-2")
+    let jid2 = try XCTUnwrap(sub2["job_id"] as? String)
+    XCTAssertTrue(try db.claimForFlow(jid2))
+    try db.finishReply(jid2, imgReply, from: ["running"])
+    let doneRes = try client.result(jobID: jid2, waitSeconds: 0)
+    XCTAssertEqual(doneRes["provider"] as? String, "google_flow")
+    XCTAssertEqual((doneRes["images"] as? [[String: Any]])?.count, 1)
+    XCTAssertThrowsError(try client.followup(jobID: jid2, prompt: "edit this")) { err in
+      XCTAssertTrue(((err as? Problem)?.message ?? "").contains("Google Flow"))
+    }
+
+    // Bootstrap marks interrupted google-flow running job as unconfirmed (never double-spends credits).
+    let sub3 = try client.enqueue(request: gifPlan, requestID: "flow-crash-test-3")
+    let jid3 = try XCTUnwrap(sub3["job_id"] as? String)
+    XCTAssertTrue(try db.claimForFlow(jid3))
+    try db.bootstrap()
+    let crashed = try db.getJob(jid3)
+    XCTAssertEqual(crashed.state, "unconfirmed")
+    XCTAssertEqual(crashed.error, "google_flow_interrupted_check_flow")
+  }
 }

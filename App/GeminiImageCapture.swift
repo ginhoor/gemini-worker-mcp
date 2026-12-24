@@ -25,7 +25,7 @@ struct ReplyImage {
     try require(bytes.count <= maxBytes, "image_too_large")
     guard let source = CGImageSourceCreateWithData(bytes as CFData, nil),
       let type = CGImageSourceGetType(source) as String?,
-      [UTType.png, .jpeg, .tiff].contains(where: { $0.identifier == type }),
+      [UTType.png, .jpeg, .tiff, .webP].contains(where: { $0.identifier == type }),
       CGImageSourceGetCount(source) == 1,
       let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
       let w = props[kCGImagePropertyPixelWidth as String] as? Int,

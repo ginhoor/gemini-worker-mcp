@@ -29,6 +29,8 @@ public func runGeminiWorkerMain() -> Never {
         GeminiWorker health                        Check worker health, queue and usage
         GeminiWorker doctor [--ax]                 Run diagnostics (optional redacted AX tree)
         GeminiWorker submit [--mode chat|task] [--model ...] [--project DIR] [--attach FILE]... [--prompt TEXT]
+        GeminiWorker image [--aspect-ratio 1:1] [--provider auto|flow|gemini] [--output-dir DIR] [--attach FILE]... [--prompt TEXT]
+        GeminiWorker video [--duration 10|15] [--aspect-ratio 16:9|9:16] [--format video|gif] [--provider auto|flow|gemini] [--output-dir DIR] [--attach FILE]... [--prompt TEXT]
         GeminiWorker followup <job_id> [--attach FILE]... [--prompt TEXT]
         GeminiWorker answer <job_id> (--choice <1..N> | --text TEXT | --dismiss)
         GeminiWorker status <job_id>

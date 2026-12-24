@@ -10,6 +10,11 @@ struct Preferences: Equatable {
   static let autoRestartGeminiRange = 1024...16384
   static let autoRestartPresetsMB = [2048, 3072, 4096, 6144]
   static let defaultSelfHealAutoRestart = true
+  static let defaultGoogleFlowEnabled = true
+  static let defaultGoogleFlowVideoResolution = "720p"
+  static let defaultGoogleFlowMaxCredits = 100
+  static let googleFlowMaxCreditsRange = 0...1000
+  static let googleFlowVideoResolutions = ["720p", "360p"]
   static let defaultRetentionDays = 30
   static let retentionDaysRange = 1...3650
   static let defaultRetentionMaxJobs = 1000
@@ -27,6 +32,10 @@ struct Preferences: Equatable {
   var maxRunning = Preferences.defaultMaxRunning
   var autoRestartGeminiMB = Preferences.defaultAutoRestartGeminiMB
   var selfHealAutoRestart = Preferences.defaultSelfHealAutoRestart
+  var googleFlowEnabled = Preferences.defaultGoogleFlowEnabled
+  var googleFlowCommand = ""
+  var googleFlowVideoResolution = Preferences.defaultGoogleFlowVideoResolution
+  var googleFlowMaxCredits = Preferences.defaultGoogleFlowMaxCredits
   var retentionDays = Preferences.defaultRetentionDays
   var retentionMaxJobs = Preferences.defaultRetentionMaxJobs
   var queueExpireSeconds = Preferences.defaultQueueExpireSeconds
@@ -45,6 +54,15 @@ struct Preferences: Equatable {
       }
     }
     return out
+  }
+
+  var googleFlowConfig: GoogleFlowConfig {
+    GoogleFlowConfig(
+      enabled: googleFlowEnabled,
+      command: googleFlowCommand,
+      videoResolution: googleFlowVideoResolution,
+      maxCredits: googleFlowMaxCredits
+    )
   }
 
   static var homePath: String { FileManager.default.homeDirectoryForCurrentUser.path }
@@ -109,6 +127,18 @@ struct Preferences: Equatable {
     let restartMB = json["auto_restart_gemini_mb"] as? Int ?? Self.defaultAutoRestartGeminiMB
     let selfHealAutoRestart =
       json["self_heal_auto_restart"] as? Bool ?? Self.defaultSelfHealAutoRestart
+    let googleFlowEnabled =
+      json["google_flow_enabled"] as? Bool ?? Self.defaultGoogleFlowEnabled
+    let googleFlowCommand =
+      (json["google_flow_command"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let rawFlowRes =
+      (json["google_flow_video_resolution"] as? String ?? Self.defaultGoogleFlowVideoResolution)
+      .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let googleFlowVideoResolution =
+      Self.googleFlowVideoResolutions.contains(rawFlowRes)
+      ? rawFlowRes : Self.defaultGoogleFlowVideoResolution
+    let googleFlowMaxCredits =
+      json["google_flow_max_credits"] as? Int ?? Self.defaultGoogleFlowMaxCredits
     let retentionDays = json["retention_days"] as? Int ?? Self.defaultRetentionDays
     let retentionMaxJobs = json["retention_max_jobs"] as? Int ?? Self.defaultRetentionMaxJobs
     let queueExpireSeconds = json["queue_expire_seconds"] as? Int ?? Self.defaultQueueExpireSeconds
@@ -122,6 +152,7 @@ struct Preferences: Equatable {
         && (retentionDays == 0 || Self.retentionDaysRange.contains(retentionDays))
         && (retentionMaxJobs == 0 || Self.retentionMaxJobsRange.contains(retentionMaxJobs))
         && (queueExpireSeconds == 0 || Self.queueExpireRange.contains(queueExpireSeconds))
+        && Self.googleFlowMaxCreditsRange.contains(googleFlowMaxCredits)
         && ["", "low", "medium", "high"].contains(level),
       "config_error")
     return Self(
@@ -133,6 +164,10 @@ struct Preferences: Equatable {
       maxRunning: limit,
       autoRestartGeminiMB: restartMB,
       selfHealAutoRestart: selfHealAutoRestart,
+      googleFlowEnabled: googleFlowEnabled,
+      googleFlowCommand: googleFlowCommand,
+      googleFlowVideoResolution: googleFlowVideoResolution,
+      googleFlowMaxCredits: googleFlowMaxCredits,
       retentionDays: retentionDays,
       retentionMaxJobs: retentionMaxJobs,
       queueExpireSeconds: queueExpireSeconds,
@@ -175,6 +210,12 @@ struct Preferences: Equatable {
         "排队超时需为 0（不过期）或 \(Self.queueExpireRange.lowerBound)–\(Self.queueExpireRange.upperBound) 秒。",
         "Queue expiry must be 0 (never expire) or \(Self.queueExpireRange.lowerBound)–\(Self.queueExpireRange.upperBound) seconds.",
         lang: language))
+    try require(
+      Self.googleFlowMaxCreditsRange.contains(googleFlowMaxCredits),
+      L(
+        "Google Flow 单次扣点上限需在 \(Self.googleFlowMaxCreditsRange.lowerBound)–\(Self.googleFlowMaxCreditsRange.upperBound) 之间。",
+        "Google Flow max credits per job must be between \(Self.googleFlowMaxCreditsRange.lowerBound) and \(Self.googleFlowMaxCreditsRange.upperBound).",
+        lang: language))
     guard try Self.load(file) == original else {
       throw Problem(
         L("配置已由其他程序更改，请重新打开设置。", "Settings were modified externally. Please reopen Settings.", lang: language)
@@ -199,6 +240,14 @@ struct Preferences: Equatable {
     json["max_running"] = maxRunning
     json["auto_restart_gemini_mb"] = autoRestartGeminiMB
     json["self_heal_auto_restart"] = selfHealAutoRestart
+    json["google_flow_enabled"] = googleFlowEnabled
+    json["google_flow_video_resolution"] = googleFlowVideoResolution
+    json["google_flow_max_credits"] = googleFlowMaxCredits
+    if googleFlowCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      json.removeValue(forKey: "google_flow_command")
+    } else {
+      json["google_flow_command"] = googleFlowCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
     json["retention_days"] = retentionDays
     json["retention_max_jobs"] = retentionMaxJobs
     json["queue_expire_seconds"] = queueExpireSeconds
@@ -897,6 +946,32 @@ struct SettingsView: View {
           t("队列自愈时允许自动重启 Gemini（L3）", "Allow automatic Gemini.app restart during queue self-healing (L3)"),
           isOn: $config.selfHealAutoRestart
         )
+        Toggle(
+          t(
+            "优先使用 Google Flow MCP 生成图片与视频（失败回退 Gemini App）",
+            "Prefer Google Flow MCP for image & video generation (fallback to Gemini App)"),
+          isOn: $config.googleFlowEnabled
+        )
+        if config.googleFlowEnabled {
+          Picker(
+            t("Flow 视频默认分辨率", "Flow Video Resolution"),
+            selection: $config.googleFlowVideoResolution
+          ) {
+            Text("720p (3 pts/s)").tag("720p")
+            Text("360p (1 pt/s)").tag("360p")
+          }
+          Picker(
+            t("Flow 单次扣点上限", "Flow Max Credits / Job"),
+            selection: $config.googleFlowMaxCredits
+          ) {
+            ForEach(
+              Array(Set([30, 50, 100, 200, 500, config.googleFlowMaxCredits])).sorted(),
+              id: \.self
+            ) { pts in
+              Text("\(pts)").tag(pts)
+            }
+          }
+        }
         Text(
           t(
             "默认并发 5（可调 1–15，对齐 Gemini 官方 15 任务并发硬上限）；独立项目并行，同项目或父子项目排队。空闲自动重启与队列 L3 自愈重启均仅在无真实用户草稿且 Gemini 不在最前台时触发（冷却 30 分钟，1 小时最多 2 次熔断）。",
