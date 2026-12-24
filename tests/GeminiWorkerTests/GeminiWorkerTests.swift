@@ -4006,4 +4006,261 @@ final class GeminiWorkerTests: XCTestCase {
     XCTAssertEqual(beforeCount, afterReadyCount)
     XCTAssertEqual(dryReady["would_wait_reason"] as? String, "project_overlap")
   }
+
+  func testAmbiguousSelectionResolutionRecoveryWatchdogAndGrace() throws {
+    // 1. Extended resolveSidebarSelection fallback chain: AXSelectedRows row-fallback + offscreen scan.
+    XCTAssertEqual(
+      resolveSidebarSelection(
+        newChatSelected: false,
+        selectedRowIDs: [],
+        visibleSelectedIDs: [],
+        selectedRowFallbackIDs: ["sidebar.conversation.c_row_lag"]
+      ),
+      "sidebar.conversation.c_row_lag"
+    )
+    XCTAssertNil(
+      resolveSidebarSelection(
+        newChatSelected: false,
+        selectedRowIDs: [],
+        visibleSelectedIDs: [],
+        selectedRowFallbackIDs: ["sidebar.conversation.c_1", "sidebar.conversation.c_2"]
+      )
+    )
+    XCTAssertEqual(
+      resolveSidebarSelection(
+        newChatSelected: false,
+        selectedRowIDs: [],
+        visibleSelectedIDs: [],
+        selectedRowFallbackIDs: [],
+        offscreenSelectedIDs: ["sidebar.conversation.c_offscreen_9"]
+      ),
+      "sidebar.conversation.c_offscreen_9"
+    )
+    XCTAssertNil(
+      resolveSidebarSelection(
+        newChatSelected: false,
+        selectedRowIDs: [],
+        visibleSelectedIDs: [],
+        selectedRowFallbackIDs: [],
+        offscreenSelectedIDs: ["sidebar.conversation.c_1", "sidebar.conversation.c_2"]
+      )
+    )
+    // Stale unconfirmed AXSelectedRows fallback never overrides an explicitly selected New Chat button.
+    XCTAssertEqual(
+      resolveSidebarSelection(
+        newChatSelected: true,
+        selectedRowIDs: [],
+        visibleSelectedIDs: [],
+        selectedRowFallbackIDs: ["sidebar.conversation.c_stale"]
+      ),
+      "new"
+    )
+    // Confirmed dual-selection (newChat + confirmed selected row) remains ambiguous -> nil.
+    XCTAssertNil(
+      resolveSidebarSelection(
+        newChatSelected: true,
+        selectedRowIDs: ["sidebar.conversation.c_dual"],
+        visibleSelectedIDs: []
+      )
+    )
+
+    let emptyDiag = SidebarSelectionDiagnostics(
+      newChatSelected: false,
+      selectedRowsCount: 0,
+      selectedRowIDs: [],
+      selectedRowFallbackIDs: [],
+      visibleSelectedIDs: [],
+      offscreenSelectedIDs: [],
+      outlineRowCount: 42
+    )
+    XCTAssertEqual(emptyDiag.kind, "empty")
+    XCTAssertTrue(emptyDiag.summary.contains("kind=empty"))
+    XCTAssertTrue(emptyDiag.summary.contains("totalRows=42"))
+
+    let multiDiag = SidebarSelectionDiagnostics(
+      newChatSelected: true,
+      selectedRowsCount: 1,
+      selectedRowIDs: ["sidebar.conversation.c_dual"],
+      selectedRowFallbackIDs: [],
+      visibleSelectedIDs: [],
+      offscreenSelectedIDs: [],
+      outlineRowCount: 42
+    )
+    XCTAssertEqual(multiDiag.kind, "multi(2)")
+
+    // 2. Dual-selection recovery target breaks out of already-selected New Chat via a visible conversation.
+    XCTAssertEqual(
+      chooseSidebarSelectionRecoveryTarget(
+        newChatSelected: false, hasNewChatButton: true, hasVisibleConversationButton: true),
+      .newChat
+    )
+    XCTAssertEqual(
+      chooseSidebarSelectionRecoveryTarget(
+        newChatSelected: true, hasNewChatButton: true, hasVisibleConversationButton: true),
+      .firstVisibleConversationThenNewChat
+    )
+    XCTAssertEqual(
+      chooseSidebarSelectionRecoveryTarget(
+        newChatSelected: true, hasNewChatButton: false, hasVisibleConversationButton: true),
+      .firstVisibleConversation
+    )
+    XCTAssertEqual(
+      chooseSidebarSelectionRecoveryTarget(
+        newChatSelected: true, hasNewChatButton: true, hasVisibleConversationButton: false),
+      .newChat
+    )
+    XCTAssertNil(
+      chooseSidebarSelectionRecoveryTarget(
+        newChatSelected: false, hasNewChatButton: false, hasVisibleConversationButton: false)
+    )
+
+    // 3. ClearReport encodes new recovery fields with backward-compatible defaults.
+    var clearReport = ClearReport()
+    clearReport.recoveredSelection = true
+    clearReport.current = "new"
+    let encodedReport = try JSONEncoder().encode(clearReport)
+    let reportObj = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: encodedReport) as? [String: Any])
+    XCTAssertEqual(reportObj["recoveredSelection"] as? Bool, true)
+    XCTAssertEqual(reportObj["recoveredWindow"] as? Bool, false)
+    XCTAssertEqual(reportObj["current"] as? String, "new")
+
+    // 4. High-concurrency Watchdog calibration: 12 concurrent running jobs at 120s poll gap are NOT starved.
+    let normalHighConcurrency = QueueAuditInput(
+      state: "busy",
+      paused: false,
+      activeCount: 12,
+      queuedCount: 0,
+      allActiveAwaitingUser: false,
+      hasGenuineUserDraft: false,
+      userInteracting: false,
+      boxEmpty: true,
+      hasAttachment: false,
+      hasStopButton: true,
+      modelName: "carbon",
+      maxActivePollStarvationSeconds: 120,
+      maxActiveOverdueStallSeconds: 0,
+      pollIntervalSeconds: 12,
+      secondsSinceQueueProgress: 40,
+      secondsInUnexpectedUIState: 0
+    )
+    XCTAssertTrue(detectQueueAnomalies(normalHighConcurrency).isEmpty)
+
+    // Genuine starvation above concurrency budget (12 * 12 + 30 = 174s) IS detected.
+    let trulyStarvedHighConcurrency = QueueAuditInput(
+      state: "busy",
+      paused: false,
+      activeCount: 12,
+      queuedCount: 0,
+      allActiveAwaitingUser: false,
+      hasGenuineUserDraft: false,
+      userInteracting: false,
+      boxEmpty: true,
+      hasAttachment: false,
+      hasStopButton: true,
+      modelName: "carbon",
+      maxActivePollStarvationSeconds: 180,
+      maxActiveOverdueStallSeconds: 0,
+      pollIntervalSeconds: 12,
+      secondsSinceQueueProgress: 40,
+      secondsInUnexpectedUIState: 0
+    )
+    XCTAssertEqual(detectQueueAnomalies(trulyStarvedHighConcurrency), [.activeJobStarvation])
+
+    // 5. SelfHealSupervisor prioritizes Tier-L1 UI recovery over L2 starvation cooldown when UI drifted.
+    let sup = SelfHealSupervisor()
+    let t0: Double = 20_000
+    // Put L2 into 60s cooldown first.
+    sup.recordAttempt(level: .l2ReconcileAndReconnect, now: t0, succeeded: true)
+    if case .runL1NonDestructiveUI = sup.evaluate(
+      anomalies: [.activeJobStarvation, .unexpectedUIState],
+      now: t0 + 10,
+      allowControlledRestart: true,
+      canSafelyRestartGemini: false,
+      hasGenuineUserDraft: false,
+      userInteracting: false
+    ) {
+      sup.recordAttempt(level: .l1NonDestructiveUI, now: t0 + 10, succeeded: false)
+    } else {
+      XCTFail("Expected Tier-L1 UI recovery to take priority over L2 starvation cooldown when UI is drifted")
+    }
+    // When a genuine user draft exists, L1 is skipped and activeJobStarvation still routes to L2 (cooldown wait).
+    if case .cooldownWait(let nextLevel, _) = sup.evaluate(
+      anomalies: [.activeJobStarvation, .unexpectedUIState],
+      now: t0 + 15,
+      allowControlledRestart: true,
+      canSafelyRestartGemini: false,
+      hasGenuineUserDraft: true,
+      userInteracting: false
+    ) {
+      XCTAssertEqual(nextLevel, .l2ReconcileAndReconnect)
+    } else {
+      XCTFail("Expected L2 cooldown wait when genuine user draft blocks Tier-L1 UI reset")
+    }
+
+    // 6. Client blocker grace tuning: transient sidebar states get extended grace under defaults.
+    XCTAssertEqual(
+      WorkerClient.effectiveWatchBlockerGrace(workerState: "ambiguous_selection", baseGrace: 5.0),
+      15.0)
+    XCTAssertEqual(
+      WorkerClient.effectiveWatchBlockerGrace(workerState: "ambiguous_selection", baseGrace: 20.0),
+      20.0)
+    XCTAssertEqual(
+      WorkerClient.effectiveWatchBlockerGrace(workerState: "ambiguous_selection", baseGrace: 0.1),
+      0.1)
+    XCTAssertEqual(
+      WorkerClient.effectiveWatchBlockerGrace(workerState: "open_gemini", baseGrace: 5.0),
+      5.0)
+    XCTAssertEqual(
+      WorkerClient.effectiveWatchBlockerGrace(workerState: "need_one_gemini_window", baseGrace: 5.0),
+      5.0)
+    XCTAssertEqual(
+      WorkerClient.effectiveResultBlockerGrace(workerState: "ambiguous_selection", clampedWait: 45.0),
+      8.0)
+    XCTAssertEqual(
+      WorkerClient.effectiveResultBlockerGrace(workerState: "ambiguous_selection", clampedWait: 4.0),
+      4.0)
+    XCTAssertEqual(
+      WorkerClient.effectiveResultBlockerGrace(workerState: "open_gemini", clampedWait: 45.0),
+      2.0)
+    XCTAssertEqual(
+      WorkerClient.effectiveResultBlockerGrace(workerState: "need_one_gemini_window", clampedWait: 45.0),
+      2.0)
+    XCTAssertEqual(
+      WorkerClient.effectiveResultBlockerGrace(workerState: "ambiguous_selection", clampedWait: 0.0),
+      0.0)
+
+    // End-to-end watch tolerance: transient ambiguous_selection that heals before 15s never aborts watch.
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let cfg = dir.appendingPathComponent("settings.json")
+    try Data(
+      #"{"chat":{"model":"carbon","thinking":"high"},"task":{"model":"carbon"},"max_running":5,"folders":{}}"#
+        .utf8
+    ).write(to: cfg)
+    let client = WorkerClient(dataDir: dir, configURL: cfg, allowLaunch: false)
+    let db = try QueueStore(at: dir.appendingPathComponent("queue.sqlite"))
+    let sub = try client.enqueue(
+      request: try client.plan(prompt: "Transient sidebar recovery watch test", mode: "chat"),
+      requestID: "transient-ambiguous-watch-test"
+    )
+    let jid = try XCTUnwrap(sub["job_id"] as? String)
+    try db.exec(
+      "UPDATE jobs SET state='running', conversation='sidebar.conversation.c_watch_test' WHERE id=?",
+      [.text(jid)])
+    let readyURL = dir.appendingPathComponent("ready.json")
+    try Data(#"{"state":"ambiguous_selection","running":1,"queued":0}"#.utf8).write(to: readyURL)
+
+    // Simulate auto-recovery healing within 0.35s and job completing shortly after.
+    let bgDone = DispatchQueue(label: "test.transient.ambiguous")
+    bgDone.asyncAfter(deadline: .now() + 0.35) {
+      try? Data(#"{"state":"busy","running":1,"queued":0}"#.utf8).write(to: readyURL)
+      try? db.finish(jid, "done", answer: "recovered cleanly")
+      QueueNotify.postQueueChanged()
+    }
+    let watchEvt = try client.watch(
+      jobIDs: [jid], pollSeconds: 0.1, maxWait: 5.0, blockerGrace: 5.0)
+    XCTAssertEqual(watchEvt["event"] as? String, "job_finished")
+    XCTAssertEqual(watchEvt["triggered_ids"] as? [String], [jid])
+  }
 }

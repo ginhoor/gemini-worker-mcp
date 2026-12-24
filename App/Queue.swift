@@ -496,6 +496,7 @@ final class DesktopQueue {
     var resolvedAppAX: AX?
     var resolvedScreen: Screen?
     var knownPrompts: [String] = []
+    var attemptedWindowAutoRecoverThisTick = false
     do {
       loadedPrefs = try? Preferences.load()
       limit = loadedPrefs?.maxRunning
@@ -618,15 +619,25 @@ final class DesktopQueue {
           extraModels: extraModels)
       }
       livenessWatchdog.updatePhase("screen")
+      knownPrompts =
+        (!waiting.isEmpty || !active.isEmpty || retry != nil || snapshot.state == "draft_present"
+          || snapshot.state == "busy_or_draft" || snapshot.state == "ambiguous_selection")
+        ? recentWorkerPrompts(jobs)
+        : []
       let screen: Screen
       do {
         screen = try Screen(app)
       } catch let e as Problem where isAutoRecoverableWindowError(e.message) {
-        if now - lastWindowAutoRecover >= 4.0,
-          tryAutoRecoverGeminiWindowState(app, reason: e.message)
-        {
+        if now - lastWindowAutoRecover >= 4.0 {
+          attemptedWindowAutoRecoverThisTick = true
           lastWindowAutoRecover = now
-          screen = try Screen(app)
+          if tryAutoRecoverGeminiWindowState(
+            app, reason: e.message, recentWorkerPrompts: knownPrompts)
+          {
+            screen = try Screen(app)
+          } else {
+            throw e
+          }
         } else {
           throw e
         }
@@ -635,11 +646,6 @@ final class DesktopQueue {
       info["model"] = modelName(screen.selector?.label ?? "", extraModels: extraModels) ?? "unknown"
       info["mode"] = screen.mode ?? "conversation"
       snap.state = paused ? "paused" : (active.isEmpty ? "ready" : "busy")
-      knownPrompts =
-        (!waiting.isEmpty || !active.isEmpty || retry != nil || snapshot.state == "draft_present"
-          || snapshot.state == "busy_or_draft")
-        ? recentWorkerPrompts(jobs)
-        : []
       if let retry {
         livenessWatchdog.updatePhase("recover")
         try recover(
@@ -734,7 +740,30 @@ final class DesktopQueue {
         }
       }
       }
-    } catch let e as Problem { snap.state = e.message } catch { snap.state = "worker_error" }
+    } catch let e as Problem {
+      if !attemptedWindowAutoRecoverThisTick && isAutoRecoverableWindowError(e.message),
+        now - lastWindowAutoRecover >= 4.0,
+        let appAX = resolvedAppAX ?? (try? checkAX())
+      {
+        attemptedWindowAutoRecoverThisTick = true
+        lastWindowAutoRecover = now
+        let prompts =
+          knownPrompts.isEmpty ? (db.map { recentWorkerPrompts($0) } ?? []) : knownPrompts
+        if tryAutoRecoverGeminiWindowState(appAX, reason: e.message, recentWorkerPrompts: prompts),
+          let fresh = try? Screen(appAX, settleAmbiguousSelection: false)
+        {
+          resolvedScreen = fresh
+          info["model"] =
+            modelName(fresh.selector?.label ?? "", extraModels: extraModels) ?? "unknown"
+          info["mode"] = fresh.mode ?? "conversation"
+          snap.state = paused ? "paused" : (active.isEmpty ? "ready" : "busy")
+        } else {
+          snap.state = e.message
+        }
+      } else {
+        snap.state = e.message
+      }
+    } catch { snap.state = "worker_error" }
     if paused { snap.state = "paused" }
     if !paused && !probe, let jobs = db {
       livenessWatchdog.updatePhase("self_heal")
@@ -1332,8 +1361,9 @@ final class DesktopQueue {
     guard !active.isEmpty, canDrive(app) else { return false }
     var liveScreen = try? Screen(app)
     if liveScreen == nil && !hasGenuineUserDraft {
-      _ = tryAutoRecoverGeminiWindowState(app, reason: "open_full_window")
-      liveScreen = try? Screen(app)
+      _ = tryAutoRecoverGeminiWindowState(
+        app, reason: "open_full_window", recentWorkerPrompts: recentWorkerPrompts)
+      liveScreen = try? Screen(app, settleAmbiguousSelection: false)
     }
     guard let screen = liveScreen else { return false }
     let sidebarSnap = screen.visibleSidebarSnapshot()

@@ -127,10 +127,14 @@ func detectQueueAnomalies(
   }
 
   // Rule B: Active running job starvation / overdue stall timeout that failed to converge.
+  // Scale starvation threshold with active concurrency so 10-15 concurrent serial polls
+  // do not trigger chronic false-positive active_job_starvation storms.
   if input.activeCount > 0 && !input.userInteracting {
+    let concurrencyBudget = Double(input.activeCount) * 12.0 + 30.0
     let starvationThreshold = max(
       policy.activePollStarvationMinSeconds,
-      policy.activePollStarvationMultiplier * max(1.0, input.pollIntervalSeconds)
+      policy.activePollStarvationMultiplier * max(1.0, input.pollIntervalSeconds),
+      concurrencyBudget
     )
     if input.maxActivePollStarvationSeconds >= starvationThreshold
       || input.maxActiveOverdueStallSeconds >= policy.activeOverdueGraceSeconds
@@ -271,9 +275,17 @@ final class SelfHealSupervisor {
       return .none
     }
 
-    // Priority 1: Active job starvation immediately favors L2 reconciliation & AX reconnect
-    // (can still inspect starved turns without touching any draft if safe).
-    if anomalies.contains(.activeJobStarvation), l2Attempts < policy.l2MaxConsecutiveAttempts {
+    // Priority 1: Active job starvation favors L2 reconciliation & AX reconnect — EXCEPT when
+    // a non-draft UI drift (e.g. ambiguous_selection / phantom composer blocker) is also active
+    // and Tier-L1 has remaining budget, because L2 reconciliation requires a readable UI first.
+    let hasRecoverableUIAnomaly =
+      anomalies.contains(.unexpectedUIState) || anomalies.contains(.phantomComposerBlocker)
+    let preferL1ForUI =
+      hasRecoverableUIAnomaly && !hasGenuineUserDraft
+      && l1Attempts < policy.l1MaxConsecutiveAttempts
+    if !preferL1ForUI, anomalies.contains(.activeJobStarvation),
+      l2Attempts < policy.l2MaxConsecutiveAttempts
+    {
       let sinceL2 = now - lastL2At
       if sinceL2 >= policy.l2CooldownSeconds {
         return .runL2ReconcileAndReconnect(reason: reason)

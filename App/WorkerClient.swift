@@ -1678,6 +1678,27 @@ struct WorkerClient {
     return try enqueue(request: payload, parent: jobID, requestID: requestID)
   }
 
+  /// Transient sidebar AX selection jitter states that auto-recover non-destructively within a few ticks
+  /// (unlike structural window blockers such as `need_one_gemini_window` or `dialog_or_minimized`).
+  static let transientSidebarRecoveryStates: Set<String> = ["ambiguous_selection"]
+
+  static func effectiveWatchBlockerGrace(workerState: String?, baseGrace: Double) -> Double {
+    guard let state = workerState, Self.transientSidebarRecoveryStates.contains(state) else {
+      return baseGrace
+    }
+    // Keep explicit sub-5s overrides fast (e.g. unit tests) while giving default watch calls
+    // enough grace for Worker's sidebar auto-recovery to settle transient AX selection jitter.
+    return baseGrace >= 5.0 ? max(baseGrace, 15.0) : baseGrace
+  }
+
+  static func effectiveResultBlockerGrace(workerState: String?, clampedWait: Double) -> Double {
+    guard clampedWait > 0 else { return 0.0 }
+    if let state = workerState, Self.transientSidebarRecoveryStates.contains(state) {
+      return min(clampedWait, 8.0)
+    }
+    return 2.0
+  }
+
   func result(
     jobID: String,
     waitSeconds: Int = 0,
@@ -1704,9 +1725,11 @@ struct WorkerClient {
           : blockerInfo(
             snap, ignorePaused: row.state == "running", ignoreComposerWait: !cancelPending)
         if !blk.isEmpty {
+          let requiredGrace = Self.effectiveResultBlockerGrace(
+            workerState: blk["worker_state"] as? String, clampedWait: clampedWait)
           if blockedSince == nil {
             blockedSince = mono
-          } else if mono - (blockedSince ?? mono) >= 2.0 {
+          } else if mono - (blockedSince ?? mono) >= requiredGrace {
             var out = try summarize(row, includeAnswer: includeAnswer, db: db)
             if !isOnline() {
               out["error"] = "runner_offline"
@@ -1885,9 +1908,11 @@ struct WorkerClient {
         blocker = [:]
       }
       if !blocker.isEmpty {
+        let requiredGrace = Self.effectiveWatchBlockerGrace(
+          workerState: blocker["worker_state"] as? String, baseGrace: blockerGrace)
         if blockedSince == nil {
           blockedSince = nowMono
-        } else if nowMono - (blockedSince ?? nowMono) >= blockerGrace {
+        } else if nowMono - (blockedSince ?? nowMono) >= requiredGrace {
           let cancelPendingIDs = rows.filter {
             Self.busyStates.contains($0.state) && isCancelRequested($0.id)
           }.map(\.id)
