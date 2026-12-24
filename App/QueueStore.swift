@@ -379,9 +379,13 @@ final class QueueStore {
 
     let activeRows = try query(
       "SELECT conversation, request FROM jobs WHERE state IN ('starting','sending','running')")
+    let flowRunningCount = activeRows.filter {
+      (($0["conversation"] as? String) ?? "").hasPrefix("google-flow:")
+    }.count
+    let geminiActiveCount = activeRows.count - flowRunningCount
     let effectiveCapacity = capacity.map { min($0, Preferences.maxRunningRange.upperBound) } ?? 0
     let atCapacity =
-      effectiveCapacity > 0 && (activeRows.count + max(0, externalRunningCount)) >= effectiveCapacity
+      effectiveCapacity > 0 && (geminiActiveCount + max(0, externalRunningCount)) >= effectiveCapacity
     let activeScopes = activeRows.compactMap {
       Self.decodeRequest($0["request"] as? String)?.workScope
     }
@@ -406,7 +410,13 @@ final class QueueStore {
         req?.workScope != nil && activeScopes.contains { overlap($0, req?.workScope) }
       let blockedByConversation =
         req?.conversation.map { !$0.isEmpty && activeConversations.contains($0) } ?? false
-      let blockedByActive = atCapacity || blockedByScope || blockedByConversation
+      let isFlowQueuedMedia =
+        (req?.expectImage == true || req?.expectVideo == true)
+        && req?.flowAttempted != true
+        && (req?.mediaProvider ?? "auto").lowercased() != "gemini"
+      let blockedByFlowCapacity = isFlowQueuedMedia && flowRunningCount > 0
+      let blockedByActive =
+        atCapacity || blockedByScope || blockedByConversation || blockedByFlowCapacity
 
       let created = Self.doubleValue(row["created"])
       let changed = row["changed"] != nil ? Self.doubleValue(row["changed"]) : created
@@ -455,6 +465,31 @@ final class QueueStore {
       [.double(Date().timeIntervalSince1970), .text("google-flow:\(id)"), .text(id)])
     let ok = changes == 1
     if ok { QueueNotify.postQueueChanged() }
+    return ok
+  }
+
+  /// Mark a queued job as bypassed from Google Flow due to an active Flow circuit breaker
+  /// so Gemini App can pick it up immediately and `result_by_id` records the fallback reason.
+  @discardableResult
+  func markQueuedFlowCircuitFallback(_ id: String, fallbackReason: String) throws -> Bool {
+    try exec("BEGIN IMMEDIATE")
+    var committed = false
+    defer { if !committed { try? exec("ROLLBACK") } }
+    let job = try getJob(id)
+    guard job.state == "queued" else { return false }
+    var dict =
+      (try? JSONSerialization.jsonObject(with: Data(job.request.utf8)) as? [String: Any]) ?? [:]
+    dict["flowAttempted"] = true
+    dict["flowFallbackReason"] = String(fallbackReason.prefix(300))
+    let updatedData = try JSONSerialization.data(
+      withJSONObject: dict, options: [.sortedKeys, .withoutEscapingSlashes])
+    let updatedJSON = String(decoding: updatedData, as: UTF8.self)
+    try exec(
+      "UPDATE jobs SET request=? WHERE id=? AND state='queued'",
+      [.text(updatedJSON), .text(id)])
+    let ok = changes == 1
+    try exec("COMMIT")
+    committed = true
     return ok
   }
 
