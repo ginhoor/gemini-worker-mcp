@@ -1,7 +1,7 @@
 import Foundation
 import os
 
-let workerAppVersion = "3.9.1"
+let workerAppVersion = "4.0.0"
 
 var resolvedAppVersion: String {
   if Bundle.main.bundleURL.pathExtension == "app",
@@ -129,18 +129,21 @@ enum WorkerLogger {
   }
 
   static func info(_ message: String) {
-    runtime.info("\(message, privacy: .public)")
-    appendToFile(level: "INFO", message: message)
+    let scrubbed = SecretRedactor.redactForLogs(message)
+    runtime.info("\(scrubbed, privacy: .private)")
+    appendToFile(level: "INFO", message: scrubbed)
   }
 
   static func notice(_ message: String) {
-    runtime.notice("\(message, privacy: .public)")
-    appendToFile(level: "NOTICE", message: message)
+    let scrubbed = SecretRedactor.redactForLogs(message)
+    runtime.notice("\(scrubbed, privacy: .private)")
+    appendToFile(level: "NOTICE", message: scrubbed)
   }
 
   static func error(_ message: String) {
-    runtime.error("\(message, privacy: .public)")
-    appendToFile(level: "ERROR", message: message)
+    let scrubbed = SecretRedactor.redactForLogs(message)
+    runtime.error("\(scrubbed, privacy: .private)")
+    appendToFile(level: "ERROR", message: scrubbed)
   }
 
   private static func appendToFile(level: String, message: String) {

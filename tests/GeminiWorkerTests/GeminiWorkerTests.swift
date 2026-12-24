@@ -3871,4 +3871,139 @@ final class GeminiWorkerTests: XCTestCase {
     XCTAssertEqual(afterCircuit["fallback_from"] as? String, "google_flow")
     XCTAssertEqual(afterCircuit["fallback_reason"] as? String, "flow_circuit_open:captcha")
   }
+
+  func testV400SecurityGuardrailsSecretRedactionAnchoringKillSwitchAndDryRun() throws {
+    // 1. Fixed Bug #2: YOLO mode (`autoAllowAllCommands = true`) MUST still block protected secret paths.
+    var rules = ApprovalRules()
+    rules.autoAllowAllCommands = true
+    XCTAssertTrue(rules.autoApprovesUnderYolo("git status"))
+    XCTAssertFalse(rules.autoApprovesUnderYolo("cat .env"))
+    XCTAssertFalse(rules.autoApprovesUnderYolo("cat ~/.ssh/id_rsa"))
+    XCTAssertFalse(rules.autoApprovesUnderYolo("cat ~/Library/Application Support/Gemini Worker/rules.json"))
+
+    // 2. Fixed Bug #3 + SecretRedactor: log scrubbing & outbound high-severity secret blocking.
+    let fakeMaster = "gwk_" + String(repeating: "a", count: 24)
+    let fakeSubToken = "gwt1.payload12345.signature1234567890"
+    let fakeAWS = "AKIA" + "0123456789ABCDEF"
+    let fakeGH = "ghp_" + String(repeating: "z", count: 36)
+    let fakePEM =
+      "-----BEGIN " + "PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n-----END "
+      + "PRIVATE KEY-----"
+    let rawLog = "cmd key=\(fakeMaster) tok=\(fakeSubToken) aws=\(fakeAWS) gh=\(fakeGH)"
+    let scrubbed = SecretRedactor.redactForLogs(rawLog)
+    XCTAssertFalse(scrubbed.contains(fakeMaster))
+    XCTAssertFalse(scrubbed.contains(fakeSubToken))
+    XCTAssertFalse(scrubbed.contains(fakeAWS))
+    XCTAssertFalse(scrubbed.contains(fakeGH))
+    XCTAssertTrue(scrubbed.contains("[REDACTED:worker_master_key]"))
+    XCTAssertTrue(scrubbed.contains("[REDACTED:worker_token]"))
+    XCTAssertTrue(scrubbed.contains("[REDACTED:aws_access_key]"))
+    XCTAssertTrue(scrubbed.contains("[REDACTED:github_pat]"))
+
+    XCTAssertEqual(SecretRedactor.detectBlockedOutboundSecret(in: "here is \(fakePEM)"), "private_key")
+    XCTAssertEqual(SecretRedactor.detectBlockedOutboundSecret(in: "use \(fakeMaster)"), "worker_master_key")
+    XCTAssertEqual(SecretRedactor.detectBlockedOutboundSecret(in: "token \(fakeSubToken)"), "worker_token")
+    XCTAssertNil(SecretRedactor.detectBlockedOutboundSecret(in: "Please refactor the Swift queue scheduler."))
+
+    // 3. Observation Anchoring (NOCA): shortHash & prefix matching.
+    let draft = "Unsent important user note\r\n"
+    let anchor = ObservationAnchor.shortHash(draft)
+    XCTAssertEqual(anchor.count, 16)
+    XCTAssertTrue(ObservationAnchor.matches(expected: nil, actualText: draft))
+    XCTAssertTrue(ObservationAnchor.matches(expected: "", actualText: draft))
+    XCTAssertTrue(ObservationAnchor.matches(expected: anchor, actualText: "Unsent important user note"))
+    XCTAssertTrue(ObservationAnchor.matches(expected: String(anchor.prefix(8)), actualText: draft))
+    XCTAssertFalse(ObservationAnchor.matches(expected: "deadbeef12345678", actualText: draft))
+    XCTAssertFalse(ObservationAnchor.matches(expected: "short", actualText: draft))
+
+    // 4. Double-Esc Global Kill Switch (Freefall): 80ms..350ms triggers, repeats/modifiers ignored, `until()` aborts immediately.
+    var detector = DoubleEscapeDetector()
+    XCTAssertFalse(detector.recordKeyDown(keyCode: 53, hasModifiers: false, at: 10.00))
+    XCTAssertFalse(detector.recordKeyDown(keyCode: 53, hasModifiers: false, at: 10.03))  // < 80ms repeat ignored
+    XCTAssertTrue(detector.recordKeyDown(keyCode: 53, hasModifiers: false, at: 10.22))   // 220ms -> triggers!
+    XCTAssertFalse(detector.recordKeyDown(keyCode: 53, hasModifiers: false, at: 10.40))  // reset after trigger
+    XCTAssertFalse(detector.recordKeyDown(keyCode: 53, hasModifiers: false, at: 10.90))  // > 350ms gap -> no trigger
+    XCTAssertFalse(detector.recordKeyDown(keyCode: 53, hasModifiers: true, at: 11.10))   // modifier held -> reset
+    XCTAssertFalse(detector.recordKeyDown(keyCode: 53, hasModifiers: false, at: 11.25))
+
+    let startEpoch = EmergencyStop.shared.epoch
+    DispatchQueue.global().asyncAfter(deadline: .now() + 0.12) {
+      EmergencyStop.shared.trigger(reason: "unit_test_kill", writePauseFile: false)
+    }
+    XCTAssertThrowsError(
+      try until(2.0, "timeout_should_not_fire") { () -> Bool? in nil }
+    ) { err in
+      XCTAssertEqual((err as? Problem)?.message, "emergency_stop_triggered")
+    }
+    XCTAssertTrue(EmergencyStop.shared.isTripped(since: startEpoch))
+    EmergencyStop.shared.clear()
+    XCTAssertFalse(EmergencyStop.shared.isActive)
+
+    // 5. Physical Confirmation Gate (DeskDive): hardware PID==0 required; AXPress and synthetic events rejected.
+    XCTAssertTrue(PhysicalEventVerifier.isGenuineHardwareClick(isLeftMouseUp: true, sourcePID: 0))
+    XCTAssertFalse(PhysicalEventVerifier.isGenuineHardwareClick(isLeftMouseUp: true, sourcePID: 12345))
+    XCTAssertFalse(PhysicalEventVerifier.isGenuineHardwareClick(isLeftMouseUp: false, sourcePID: 0))
+    XCTAssertFalse(PhysicalEventVerifier.isGenuinePhysicalClick(nil))
+    let gateBtn = PhysicalGateButton(title: "Confirm", target: nil, action: nil)
+    XCTAssertFalse(gateBtn.accessibilityPerformPress())
+
+    // 6. Preferences round-trip + outbound prompt secret rejection + read-only `--dry-run` preflight.
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let projDir = dir.appendingPathComponent("projA", isDirectory: true)
+    try FileManager.default.createDirectory(at: projDir, withIntermediateDirectories: true)
+    let cfg = dir.appendingPathComponent("settings.json")
+    try Data(
+      #"{"chat":{"model":"carbon","thinking":"high"},"task":{"model":"carbon"},"max_running":5,"folders":{}}"#
+        .utf8
+    ).write(to: cfg)
+
+    var prefs = try Preferences.load(cfg)
+    XCTAssertTrue(prefs.doubleEscKillSwitch)
+    XCTAssertFalse(prefs.physicalConfirmGate)
+    let origPrefs = prefs
+    prefs.doubleEscKillSwitch = false
+    prefs.physicalConfirmGate = true
+    try prefs.save(origPrefs, file: cfg)
+    let reloadedPrefs = try Preferences.load(cfg)
+    XCTAssertFalse(reloadedPrefs.doubleEscKillSwitch)
+    XCTAssertTrue(reloadedPrefs.physicalConfirmGate)
+
+    let client = WorkerClient(dataDir: dir, configURL: cfg, allowLaunch: false)
+    XCTAssertThrowsError(try client.validatePrompt("Leak \(fakePEM)", timeout: 300)) { err in
+      XCTAssertTrue(((err as? Problem)?.message ?? "").contains("[SECRET_IN_PROMPT_BLOCKED]"))
+    }
+
+    // Dry-run must NOT write to queue.sqlite, yet predicts project_overlap & surfaces draft_sha256.
+    try Data(
+      #"{"state":"draft_present","running":1,"queued":0,"draft_length":18,"draft_sha256":"abcdef0123456789"}"#
+        .utf8
+    ).write(to: dir.appendingPathComponent("ready.json"))
+    let db = try QueueStore(at: dir.appendingPathComponent("queue.sqlite"))
+    let activePlan = try client.plan(
+      prompt: "Existing running task", mode: "task", timeout: 300, project: projDir.path)
+    let activeSub = try client.enqueue(request: activePlan, requestID: "dry-run-active-1")
+    let activeID = try XCTUnwrap(activeSub["job_id"] as? String)
+    try db.exec("UPDATE jobs SET state='running' WHERE id=?", [.text(activeID)])
+
+    let beforeCount = try db.query("SELECT COUNT(*) AS c FROM jobs").first?["c"] as? Int64 ?? 0
+    let candidatePlan = try client.plan(
+      prompt: "Second overlapping task", mode: "task", timeout: 300, project: projDir.path)
+    let dry = try client.dryRunPlan(request: candidatePlan, requestID: "dry-run-sim-2")
+    let afterCount = try db.query("SELECT COUNT(*) AS c FROM jobs").first?["c"] as? Int64 ?? 0
+    XCTAssertEqual(beforeCount, afterCount)
+    XCTAssertEqual(dry["dry_run"] as? Bool, true)
+    XCTAssertEqual(dry["enqueued"] as? Bool, false)
+    XCTAssertEqual(dry["valid"] as? Bool, true)
+    XCTAssertEqual(dry["would_route_to"] as? String, "gemini_app")
+    XCTAssertEqual(dry["draft_sha256"] as? String, "abcdef0123456789")
+    XCTAssertEqual(dry["would_wait_reason"] as? String, "draft_present")
+
+    try Data(#"{"state":"ready","running":1,"queued":0}"#.utf8)
+      .write(to: dir.appendingPathComponent("ready.json"))
+    let dryReady = try client.dryRunPlan(request: candidatePlan, requestID: "dry-run-sim-3")
+    let afterReadyCount = try db.query("SELECT COUNT(*) AS c FROM jobs").first?["c"] as? Int64 ?? 0
+    XCTAssertEqual(beforeCount, afterReadyCount)
+    XCTAssertEqual(dryReady["would_wait_reason"] as? String, "project_overlap")
+  }
 }

@@ -90,6 +90,8 @@ struct WorkerPaths {
       "google_flow_enabled": Preferences.defaultGoogleFlowEnabled,
       "google_flow_video_resolution": Preferences.defaultGoogleFlowVideoResolution,
       "google_flow_max_credits": Preferences.defaultGoogleFlowMaxCredits,
+      "double_esc_kill_switch": Preferences.defaultDoubleEscKillSwitch,
+      "physical_confirm_gate": Preferences.defaultPhysicalConfirmGate,
       "retention_days": Preferences.defaultRetentionDays,
       "retention_max_jobs": Preferences.defaultRetentionMaxJobs,
       "queue_expire_seconds": Preferences.defaultQueueExpireSeconds,
@@ -718,10 +720,14 @@ final class DesktopQueue {
             {
               lastComposerWaitLogAt = now
               lastComposerWaitLogState = e.message
-              let draftLen = (try? Screen(app))?.boxText.count ?? 0
+              let draftText = (try? Screen(app))?.boxText ?? ""
               log(
-                "检测到 Gemini 输入框占用（\(e.message)，字符数 \(draftLen)），\(waiting.count) 个排队任务保持等待，前方草稿消失后自动继续。"
+                "检测到 Gemini 输入框占用（\(e.message)，字符数 \(draftText.count)），\(waiting.count) 个排队任务保持等待，前方草稿消失后自动继续。"
               )
+            }
+            if let draftText = (try? Screen(app))?.boxText, !draftText.isEmpty {
+              info["draft_length"] = draftText.count
+              info["draft_sha256"] = ObservationAnchor.shortHash(draftText)
             }
             throw e
           }
@@ -781,6 +787,12 @@ final class DesktopQueue {
     if !activeFlowJobIDs.isEmpty {
       info["flow_running"] = activeFlowJobIDs.count
     }
+    if EmergencyStop.shared.isActive {
+      info["emergency_stop_active"] = true
+      if let reason = EmergencyStop.shared.lastReason {
+        info["emergency_stop_reason"] = reason
+      }
+    }
     if taskLimitCooldownUntil > now {
       info["task_limit_cooldown_s"] = max(1, Int(ceil(taskLimitCooldownUntil - now)))
     }
@@ -809,7 +821,10 @@ final class DesktopQueue {
         awaitingIDs.append(id)
         if pending.kind == .question {
           entry["awaiting_question"] = true
-          if let q = pending.question { entry["question"] = q }
+          if let q = pending.question {
+            entry["question"] = q
+            entry["question_sha256"] = ObservationAnchor.shortHash(q)
+          }
           entry["question_options"] = pending.options
           entry["question_allows_custom_answer"] = pending.allowsCustomAnswer
           awaitingQuestionIDs.append(id)
@@ -1786,7 +1801,20 @@ final class DesktopQueue {
     guard let id = item["id"], let op = item["op"] else { return }
     do {
       if op == "clear_composer" {
-        let report = try clearComposer(app)
+        var expectedDraftHash: String? = nil
+        if let rawPayload = item["payload"],
+          let payloadData = rawPayload.data(using: .utf8),
+          let reqObj = try? JSONSerialization.jsonObject(with: payloadData) as? [String: Any]
+        {
+          expectedDraftHash = reqObj["expected_draft_sha256"] as? String
+        }
+        let requirePhysical = (try? Preferences.load().physicalConfirmGate) ?? false
+        let report = try clearComposer(
+          app,
+          expectedDraftHash: expectedDraftHash,
+          requirePhysicalConfirm: requirePhysical,
+          recentWorkerPrompts: recentWorkerPrompts(jobs)
+        )
         recordQueueProgress()
         // Refresh ready.json BEFORE marking maintenance done so callers immediately see post-clear state.
         var postSnap = WorkerStatus(
@@ -1847,6 +1875,7 @@ final class DesktopQueue {
         let choice = reqObj["choice"] as? Int
         let text = reqObj["text"] as? String
         let dismiss = (reqObj["dismiss"] as? Bool) == true
+        let expectedQuestionHash = reqObj["expected_question_sha256"] as? String
         let managedRunning = Set(active.compactMap { $0["conversation"] })
         let report = try answerInteractiveQuestionCard(
           app,
@@ -1855,6 +1884,7 @@ final class DesktopQueue {
           choice: choice,
           text: text,
           dismiss: dismiss,
+          expectedQuestionHash: expectedQuestionHash,
           managedRunningConversations: managedRunning
         )
         if let nextQ = report.next_question {

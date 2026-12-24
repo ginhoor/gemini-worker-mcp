@@ -49,9 +49,10 @@ struct ApprovalRules: Codable, Equatable {
         autoAllowAllCommands ?? false
     }
 
-    /// 全放行模式下仍然尊重 `reviewCommands` 强制人工审核名单，且默认不自动放行本机标记脚本。
+    /// 全放行模式下仍然尊重 `reviewCommands` 强制人工审核名单、受保护密钥路径护栏，且默认不自动放行本机标记脚本。
     func autoApprovesUnderYolo(_ command: String, isLocalScript: Bool = false) -> Bool {
         guard !requiresReview(command) else { return false }
+        guard !commandReferencesProtectedSecretPath(command) else { return false }
         if isLocalScript {
             return allowsEverything && autoApprovesMarkedScripts
         }

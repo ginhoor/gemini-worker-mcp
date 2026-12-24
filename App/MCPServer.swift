@@ -417,12 +417,15 @@ final class MCPServer {
       try require(allowLocalExport || attachments == nil, "attachments require local stdio MCP")
       let format = try optString(args, "format") ?? "png"
       try require(format == "png", "Use format png.")
+      let dryRun = try optBool(args, "dry_run", default: false)
       let req = try client.planImage(
         prompt: reqString(args, "prompt"), model: optString(args, "model"),
         aspectRatio: optString(args, "aspect_ratio"), outputDir: outputDir,
         timeout: optInt(args, "timeout", default: 600), attachments: attachments,
         provider: optString(args, "provider"))
-      return try client.enqueue(request: req, requestID: optString(args, "request_id"))
+      return dryRun
+        ? try client.dryRunPlan(request: req, requestID: optString(args, "request_id"))
+        : try client.enqueue(request: req, requestID: optString(args, "request_id"))
 
     case "generate_video":
       let outputDir = try optString(args, "output_dir")
@@ -430,6 +433,7 @@ final class MCPServer {
       let attachments = try optStringArray(args, "attachments")
       try require(allowLocalExport || attachments == nil, "attachments require local stdio MCP")
       let duration = try optInt(args, "duration", default: 10)
+      let dryRun = try optBool(args, "dry_run", default: false)
       let req = try client.planVideo(
         prompt: reqString(args, "prompt"),
         model: optString(args, "model"),
@@ -440,7 +444,9 @@ final class MCPServer {
         timeout: optInt(args, "timeout", default: 600),
         attachments: attachments,
         provider: optString(args, "provider"))
-      return try client.enqueue(request: req, requestID: optString(args, "request_id"))
+      return dryRun
+        ? try client.dryRunPlan(request: req, requestID: optString(args, "request_id"))
+        : try client.enqueue(request: req, requestID: optString(args, "request_id"))
 
     case "submit":
       let prompt = try reqString(args, "prompt")
@@ -452,11 +458,14 @@ final class MCPServer {
       let requestID = try optString(args, "request_id")
       let project = try optString(args, "project")
       let attachments = try optStringArray(args, "attachments")
+      let dryRun = try optBool(args, "dry_run", default: false)
       try require(allowLocalExport || attachments == nil, "attachments require local stdio MCP")
       let req = try client.plan(
         prompt: prompt, mode: mode, model: model, thinking: thinking, folder: folder,
         timeout: timeout, project: project, attachments: attachments)
-      return try client.enqueue(request: req, requestID: requestID)
+      return dryRun
+        ? try client.dryRunPlan(request: req, requestID: requestID)
+        : try client.enqueue(request: req, requestID: requestID)
 
     case "followup":
       let jobID = try reqString(args, "job_id")
@@ -464,10 +473,11 @@ final class MCPServer {
       let timeout = try optInt(args, "timeout", default: 600)
       let requestID = try optString(args, "request_id")
       let attachments = try optStringArray(args, "attachments")
+      let dryRun = try optBool(args, "dry_run", default: false)
       try require(allowLocalExport || attachments == nil, "attachments require local stdio MCP")
       return try client.followup(
         jobID: jobID, prompt: prompt, timeout: timeout, requestID: requestID,
-        attachments: attachments)
+        attachments: attachments, dryRun: dryRun)
 
     case "status":
       let jobID = try reqString(args, "job_id")
@@ -500,16 +510,19 @@ final class MCPServer {
       }
       let text = try optString(args, "text")
       let dismiss = try optBool(args, "dismiss", default: false)
+      let expectedQuestionSHA256 = try optString(args, "expected_question_sha256")
       return try client.answerQuestion(
-        jobID: jobID, choice: choice, text: text, dismiss: dismiss, isCancelled: isCancelled)
+        jobID: jobID, choice: choice, text: text, dismiss: dismiss,
+        expectedQuestionSHA256: expectedQuestionSHA256, isCancelled: isCancelled)
 
     case "clear_blocker":
       let confirmClear = try reqBool(args, "confirm_clear")
       let clearDraft = try optBool(args, "clear_draft", default: true)
       let cancelQueued = try optBool(args, "cancel_queued", default: false)
+      let expectedDraftSHA256 = try optString(args, "expected_draft_sha256")
       return try client.clearBlocker(
         confirmClear: confirmClear, clearDraft: clearDraft, cancelQueued: cancelQueued,
-        isCancelled: isCancelled)
+        expectedDraftSHA256: expectedDraftSHA256, isCancelled: isCancelled)
 
     case "usage_limits":
       let refresh = try optBool(args, "refresh", default: false)
@@ -670,6 +683,11 @@ final class MCPServer {
           "model": ["type": "string"],
           "timeout": ["type": "integer", "default": 600],
           "request_id": ["type": "string"],
+          "dry_run": [
+            "type": "boolean",
+            "default": false,
+            "description": "Read-only preflight simulation (validates prompt/attachments/routing/queue without enqueueing or touching Gemini UI).",
+          ],
         ],
         "required": ["prompt"], "additionalProperties": false,
       ],
@@ -727,6 +745,11 @@ final class MCPServer {
           "model": ["type": "string"],
           "timeout": ["type": "integer", "default": 600],
           "request_id": ["type": "string"],
+          "dry_run": [
+            "type": "boolean",
+            "default": false,
+            "description": "Read-only preflight simulation (validates prompt/attachments/routing/queue without enqueueing or touching Gemini UI).",
+          ],
         ],
         "required": ["prompt"], "additionalProperties": false,
       ],
@@ -763,6 +786,11 @@ final class MCPServer {
           "request_id": ["type": "string"],
           "project": ["type": "string"],
           "attachments": attachmentsSchema,
+          "dry_run": [
+            "type": "boolean",
+            "default": false,
+            "description": "Read-only preflight simulation (validates prompt/paths/attachments/queue overlap without enqueueing or touching Gemini UI).",
+          ],
         ],
         "required": ["prompt"],
       ],
@@ -785,6 +813,11 @@ final class MCPServer {
           "timeout": ["type": "integer", "default": 600],
           "request_id": ["type": "string"],
           "attachments": attachmentsSchema,
+          "dry_run": [
+            "type": "boolean",
+            "default": false,
+            "description": "Read-only preflight simulation without enqueueing.",
+          ],
         ],
         "required": ["job_id", "prompt"],
       ],
@@ -889,6 +922,10 @@ final class MCPServer {
             "default": false,
             "description": "Set true to dismiss/close the question card without submitting an answer.",
           ],
+          "expected_question_sha256": [
+            "type": "string",
+            "description": "Optional NOCA observation anchor (8–64 hex prefix from status/watch question_sha256); aborts if the question card changed.",
+          ],
         ],
         "required": ["job_id"],
       ],
@@ -899,6 +936,7 @@ final class MCPServer {
         "Clear Gemini unsent draft, residual attachments/menus, or unminimize the window "
         + "(and optionally cancel queued-only jobs) to unblock remote dispatch. "
         + "ONLY call after the user explicitly confirms in the current conversation; never call automatically. "
+        + "Supports optional expected_draft_sha256 observation anchoring and optional local physical-click confirmation gate. "
         + "Never presses Send or approves system sheets.",
       "annotations": annotations(
         title: "Clear UI Blocker", readOnly: false, destructive: true, idempotent: true,
@@ -909,6 +947,10 @@ final class MCPServer {
           "confirm_clear": ["type": "boolean"],
           "clear_draft": ["type": "boolean", "default": true],
           "cancel_queued": ["type": "boolean", "default": false],
+          "expected_draft_sha256": [
+            "type": "string",
+            "description": "Optional NOCA observation anchor (8–64 hex prefix from health_check draft_sha256); aborts if the unsent draft changed.",
+          ],
         ],
         "required": ["confirm_clear"],
       ],

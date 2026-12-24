@@ -39,6 +39,7 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
   private let review = NSMenuItem(
     title: L("审核当前命令…", "Review Command…"), action: #selector(reviewCurrent), keyEquivalent: "")
   private var monitor: Monitor?
+  private var escapeMonitor: GlobalEscapeMonitor?
   private var activePID: pid_t?
   private var connection = UUID()
   private var rules: ApprovalRules?
@@ -137,6 +138,23 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     worker.onRequestAXReconnect = { [weak self] in
       self?.connect(force: true)
     }
+    let escMon = GlobalEscapeMonitor(
+      isEnabled: {
+        (try? Preferences.load().doubleEscKillSwitch) ?? Preferences.defaultDoubleEscKillSwitch
+      },
+      onTrigger: { [weak self] in
+        DispatchQueue.main.async {
+          self?.refreshIcon()
+          self?.showToast(
+            title: L("双击 Esc 急停已触发", "Double-Esc Emergency Stop Triggered"),
+            subtitle: L("已暂停派单并中止当前 AX 等待，点菜单栏「恢复派单」继续。", "Dispatch paused and active AX wait aborted. Resume from menu bar."),
+            succeeded: false
+          )
+        }
+      }
+    )
+    escMon.start()
+    escapeMonitor = escMon
     worker.start()
     if Array(CommandLine.arguments.dropFirst()) == ["--settings"] {
       openSettings()
@@ -160,6 +178,7 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     unreadableNoticeWork?.cancel()
     stabilityCheckWork?.cancel()
     reconnectWork?.cancel()
+    escapeMonitor?.stop()
     monitor?.stopObserving()
   }
 
@@ -211,6 +230,7 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
       cancelJev()
       rules = current
     }
+    monitor?.readScriptsEnabled = (rules?.markedScriptsEnabled == true)
   }
 
   private func refreshApprovalStatus() {
@@ -309,7 +329,11 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     let currentConnection = connection
-    let newMonitor = Monitor(pid: pid, autoAllowReadOnly: false) { [weak self] count, reviews in
+    let newMonitor = Monitor(
+      pid: pid,
+      autoAllowReadOnly: false,
+      readScriptsEnabled: rules?.markedScriptsEnabled == true
+    ) { [weak self] count, reviews in
       guard let self, self.connection == currentConnection else { return }
       self.updatePending(count: count, reviews: reviews)
     }
@@ -442,6 +466,7 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
       let url = WorkerPaths.paused
       if FileManager.default.fileExists(atPath: url.path) {
         try FileManager.default.removeItem(at: url)
+        EmergencyStop.shared.clear()
       } else {
         try Data().write(to: url, options: .atomic)
       }

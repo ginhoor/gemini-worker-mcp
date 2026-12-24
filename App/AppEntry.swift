@@ -28,18 +28,18 @@ public func runGeminiWorkerMain() -> Never {
                                                    Optional opt-in hardened remote HTTP MCP (off by default)
         GeminiWorker health                        Check worker health, queue and usage
         GeminiWorker doctor [--ax]                 Run diagnostics (optional redacted AX tree)
-        GeminiWorker submit [--mode chat|task] [--model ...] [--project DIR] [--attach FILE]... [--prompt TEXT]
-        GeminiWorker image [--aspect-ratio 1:1] [--provider auto|flow|gemini] [--output-dir DIR] [--attach FILE]... [--prompt TEXT]
-        GeminiWorker video [--duration 10|15] [--aspect-ratio 16:9|9:16] [--format video|gif] [--provider auto|flow|gemini] [--output-dir DIR] [--attach FILE]... [--prompt TEXT]
-        GeminiWorker followup <job_id> [--attach FILE]... [--prompt TEXT]
-        GeminiWorker answer <job_id> (--choice <1..N> | --text TEXT | --dismiss)
+        GeminiWorker submit [--mode chat|task] [--model ...] [--project DIR] [--dry-run] [--attach FILE]... [--prompt TEXT]
+        GeminiWorker image [--aspect-ratio 1:1] [--provider auto|flow|gemini] [--dry-run] [--output-dir DIR] [--attach FILE]... [--prompt TEXT]
+        GeminiWorker video [--duration 10|15] [--aspect-ratio 16:9|9:16] [--format video|gif] [--provider auto|flow|gemini] [--dry-run] [--output-dir DIR] [--attach FILE]... [--prompt TEXT]
+        GeminiWorker followup <job_id> [--dry-run] [--attach FILE]... [--prompt TEXT]
+        GeminiWorker answer <job_id> (--choice <1..N> | --text TEXT | --dismiss) [--expected-question-sha256 HASH]
         GeminiWorker status <job_id>
         GeminiWorker result <job_id> [--wait N] [--schema PATH|JSON]
         GeminiWorker validate-schema --schema PATH|JSON [--input PATH]
         GeminiWorker watch [job_ids...] [--all-active] [--poll SEC] [--max-wait SEC] [--idle-alert SEC]
         GeminiWorker recover <job_id> [--current-only]
         GeminiWorker cancel <job_id> [--force]
-        GeminiWorker clear-blocker --confirm [--keep-draft] [--cancel-queued]
+        GeminiWorker clear-blocker --confirm [--keep-draft] [--cancel-queued] [--expected-draft-sha256 HASH]
         GeminiWorker usage [--refresh]
         GeminiWorker check-update [--cached]       Check GitHub Releases for newer versions (read-only)
         GeminiWorker history [--limit N] [--state STATE] [--stats]

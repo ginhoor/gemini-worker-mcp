@@ -764,12 +764,19 @@ struct Prompt {
         if isMCPConnectSheet {
             current = Prompt(mcpConnectSheet: card)
         } else {
+            // Observation Anchoring: reject inline approval if a modal AXSheet appeared on the window.
+            if let win = asAXElement(axValue(card, kAXWindowAttribute)),
+               Node(win).children.contains(where: { Node($0).role == kAXSheetRole })
+            {
+                return nil
+            }
             let children = Node(card).children.map(Node.init)
             current = Prompt(card: card, children: children)
         }
         guard let current,
               current.kind == kind,
               CFEqual(current.allow, allow),
+              (axValue(current.allow, kAXEnabledAttribute) as? Bool) != false,
               let currentText = current.reviewText,
               text.utf8.elementsEqual(currentText.utf8) else { return nil }
         return current
@@ -1144,10 +1151,19 @@ final class Monitor {
     private var sweepRequested = false
     private var sidebarQueue = SidebarQueue()
     private(set) var registeredAppNotificationCount = 0
+    /// Only scan replies for `# gemini-worker:run` marked local scripts when explicitly enabled in ApprovalRules,
+    /// avoiding unnecessary background clipboard touches on ordinary replies mentioning that marker.
+    var readScriptsEnabled: Bool = false
 
-    init(pid: pid_t, autoAllowReadOnly: Bool, onPrompts: ((Int, [CommandReview]) -> Void)? = nil) {
+    init(
+        pid: pid_t,
+        autoAllowReadOnly: Bool,
+        readScriptsEnabled: Bool = false,
+        onPrompts: ((Int, [CommandReview]) -> Void)? = nil
+    ) {
         self.application = AXUIElementCreateApplication(pid)
         self.autoAllowReadOnly = autoAllowReadOnly
+        self.readScriptsEnabled = readScriptsEnabled
         self.onPrompts = onPrompts
         AXUIElementSetMessagingTimeout(application, 0.5)
     }
@@ -1429,7 +1445,8 @@ final class Monitor {
             let root = Node(window)
             if let conversation = findConversation(in: root) {
                 containers.append(window)
-                let found = findRecentItems(in: conversation, watching: &containers)
+                let found = findRecentItems(
+                    in: conversation, watching: &containers, readScripts: readScriptsEnabled)
                 if let prompt = found.prompt {
                     prompts.append(prompt)
                 }

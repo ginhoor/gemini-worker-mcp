@@ -55,8 +55,12 @@ var now: Double { ProcessInfo.processInfo.systemUptime }
 @discardableResult func until<T>(_ timeout: Double, _ msg: String, _ body: () throws -> T?) throws
   -> T
 {
+  let startEpoch = EmergencyStop.shared.epoch
   let end = now + timeout
   repeat {
+    if EmergencyStop.shared.isTripped(since: startEpoch) {
+      throw Problem("emergency_stop_triggered")
+    }
     if let v = try body() { return v }
     nap(0.13)
   } while now < end
@@ -2736,6 +2740,7 @@ func answerInteractiveQuestionCard(
   choice: Int? = nil,
   text: String? = nil,
   dismiss: Bool = false,
+  expectedQuestionHash: String? = nil,
   managedRunningConversations: Set<String> = []
 ) throws -> AnswerQuestionReport {
   let trimmedText = text?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2755,6 +2760,9 @@ func answerInteractiveQuestionCard(
     throw Problem("no_pending_question_card")
   }
   let originalQuestion = card.match.question
+  try require(
+    ObservationAnchor.matches(expected: expectedQuestionHash, actualText: originalQuestion),
+    "question_anchor_mismatch")
   var selectedChoiceText: String? = nil
   let actionName: String
 
@@ -2772,32 +2780,28 @@ func answerInteractiveQuestionCard(
     selectedChoiceText = opt.text
     opt.element.press(1.2)
     nap(0.25)
-    // If clicking the option did not auto-submit, press the enabled Submit button.
-    let refreshedPane = (try? Screen(app))?.pane ?? live.pane
-    if let afterClick = findInteractiveQuestionCard(in: refreshedPane),
+    // If clicking the option did not auto-submit, press the enabled Submit button with Observation Anchoring.
+    if let refreshedScreen = try? Screen(app), refreshedScreen.current == cid,
+      let afterClick = findInteractiveQuestionCard(in: refreshedScreen.pane),
       afterClick.match.question == originalQuestion
     {
-      let submitBtn: AX = try until(2.5, "question_submit_not_enabled") {
-        let pane = (try? Screen(app))?.pane ?? live.pane
-        guard let cur = findInteractiveQuestionCard(in: pane) else {
-          return afterClick.submitButton
+      let _: Bool = try until(2.5, "question_submit_not_enabled") {
+        guard let curScreen = try? Screen(app), curScreen.current == cid else { return nil }
+        guard let cur = findInteractiveQuestionCard(in: curScreen.pane) else {
+          return true
         }
         if cur.match.question != originalQuestion {
-          return cur.submitButton
+          return true
         }
-        if (ax(cur.submitButton, kAXEnabledAttribute) as? Bool) == true {
-          return cur.submitButton
-        }
-        return nil
+        return (ax(cur.submitButton, kAXEnabledAttribute) as? Bool) == true ? true : nil
       }
-      // Re-check card is still the same question before pressing Submit.
-      let preSubmitPane = (try? Screen(app))?.pane ?? live.pane
-      if let stillOpen = findInteractiveQuestionCard(in: preSubmitPane),
-        stillOpen.match.question == originalQuestion
+      // Strict Observation Anchor before pressing Submit: NEVER press if conversation or question drifted.
+      if let preSubmitScreen = try? Screen(app), preSubmitScreen.current == cid,
+        let stillOpen = findInteractiveQuestionCard(in: preSubmitScreen.pane),
+        stillOpen.match.question == originalQuestion,
+        (ax(stillOpen.submitButton, kAXEnabledAttribute) as? Bool) == true
       {
         stillOpen.submitButton.press(1.5)
-      } else if (ax(submitBtn, kAXEnabledAttribute) as? Bool) == true {
-        submitBtn.press(1.5)
       }
     }
   } else if let answerText = trimmedText, !answerText.isEmpty {
@@ -2811,8 +2815,10 @@ func answerInteractiveQuestionCard(
       trigger.press(1.2)
       nap(0.2)
       inputEl = try until(2.5, "question_custom_input_not_found") {
-        let pane = (try? Screen(app))?.pane ?? live.pane
-        guard let cur = findInteractiveQuestionCard(in: pane) else { return nil }
+        guard let curScreen = try? Screen(app), curScreen.current == cid,
+          let cur = findInteractiveQuestionCard(in: curScreen.pane),
+          cur.match.question == originalQuestion
+        else { return nil }
         return findTextInputInQuestionCard(cur.root)
       }
     } else {
@@ -2833,9 +2839,18 @@ func answerInteractiveQuestionCard(
     try require(wrote && field.text == answerText, "question_input_failed")
     nap(0.15)
     let submitBtn: AX = try until(2.5, "question_submit_not_enabled") {
-      let pane = (try? Screen(app))?.pane ?? live.pane
-      guard let cur = findInteractiveQuestionCard(in: pane) else { return nil }
+      guard let curScreen = try? Screen(app), curScreen.current == cid,
+        let cur = findInteractiveQuestionCard(in: curScreen.pane),
+        cur.match.question == originalQuestion
+      else { return nil }
       return (ax(cur.submitButton, kAXEnabledAttribute) as? Bool) == true ? cur.submitButton : nil
+    }
+    // Strict Observation Anchor before Submit: re-verify conversation and question identity.
+    guard let preScreen = try? Screen(app), preScreen.current == cid,
+      let preCard = findInteractiveQuestionCard(in: preScreen.pane),
+      preCard.match.question == originalQuestion
+    else {
+      throw Problem("observation_anchor_mismatch")
     }
     submitBtn.press(1.5)
   } else {
@@ -3410,7 +3425,12 @@ struct ClearReport: Encodable {
 }
 
 // Clear only user-authorized unsent composer state; never press send or auto-approve system sheets.
-func clearComposer(_ app: AX) throws -> ClearReport {
+func clearComposer(
+  _ app: AX,
+  expectedDraftHash: String? = nil,
+  requirePhysicalConfirm: Bool = false,
+  recentWorkerPrompts: [String] = []
+) throws -> ClearReport {
   var report = ClearReport()
   let windows = geminiMainWindows(app)
   try require(windows.count == 1, "need_one_gemini_window")
@@ -3455,8 +3475,35 @@ func clearComposer(_ app: AX) throws -> ClearReport {
   if let activeBox = s.box {
     let existingText = ax(activeBox, "AXValue") as? String ?? ""
     if !existingText.isEmpty {
+      // NOCA Observation Anchoring: if caller supplied expected_draft_sha256, refuse if draft changed.
       try require(
-        AXUIElementSetAttributeValue(activeBox, "AXValue" as CFString, "" as CFString) == .success,
+        ObservationAnchor.matches(expected: expectedDraftHash, actualText: existingText),
+        "draft_anchor_mismatch")
+      let isReturnedWorkerDraft = recentWorkerPrompts.contains {
+        shouldAutoClearReturnedDraft(composerText: existingText, jobPrompt: $0)
+      }
+      // DeskDive Physical Confirm Gate (opt-in setting): require hardware mouse click before deleting genuine user draft.
+      if requirePhysicalConfirm && !isReturnedWorkerDraft {
+        let confirmed = PhysicalConfirmGate.requestConfirmation(
+          title: L("确认清空 Gemini 未发送草稿？", "Confirm clearing unsent Gemini draft?"),
+          detail: L(
+            "远程或 MCP 请求正在尝试清空当前输入框中的真实草稿（长度 \(existingText.count) 字符，摘要 \(ObservationAnchor.shortHash(existingText))）。此弹窗无法被 MCP 或辅助功能绕过。",
+            "An MCP or CLI request wants to clear an unsent user draft (\(existingText.count) chars, hash \(ObservationAnchor.shortHash(existingText))). Neither MCP nor Accessibility can bypass this gate."
+          ),
+          confirmLabel: L("物理点击确认清空", "Physically Click to Clear"),
+          timeoutSeconds: 30
+        )
+        try require(confirmed, "physical_confirmation_denied")
+        // Re-anchor after waiting for physical confirmation to ensure draft didn't change while modal was open.
+        s = try Screen(app)
+        let refreshedText = s.boxText
+        try require(
+          ObservationAnchor.shortHash(refreshedText) == ObservationAnchor.shortHash(existingText),
+          "draft_anchor_mismatch")
+      }
+      guard let clearTarget = s.box else { throw Problem("draft_clear_failed") }
+      try require(
+        AXUIElementSetAttributeValue(clearTarget, "AXValue" as CFString, "" as CFString) == .success,
         "draft_clear_failed")
       nap(0.2)
       let _: Bool = try until(3, "draft_clear_failed") {
