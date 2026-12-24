@@ -17,9 +17,9 @@
 | --- | --- |
 | 连接官方 Gemini 客户端 | 通过 macOS Accessibility API 驱动官方 Gemini 桌面客户端，默认使用本地 stdio MCP，不开放网络端口。 |
 | Chat / Task / 追问 | 从 Codex、Antigravity、Claude Code、Cursor、Windsurf、Zed、OpenCode、DSH 等客户端派发 Chat 或 Task，回收 Markdown 结果并支持同一会话追问。 |
-| 图片与视频生成（Flow 优先 + Omni 回退） | 通过 `generate_image` 生图、通过 `generate_video` 生视频（10s/15s、16:9/9:16、MP4/GIF、最多 5 张参考图）；检测到本机 Google Flow MCP 时优先消耗 Flow 点数并行出片，失败自动无感回退至 Gemini App 额度，并自动回收本地 MP4/PNG 与零 FFmpeg 2×2 预览拼图。 |
+| 图片与视频生成（Flow 优先 + Omni 回退） | 通过 `generate_image` 生图、通过 `generate_video` 生视频（10s/15s、16:9/9:16、MP4/GIF、最多 5 张参考图）；搭配我们的开源配套项目 [**`google-flow-mcp`**](https://github.com/ginhoor/google-flow-mcp) 时优先消耗 Google Flow 月度点数并行出片，失败自动无感回退至 Gemini App 额度，并自动回收本地 MP4/PNG 与零 FFmpeg 2×2 预览拼图。 |
 | 并发队列与分级自愈 | 支持多会话并发、项目目录冲突保护、SQLite WAL 队列、独立双通道看门狗与 L1–L4 分级自愈熔断，以及零 Token 的 `watch` 事件守望。 |
-| CLI、菜单栏 App 与可选远程模式 | 提供原生菜单栏设置、CLI、11 个 MCP 工具和可选的 Tailscale 加固 HTTP MCP。 |
+| CLI、菜单栏 App 与可选远程模式 | 提供原生菜单栏设置、CLI、12 个 MCP 工具和可选的 Tailscale 加固 HTTP MCP。 |
 
 ![Gemini Worker MCP 架构与核心流程总览](docs/images/architecture.png)
 
@@ -303,13 +303,14 @@ bash scripts/install-app.sh
 
 ## CLI 与 MCP 工具一览
 
-### MCP 工具（11 个，含 MCP Tool Annotations）
+### MCP 工具（12 个，含 MCP Tool Annotations）
 
 | 工具 | 作用 |
 | --- | --- |
-| `health_check` | 查看 Worker 状态、运行/排队数、并发上限、队列预览（含 `wait_reason` / `idle_s`）与最近额度摘要 |
+| `health_check` | 查看 Worker 状态、运行/排队数、并发上限、队列预览（含 `wait_reason` / `idle_s`）、`self_heal` 自愈状态、`google_flow` 探测状态与最近额度摘要 |
 | `submit` | 提交 `chat` 或 `task` 任务，支持 `model`（含 `custom_models`）、`thinking`、`project`、`timeout`（无进展超时，默认 600s）、`request_id` 去重 |
-| `generate_image` | 在 Chat 中发起生图任务，返回 `job_id`。可指定宽高比提示和本机 PNG 导出目录 |
+| `generate_image` | 生图任务，返回 `job_id`；支持 `aspect_ratio`、最多 5 张参考图、`output_dir` 导出与 `provider`（`auto` 优先走 Google Flow，失败自动回退 Gemini App） |
+| `generate_video` | 生视频/GIF 任务（`duration` 10s/15s、`16:9`/`9:16`、`video`/`gif`、最多 5 张参考图、`output_dir` 导出与 2×2 关键帧预览）；默认 `provider="auto"` 优先走 Google Flow，失败自动回退 Gemini App 原生 Omni 视频工具 |
 | `followup` | 在已完成任务的同一 Gemini 会话内继续追问，继承原模型与目录上下文，返回新 `job_id` |
 | `status` | 轻量查询任务状态，不拉取正文；运行中返回 `idle_s`，排队中返回 `wait_reason` / `blocked_by_job_id` |
 | `result_by_id` | 回收结果（可等待 `0`–`45` 秒，支持 `notifications/cancelled` 立即取消）；遇到 UI 阻塞 2 秒内快速短路返回 `blocked_reason` |
@@ -348,6 +349,8 @@ WORKER="/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker"
 "$WORKER" doctor [--ax]                         # 一键输出脱敏环境、权限、SQLite 与 AX 诊断报告
 "$WORKER" submit --mode chat --model carbon --thinking high --prompt '比较两种调度策略的优缺点'
 "$WORKER" submit --mode task --model carbon --project "$PWD" --prompt '只读分析目录结构，不修改文件'
+"$WORKER" image --aspect-ratio 1:1 --provider auto --prompt '一座纸雕灯塔，晨雾，暖色灯光'
+"$WORKER" video --duration 10 --aspect-ratio 9:16 --provider auto --prompt '晨光微风吹过海面的柔和镜头'
 "$WORKER" status <JOB_ID>
 "$WORKER" result <JOB_ID> --wait 30
 "$WORKER" watch <JOB_ID_1> [JOB_ID_2 ...]       # 零 Token 本地事件守望，任一完成或阻塞立即输出 JSON 退出
@@ -401,6 +404,19 @@ agy plugin validate --strict extensions/antigravity
 - **外部输出视为不可信文本**：Gemini 返回的 `answer` 不应直接当作特权命令执行，仍应由主 Agent 或人工审阅验收。
 - **仅操作官方桌面端界面**：本项目不逆向私有 API、不保存或转发账号凭据；但仍请遵守 Google / Gemini 的服务条款，合理控制并发与使用频率。
 - **不自动越权**：`clear_blocker` 强制要求显式确认且绝不点击发送或系统权限弹窗；审批模块默认保守，所有自动放行规则由用户在本地设置中显式开启。
+
+---
+
+## 配套开源项目 / Companion MCP Plugin
+
+如果你订阅了 Google AI Ultra / Pro 并有每月自带的 **Google Flow 点数**，可以同时安装我们的配套开源 MCP 插件：
+
+- **[`ginhoor/google-flow-mcp`](https://github.com/ginhoor/google-flow-mcp)** — 零依赖的 **Google Flow（`flow.google.com`）** 本机 MCP 服务与隔离 Chrome `--app` 后台工作器（支持 Omni 1.2 Flash / Veo 3.1 Lite 生视频、Nano Banana 3 生图、首尾帧动画 `/animate` 与 720p/1080p/4K/8K 高清导出，绝不干扰日常 Chrome）。
+- **与 `Gemini Worker`（v3.9.0+）自动联邦联动**：
+  - 安装 `google-flow-mcp` 后无需繁琐配置，`Gemini Worker` 会自动探测本机 `google-flow-mcp`（支持 `~/.local/bin/google-flow-mcp`、`PATH` 或已有 MCP 配置）。
+  - 调用 `generate_image` / `generate_video` 时（默认 `provider="auto"`），**优先通过 Google Flow 独立后台并行出片**，消耗 Flow 月度点数而不占用 Gemini App 的 5 小时/每周额度与 15 并发上限。
+  - 若 Flow 未安装、未登录/人机校验阻塞、点数耗尽、触发 `max_credits` 安全门禁或生成失败，**自动单次回退至 Gemini App 额度**完成（绝不重复扣点重试）。
+  - 可在菜单栏 **设置…** 中随时开关此优先路由、调整默认分辨率（`720p`/`360p`）与单次扣点上限，或在调用时显式传 `provider="flow"` / `"gemini"`。
 
 ---
 
