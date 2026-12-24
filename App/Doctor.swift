@@ -25,7 +25,7 @@ enum WorkerDoctor {
     return "signed"
   }
 
-  private static func redactedAXNodeSummary(_ element: AX, depth: Int, maxDepth: Int, budget: inout Int)
+  static func redactedAXNodeSummary(_ element: AX, depth: Int, maxDepth: Int, budget: inout Int)
     -> [String: Any]
   {
     budget -= 1
@@ -232,6 +232,29 @@ enum WorkerDoctor {
       addCheck("client_connect", "warn", notes.joined(separator: "; "))
     }
 
+    let readySnap = client.runnerSnapshot()
+    let selfHealInfo = readySnap?["self_heal"] as? [String: Any]
+    let incidentURL = client.dataDir.appendingPathComponent("self-heal-incident.json")
+    let hasIncidentFile = fm.fileExists(atPath: incidentURL.path)
+    if let sh = selfHealInfo {
+      let circuitOpen = (sh["circuit_open"] as? Bool) == true
+      let livenessStalled = (sh["liveness_stalled_s"] as? Int ?? 0) > 0
+      let shStatus = sh["status"] as? String ?? "healthy"
+      if circuitOpen || livenessStalled {
+        let reason =
+          (sh["circuit_reason"] as? String)
+          ?? (livenessStalled ? "serial_queue_stalled(\(sh["liveness_stalled_s"] ?? 0)s)" : shStatus)
+        addCheck("self_heal", "warn", "status=\(shStatus), reason=\(reason)")
+      } else {
+        addCheck(
+          "self_heal", "ok",
+          "status=\(shStatus), l3_restarts_1h=\(sh["l3_restarts_1h"] ?? 0)/\(sh["l3_max_restarts_1h"] ?? 2)"
+        )
+      }
+    } else if hasIncidentFile {
+      addCheck("self_heal", "warn", "incident_file=\(incidentURL.path)")
+    }
+
     addCheck(
       "gemini_hygiene",
       "info",
@@ -265,10 +288,12 @@ enum WorkerDoctor {
       "queue_db": queueInfo,
       "gemini_app": geminiInfo,
       "cli_symlink": cliInfo,
+      "self_heal": selfHealInfo ?? NSNull(),
+      "self_heal_incident_file": hasIncidentFile ? incidentURL.path : NSNull(),
       "update": cachedUpdate ?? NSNull(),
       "checks": checks,
     ]
-    if let ready = client.runnerSnapshot(),
+    if let ready = readySnap,
       let drift = UpdateChecker.detectLocalVersionDrift(
         clientVersion: client.clientVersion,
         daemonVersion: ready["version"] as? String,

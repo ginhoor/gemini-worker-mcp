@@ -3313,4 +3313,299 @@ final class GeminiWorkerTests: XCTestCase {
     XCTAssertEqual(escalated["client_action"] as? String, "ask_user_before_clear_blocker")
     XCTAssertNotNil(escalated["composer_wait_elapsed_s"] as? Int)
   }
+
+  func testQueueSelfCheckAnomaliesAndTieredSelfHealingSupervisor() throws {
+    // 1. Invariant audit: phantom busy_or_draft with empty composer and no attachments/stop button.
+    let phantom = QueueAuditInput(
+      state: "busy_or_draft",
+      paused: false,
+      activeCount: 0,
+      queuedCount: 2,
+      allActiveAwaitingUser: false,
+      hasGenuineUserDraft: false,
+      userInteracting: false,
+      boxEmpty: true,
+      hasAttachment: false,
+      hasStopButton: false,
+      modelName: "carbon",
+      maxActivePollStarvationSeconds: 0,
+      maxActiveOverdueStallSeconds: 0,
+      pollIntervalSeconds: 5,
+      secondsSinceQueueProgress: 10,
+      secondsInUnexpectedUIState: 0
+    )
+    XCTAssertEqual(detectQueueAnomalies(phantom), [.phantomComposerBlocker])
+
+    // 2. Safety boundary: genuine non-empty user draft must NEVER trigger phantom/stall anomalies.
+    let realDraft = QueueAuditInput(
+      state: "draft_present",
+      paused: false,
+      activeCount: 0,
+      queuedCount: 3,
+      allActiveAwaitingUser: false,
+      hasGenuineUserDraft: true,
+      userInteracting: false,
+      boxEmpty: false,
+      hasAttachment: false,
+      hasStopButton: false,
+      modelName: "carbon",
+      maxActivePollStarvationSeconds: 0,
+      maxActiveOverdueStallSeconds: 0,
+      pollIntervalSeconds: 5,
+      secondsSinceQueueProgress: 600,
+      secondsInUnexpectedUIState: 120
+    )
+    XCTAssertTrue(detectQueueAnomalies(realDraft).isEmpty)
+
+    // 3. Active jobs solely awaiting user question should NOT falsely trigger queueProgressStalled.
+    let awaitingOnly = QueueAuditInput(
+      state: "busy",
+      paused: false,
+      activeCount: 1,
+      queuedCount: 0,
+      allActiveAwaitingUser: true,
+      hasGenuineUserDraft: false,
+      userInteracting: false,
+      boxEmpty: true,
+      hasAttachment: false,
+      hasStopButton: false,
+      modelName: "carbon",
+      maxActivePollStarvationSeconds: 15,
+      maxActiveOverdueStallSeconds: 0,
+      pollIntervalSeconds: 5,
+      secondsSinceQueueProgress: 400,
+      secondsInUnexpectedUIState: 0
+    )
+    XCTAssertTrue(detectQueueAnomalies(awaitingOnly).isEmpty)
+
+    // 4. Starved running jobs & unknown model drift are detected immediately.
+    let starvedAndDrifted = QueueAuditInput(
+      state: "busy",
+      paused: false,
+      activeCount: 4,
+      queuedCount: 1,
+      allActiveAwaitingUser: false,
+      hasGenuineUserDraft: false,
+      userInteracting: false,
+      boxEmpty: true,
+      hasAttachment: false,
+      hasStopButton: false,
+      modelName: "unknown",
+      maxActivePollStarvationSeconds: 120,
+      maxActiveOverdueStallSeconds: 200,
+      pollIntervalSeconds: 10,
+      secondsSinceQueueProgress: 240,
+      secondsInUnexpectedUIState: 45
+    )
+    let detected = Set(detectQueueAnomalies(starvedAndDrifted))
+    XCTAssertTrue(detected.contains(.activeJobStarvation))
+    XCTAssertTrue(detected.contains(.unexpectedUIState))
+    XCTAssertTrue(detected.contains(.queueProgressStalled))
+
+    // 5. Tiered SelfHealSupervisor escalation: L1(x2) -> L2(x2) -> L3(#1) -> L1/L2 -> L3(#2) -> L4 circuit open.
+    let sup = SelfHealSupervisor()
+    var t: Double = 10_000
+
+    // Active starvation jumps directly to L2 reconcile.
+    if case .runL2ReconcileAndReconnect = sup.evaluate(
+      anomalies: [.activeJobStarvation], now: t,
+      allowControlledRestart: true, canSafelyRestartGemini: true,
+      hasGenuineUserDraft: false, userInteracting: false
+    ) {
+      sup.recordAttempt(level: .l2ReconcileAndReconnect, now: t, succeeded: true)
+    } else {
+      XCTFail("Expected activeJobStarvation to prioritize L2 reconcile")
+    }
+    sup.recordForwardProgress(now: t + 1)
+    XCTAssertEqual(sup.l2Attempts, 0)
+
+    // Phantom blocker escalates cleanly L1 -> L1 -> L2 -> L2 -> L3 (#1).
+    t += 100
+    for expectedAttempt in 1...2 {
+      if case .runL1NonDestructiveUI = sup.evaluate(
+        anomalies: [.phantomComposerBlocker], now: t,
+        allowControlledRestart: true, canSafelyRestartGemini: true,
+        hasGenuineUserDraft: false, userInteracting: false
+      ) {
+        sup.recordAttempt(level: .l1NonDestructiveUI, now: t, succeeded: false)
+        XCTAssertEqual(sup.l1Attempts, expectedAttempt)
+      } else {
+        XCTFail("Expected L1 attempt \(expectedAttempt)")
+      }
+      // Cooldown prevents tight retry loop.
+      if case .cooldownWait(let nextLvl, _) = sup.evaluate(
+        anomalies: [.phantomComposerBlocker], now: t + 5,
+        allowControlledRestart: true, canSafelyRestartGemini: true,
+        hasGenuineUserDraft: false, userInteracting: false
+      ), expectedAttempt == 1 {
+        XCTAssertEqual(nextLvl, .l1NonDestructiveUI)
+      }
+      t += 25
+    }
+    for expectedAttempt in 1...2 {
+      if case .runL2ReconcileAndReconnect = sup.evaluate(
+        anomalies: [.phantomComposerBlocker], now: t,
+        allowControlledRestart: true, canSafelyRestartGemini: true,
+        hasGenuineUserDraft: false, userInteracting: false
+      ) {
+        sup.recordAttempt(level: .l2ReconcileAndReconnect, now: t, succeeded: false)
+        XCTAssertEqual(sup.l2Attempts, expectedAttempt)
+      } else {
+        XCTFail("Expected L2 attempt \(expectedAttempt)")
+      }
+      t += 65
+    }
+    // L3 restart #1 allowed.
+    if case .runL3ControlledRestart = sup.evaluate(
+      anomalies: [.phantomComposerBlocker], now: t,
+      allowControlledRestart: true, canSafelyRestartGemini: true,
+      hasGenuineUserDraft: false, userInteracting: false
+    ) {
+      sup.recordAttempt(level: .l3ControlledRestart, now: t, succeeded: true)
+      XCTAssertEqual(sup.l3RestartTimestamps.count, 1)
+      XCTAssertEqual(sup.l1Attempts, 0)
+      XCTAssertEqual(sup.l2Attempts, 0)
+    } else {
+      XCTFail("Expected L3 controlled restart #1")
+    }
+
+    // Exhaust L1/L2 again within 30-min L3 cooldown -> cooldownWait for L3.
+    t += 100
+    sup.recordAttempt(level: .l1NonDestructiveUI, now: t, succeeded: false)
+    sup.recordAttempt(level: .l1NonDestructiveUI, now: t + 25, succeeded: false)
+    sup.recordAttempt(level: .l2ReconcileAndReconnect, now: t + 90, succeeded: false)
+    sup.recordAttempt(level: .l2ReconcileAndReconnect, now: t + 160, succeeded: false)
+    if case .cooldownWait(let nextLvl, let retryAfter) = sup.evaluate(
+      anomalies: [.phantomComposerBlocker], now: t + 165,
+      allowControlledRestart: true, canSafelyRestartGemini: true,
+      hasGenuineUserDraft: false, userInteracting: false
+    ) {
+      XCTAssertEqual(nextLvl, .l3ControlledRestart)
+      XCTAssertGreaterThan(retryAfter, 0)
+    } else {
+      XCTFail("Expected L3 cooldown wait before 30-min window elapses")
+    }
+
+    // Advance past 30-min cooldown (still inside 1-hour window) -> L3 restart #2 allowed.
+    t += 1900
+    if case .runL3ControlledRestart = sup.evaluate(
+      anomalies: [.phantomComposerBlocker], now: t,
+      allowControlledRestart: true, canSafelyRestartGemini: true,
+      hasGenuineUserDraft: false, userInteracting: false
+    ) {
+      sup.recordAttempt(level: .l3ControlledRestart, now: t, succeeded: true)
+      XCTAssertEqual(sup.l3RestartTimestamps.count, 2)
+    } else {
+      XCTFail("Expected L3 controlled restart #2")
+    }
+
+    // Exhaust L1/L2 a third time within 1-hour window -> restart budget exhausted -> L4 circuit breaker trips!
+    t += 200
+    sup.recordAttempt(level: .l1NonDestructiveUI, now: t, succeeded: false)
+    sup.recordAttempt(level: .l1NonDestructiveUI, now: t + 25, succeeded: false)
+    sup.recordAttempt(level: .l2ReconcileAndReconnect, now: t + 90, succeeded: false)
+    sup.recordAttempt(level: .l2ReconcileAndReconnect, now: t + 160, succeeded: false)
+    if case .tripL4CircuitBreaker(let reason) = sup.evaluate(
+      anomalies: [.phantomComposerBlocker], now: t + 165,
+      allowControlledRestart: true, canSafelyRestartGemini: true,
+      hasGenuineUserDraft: false, userInteracting: false
+    ) {
+      XCTAssertTrue(reason.contains("restart_budget_exhausted"))
+      sup.recordAttempt(
+        level: .l4CircuitBroken, now: t + 165, succeeded: false, reason: reason,
+        incidentFile: "/tmp/test-incident.json")
+    } else {
+      XCTFail("Expected L4 circuit breaker when 2/hour restart budget is exhausted")
+    }
+    XCTAssertTrue(sup.circuitOpen)
+    XCTAssertEqual(sup.snapshot(now: t + 165).status, "circuit_open")
+
+    // Genuine forward progress automatically closes the circuit while keeping the 1h restart window intact.
+    sup.recordForwardProgress(now: t + 170)
+    XCTAssertFalse(sup.circuitOpen)
+    XCTAssertEqual(sup.l3RestartTimestamps.count, 2)
+
+    // Genuine user draft strictly blocks L1/L3 even if an anomaly is passed.
+    XCTAssertEqual(
+      sup.evaluate(
+        anomalies: [.unexpectedUIState], now: t + 200,
+        allowControlledRestart: true, canSafelyRestartGemini: true,
+        hasGenuineUserDraft: true, userInteracting: false),
+      .none
+    )
+
+    // 6. Independent SerialQueueWatchdog detects frozen serial queue & resets cleanly on completion.
+    let wd = SerialQueueWatchdog(freezeThresholdSeconds: 45.0, checkIntervalSeconds: 15.0)
+    var freezeAlerts = 0
+    wd.start { _ in freezeAlerts += 1 }
+    defer { wd.stop() }
+    wd.markTickStarted(phase: "inspectTurn", at: 100.0)
+    XCTAssertFalse(wd.check(at: 130.0).stalled)
+    let stalledSnap = wd.check(at: 150.0)
+    XCTAssertTrue(stalledSnap.stalled)
+    XCTAssertEqual(stalledSnap.stalledSeconds, 50)
+    XCTAssertEqual(stalledSnap.phase, "inspectTurn")
+    XCTAssertEqual(stalledSnap.stallCount, 1)
+    XCTAssertEqual(freezeAlerts, 1)
+    // Duplicate alert throttled within 60s.
+    _ = wd.check(at: 170.0)
+    XCTAssertEqual(freezeAlerts, 1)
+    wd.markTickFinished(at: 175.0)
+    let recoveredSnap = wd.snapshot()
+    XCTAssertFalse(recoveredSnap.stalled)
+    XCTAssertEqual(recoveredSnap.stallCount, 1)
+
+    // 7. Redacted incident recorder, Preferences.selfHealAutoRestart backward compat, and health() telemetry.
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let cfg = dir.appendingPathComponent("settings.json")
+    try Data(
+      #"{"chat":{"model":"carbon","thinking":"high"},"task":{"model":"carbon"},"max_running":5,"folders":{}}"#
+        .utf8
+    ).write(to: cfg)
+    var prefs = try Preferences.load(cfg)
+    XCTAssertTrue(prefs.selfHealAutoRestart)
+    let orig = prefs
+    prefs.selfHealAutoRestart = false
+    try prefs.save(orig, file: cfg)
+    let reloaded = try Preferences.load(cfg)
+    XCTAssertFalse(reloaded.selfHealAutoRestart)
+
+    let incidentURL = dir.appendingPathComponent("self-heal-incident.json")
+    let savedPath = SelfHealIncidentRecorder.writeIncident(
+      to: incidentURL,
+      reason: "l3_disabled: phantom_composer_blocker",
+      workerState: "busy_or_draft",
+      runningCount: 1,
+      queuedCount: 2,
+      anomalies: ["phantom_composer_blocker"],
+      selfHeal: ["status": "circuit_open", "circuit_open": true],
+      liveness: recoveredSnap,
+      appAX: nil
+    )
+    XCTAssertEqual(savedPath, incidentURL.path)
+    let readBack = try XCTUnwrap(SelfHealIncidentRecorder.readIncident(from: incidentURL))
+    XCTAssertEqual(readBack["reason"] as? String, "l3_disabled: phantom_composer_blocker")
+    XCTAssertEqual(readBack["running"] as? Int, 1)
+
+    let client = WorkerClient(dataDir: dir, configURL: cfg, allowLaunch: false)
+    let db = try QueueStore(at: dir.appendingPathComponent("queue.sqlite"))
+    let sub = try client.enqueue(
+      request: try client.plan(prompt: "Check health incident telemetry", mode: "chat"),
+      requestID: "self-heal-health-test"
+    )
+    let jid = try XCTUnwrap(sub["job_id"] as? String)
+    try db.exec("UPDATE jobs SET state='running' WHERE id=?", [.text(jid)])
+    try Data(
+      #"{"state":"busy_or_draft","running":1,"queued":0,"self_heal":{"status":"circuit_open","circuit_open":true,"circuit_reason":"l3_disabled: phantom_composer_blocker"}}"#
+        .utf8
+    ).write(to: dir.appendingPathComponent("ready.json"))
+    let health = try client.health()
+    XCTAssertEqual(health["self_heal_auto_restart"] as? Bool, false)
+    let incidentSummary = try XCTUnwrap(health["self_heal_incident"] as? [String: Any])
+    XCTAssertEqual(incidentSummary["reason"] as? String, "l3_disabled: phantom_composer_blocker")
+
+    SelfHealIncidentRecorder.clearIncident(at: incidentURL)
+    XCTAssertNil(SelfHealIncidentRecorder.readIncident(from: incidentURL))
+  }
 }

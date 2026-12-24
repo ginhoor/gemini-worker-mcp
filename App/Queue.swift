@@ -39,6 +39,7 @@ struct WorkerPaths {
   static var ready: URL { data.appendingPathComponent("ready.json") }
   static var usage: URL { data.appendingPathComponent("usage.json") }
   static var update: URL { data.appendingPathComponent("update.json") }
+  static var selfHealIncident: URL { data.appendingPathComponent("self-heal-incident.json") }
   static func cancel(_ id: String) -> URL { data.appendingPathComponent(id + ".cancel") }
 
   static let defaultInstalledAppPath = "/Applications/Gemini Worker.app"
@@ -85,6 +86,7 @@ struct WorkerPaths {
       "task": ["model": "carbon", "fixed_home": true, "folder": NSNull()],
       "max_running": Preferences.defaultMaxRunning,
       "auto_restart_gemini_mb": Preferences.defaultAutoRestartGeminiMB,
+      "self_heal_auto_restart": Preferences.defaultSelfHealAutoRestart,
       "retention_days": Preferences.defaultRetentionDays,
       "retention_max_jobs": Preferences.defaultRetentionMaxJobs,
       "queue_expire_seconds": Preferences.defaultQueueExpireSeconds,
@@ -402,8 +404,15 @@ final class DesktopQueue {
   private var latestUsage: UsageSnapshot?
   private var snapshot = WorkerStatus()
   private var lastStatus = [String: Any]()
+  private let selfHeal = SelfHealSupervisor()
+  private let livenessWatchdog = SerialQueueWatchdog()
+  private var daemonStartedAt = now
+  private var lastQueueProgressAt = now
+  private var unexpectedUIStateSince: Double?
+  private var lastSelfHealCooldownLogAt = -1e9
   var onStatus: ((WorkerStatus) -> Void)?
   var onUsage: ((UsageSnapshot) -> Void)?
+  var onRequestAXReconnect: (() -> Void)?
 
   static let activeUsageInterval: Double = 60
   static let idleUsageInterval: Double = 1800
@@ -412,7 +421,30 @@ final class DesktopQueue {
   static let maxTaskLimitRequeues: Int = 5
   static let taskLimitCooldownSeconds: Double = 25.0
 
+  deinit {
+    timer?.cancel()
+    livenessWatchdog.stop()
+  }
+
   func start() {
+    daemonStartedAt = now
+    lastQueueProgressAt = now
+    livenessWatchdog.start { [weak self] snap in
+      guard let self else { return }
+      log(
+        "Watchdog 告警：串行调度队列在阶段 \(snap.phase) 已连续阻塞 \(snap.stalledSeconds)s（累计 \(snap.stallCount) 次），已写入脱敏诊断快照。"
+      )
+      _ = SelfHealIncidentRecorder.writeIncident(
+        reason: "serial_queue_frozen(\(snap.phase), \(snap.stalledSeconds)s)",
+        workerState: "serial_queue_frozen",
+        runningCount: self.snapshot.running,
+        queuedCount: self.snapshot.waiting,
+        anomalies: [QueueInvariantAnomaly.serialQueueFrozen.rawValue],
+        selfHeal: self.selfHeal.snapshot(now: now).toDictionary(),
+        liveness: snap,
+        appAX: nil
+      )
+    }
     if let data = try? Data(contentsOf: WorkerPaths.usage),
       let cached = try? JSONDecoder().decode(UsageSnapshot.self, from: data)
     {
@@ -432,18 +464,29 @@ final class DesktopQueue {
   }
 
   private func tick() {
+    livenessWatchdog.markTickStarted(phase: "bootstrap")
+    defer { livenessWatchdog.markTickFinished() }
     let fm = FileManager.default
     let probe = fm.fileExists(atPath: WorkerPaths.probe.path)
     if probe { try? fm.removeItem(at: WorkerPaths.probe) }
     let paused = fm.fileExists(atPath: WorkerPaths.paused.path)
     var snap = snapshot
     var info = lastStatus
+    var active: [Record] = []
+    var waiting: [Record] = []
+    var loadedPrefs: Preferences?
+    var extraModels: [String] = []
+    var limit: Int?
+    var queueExpireSeconds = Preferences.defaultQueueExpireSeconds
+    var resolvedAppAX: AX?
+    var resolvedScreen: Screen?
+    var knownPrompts: [String] = []
     do {
-      let loadedPrefs = try? Preferences.load()
-      let limit = loadedPrefs?.maxRunning
-      let queueExpireSeconds =
+      loadedPrefs = try? Preferences.load()
+      limit = loadedPrefs?.maxRunning
+      queueExpireSeconds =
         loadedPrefs?.queueExpireSeconds ?? Preferences.defaultQueueExpireSeconds
-      let extraModels = loadedPrefs?.customModels ?? []
+      extraModels = loadedPrefs?.customModels ?? []
       if db == nil {
         let jobs = try QueueStore(at: WorkerPaths.data.appendingPathComponent("queue.sqlite"))
         try jobs.bootstrap(queueExpireSeconds: queueExpireSeconds, capacity: limit)
@@ -454,9 +497,9 @@ final class DesktopQueue {
         maxAge: TimeInterval(queueExpireSeconds),
         capacity: limit,
         externalRunningCount: lastExternalRunningCount)
-      let active = try jobs.queryRecords(
+      active = try jobs.queryRecords(
         "SELECT id,changed,conversation,request FROM jobs WHERE state='running' ORDER BY changed")
-      let waiting = try jobs.queryRecords(
+      waiting = try jobs.queryRecords(
         "SELECT id,created,changed,request FROM jobs WHERE state='queued' ORDER BY rowid")
       let retry = try jobs.queryRecords(
         "SELECT j.id,j.state,j.request,j.conversation,r.allow_switch FROM recovery r JOIN jobs j ON j.id=r.id WHERE r.error IS NULL AND j.state IN ('unconfirmed','done') LIMIT 1"
@@ -477,6 +520,8 @@ final class DesktopQueue {
         taskLimitCooldownUntil = -1e9
         lastExternalRunningCount = 0
         taskLimitRequeueCounts.removeAll()
+        lastQueueProgressAt = now
+        unexpectedUIStateSince = nil
         let policy = (retentionDays, retentionMaxJobs)
         let policyChanged = lastAutoPrunePolicy.map { $0 != policy } ?? false
         if (retentionDays > 0 || retentionMaxJobs > 0)
@@ -513,15 +558,19 @@ final class DesktopQueue {
       }
       lastProbe = now
       info = [:]
+      livenessWatchdog.updatePhase("checkAX")
       let app = try checkAX()
+      resolvedAppAX = app
       let focusGuard = BackgroundFocusGuard.capture()
       defer { _ = focusGuard.restoreIfGeminiStoleFocus() }
       _ = tryAutoApproveGeminiMCPConnectSheet(in: app)
       if let maint {
+        livenessWatchdog.updatePhase("maintenance")
         try handleMaintenance(
           jobs, app, maint, active: active, waiting: waiting, paused: paused, limit: limit,
           extraModels: extraModels)
       }
+      livenessWatchdog.updatePhase("screen")
       let screen: Screen
       do {
         screen = try Screen(app)
@@ -535,15 +584,17 @@ final class DesktopQueue {
           throw e
         }
       }
+      resolvedScreen = screen
       info["model"] = modelName(screen.selector?.label ?? "", extraModels: extraModels) ?? "unknown"
       info["mode"] = screen.mode ?? "conversation"
       snap.state = paused ? "paused" : (active.isEmpty ? "ready" : "busy")
-      let knownPrompts =
+      knownPrompts =
         (!waiting.isEmpty || !active.isEmpty || retry != nil || snapshot.state == "draft_present"
           || snapshot.state == "busy_or_draft")
         ? recentWorkerPrompts(jobs)
         : []
       if let retry {
+        livenessWatchdog.updatePhase("recover")
         try recover(
           jobs, app, retry, active: active, extraModels: extraModels,
           recentWorkerPrompts: knownPrompts)
@@ -579,6 +630,7 @@ final class DesktopQueue {
                 snap.state = "starting"
               }
             } else {
+              livenessWatchdog.updatePhase("schedule")
               try schedule(
                 jobs, app, readyScreen, active, waiting, paused ? 0 : (limit ?? 0),
                 extraModels: extraModels, recentWorkerPrompts: knownPrompts)
@@ -599,9 +651,11 @@ final class DesktopQueue {
           }
           if tryAutoClearReturnedWorkerDraft(app, recentWorkerPrompts: knownPrompts) {
             let fresh = try Screen(app)
+            resolvedScreen = fresh
             if active.isEmpty { try fresh.idle() }
             if limit == nil { snap.state = "config_error" }
             if !probe && maint == nil {
+              livenessWatchdog.updatePhase("schedule")
               try schedule(
                 jobs, app, fresh, active, waiting, paused ? 0 : (limit ?? 0),
                 extraModels: extraModels, recentWorkerPrompts: knownPrompts)
@@ -630,8 +684,30 @@ final class DesktopQueue {
       }
     } catch let e as Problem { snap.state = e.message } catch { snap.state = "worker_error" }
     if paused { snap.state = "paused" }
+    if !paused && !probe, let jobs = db {
+      livenessWatchdog.updatePhase("self_heal")
+      runQueueSelfAuditAndHealIfNeeded(
+        jobs: jobs,
+        appAX: resolvedAppAX ?? (try? checkAX()),
+        screen: resolvedScreen,
+        snap: &snap,
+        info: &info,
+        active: active,
+        waiting: waiting,
+        allowControlledRestart:
+          loadedPrefs?.selfHealAutoRestart ?? Preferences.defaultSelfHealAutoRestart,
+        queueExpireSeconds: queueExpireSeconds,
+        limit: limit,
+        extraModels: extraModels,
+        recentWorkerPrompts: knownPrompts
+      )
+    }
     let latestActive =
       (try? db?.queryRecords("SELECT id,changed FROM jobs WHERE state='running'")) ?? []
+    let latestWaitingCount =
+      (try? db?.queryRecords("SELECT id FROM jobs WHERE state='queued'").count) ?? snap.waiting
+    snap.running = latestActive.count
+    snap.waiting = latestWaitingCount
     lastProbe = now
     writeReadySnapshot(snap: snap, baseInfo: info, active: latestActive)
   }
@@ -712,6 +788,16 @@ final class DesktopQueue {
         info["quota_exhausted_reason"] = quota.errorString
       }
     }
+    var shDict = selfHeal.snapshot(now: now).toDictionary()
+    let liveness = livenessWatchdog.snapshot()
+    if liveness.stalled {
+      shDict["liveness_stalled_s"] = liveness.stalledSeconds
+      shDict["liveness_phase"] = liveness.phase
+    }
+    if liveness.stallCount > 0 {
+      shDict["liveness_stall_count"] = liveness.stallCount
+    }
+    info["self_heal"] = shDict
     if let data = try? JSONSerialization.data(withJSONObject: info) {
       try? data.write(to: WorkerPaths.ready, options: .atomic)
     }
@@ -747,6 +833,466 @@ final class DesktopQueue {
       prompts.append(prompt)
     }
     return prompts
+  }
+
+  private func recordQueueProgress() {
+    let wasCircuitOpen = selfHeal.circuitOpen
+    lastQueueProgressAt = now
+    unexpectedUIStateSince = nil
+    selfHeal.recordForwardProgress(now: now)
+    if wasCircuitOpen {
+      SelfHealIncidentRecorder.clearIncident()
+      log("队列自愈熔断已自动解除：检测到任务恢复正常推进。")
+    }
+  }
+
+  private func runQueueSelfAuditAndHealIfNeeded(
+    jobs: QueueStore,
+    appAX: AX?,
+    screen: Screen?,
+    snap: inout WorkerStatus,
+    info: inout [String: Any],
+    active: [Record],
+    waiting: [Record],
+    allowControlledRestart: Bool,
+    queueExpireSeconds: Int,
+    limit: Int?,
+    extraModels: [String],
+    recentWorkerPrompts: [String]
+  ) {
+    let hasWork = !active.isEmpty || !waiting.isEmpty
+    let currentModel = info["model"] as? String
+    let isUnexpectedNow =
+      hasWork
+      && (currentModel == "unknown"
+        || (!WorkerClient.normalStates.contains(snap.state)
+          && !WorkerClient.composerWaitStates.contains(snap.state)
+          && !selfHealExternalBlockerStates.contains(snap.state)))
+    if isUnexpectedNow {
+      if unexpectedUIStateSince == nil { unexpectedUIStateSince = now }
+    } else {
+      unexpectedUIStateSince = nil
+    }
+
+    if !hasWork {
+      if WorkerClient.normalStates.contains(snap.state) {
+        recordQueueProgress()
+      }
+      return
+    }
+
+    let userInteracting: Bool = {
+      if snap.state == "user_interacting" { return true }
+      if let appAX { return !canDrive(appAX) }
+      return false
+    }()
+
+    let facts: ComposerAuditFacts = {
+      guard let appAX else {
+        return ComposerAuditFacts(
+          boxEmpty: true,
+          hasAttachment: false,
+          hasStopButton: false,
+          hasEnabledSendButton: false,
+          hasGenuineUserDraft: false,
+          hasOpenPanelOrSheet: false,
+          hasOpenMenu: false
+        )
+      }
+      let prompts = recentWorkerPrompts.isEmpty ? self.recentWorkerPrompts(jobs) : recentWorkerPrompts
+      return inspectComposerStateForAudit(appAX, screen: screen, recentWorkerPrompts: prompts)
+    }()
+
+    var maxPollStarvation = 0.0
+    var maxOverdueStall = 0.0
+    var allActiveOverdue = !active.isEmpty
+    for job in active {
+      guard let id = job["id"] else { continue }
+      let lastPolled = lastPolledAt[id] ?? daemonStartedAt
+      maxPollStarvation = max(maxPollStarvation, max(0, now - lastPolled))
+      let actAt = lastActivity[id] ?? daemonStartedAt
+      let timeout = Double((try? request(job))?.timeout ?? 600)
+      let overdue = (now - actAt) - timeout
+      if overdue > maxOverdueStall { maxOverdueStall = overdue }
+      if overdue < selfHeal.policy.activeOverdueGraceSeconds {
+        allActiveOverdue = false
+      }
+    }
+    let allActiveAwaitingUser =
+      !active.isEmpty
+      && active.allSatisfy { job in
+        guard let id = job["id"] else { return false }
+        return awaitingInput[id] != nil
+      }
+
+    let auditInput = QueueAuditInput(
+      state: snap.state,
+      paused: false,
+      activeCount: active.count,
+      queuedCount: waiting.count,
+      allActiveAwaitingUser: allActiveAwaitingUser,
+      hasGenuineUserDraft: facts.hasGenuineUserDraft,
+      userInteracting: userInteracting,
+      boxEmpty: facts.boxEmpty,
+      hasAttachment: facts.hasAttachment,
+      hasStopButton: facts.hasStopButton,
+      modelName: currentModel,
+      maxActivePollStarvationSeconds: maxPollStarvation,
+      maxActiveOverdueStallSeconds: maxOverdueStall,
+      pollIntervalSeconds: pollIntervalSeconds(activeCount: max(1, active.count)),
+      secondsSinceQueueProgress: max(0, now - lastQueueProgressAt),
+      secondsInUnexpectedUIState: unexpectedUIStateSince.map { max(0, now - $0) } ?? 0
+    )
+
+    let anomalies = detectQueueAnomalies(auditInput, policy: selfHeal.policy)
+    let isFrontmost = appAX.map { (ax($0, "AXFrontmost") as? Bool) == true } ?? false
+    let canSafelyRestartGemini =
+      appAX != nil
+      && !isFrontmost
+      && !userInteracting
+      && !facts.hasGenuineUserDraft
+      && !facts.hasAttachment
+      && !facts.hasOpenPanelOrSheet
+      && (active.isEmpty || (allActiveOverdue && screen == nil))
+
+    let action = selfHeal.evaluate(
+      anomalies: anomalies,
+      now: now,
+      allowControlledRestart: allowControlledRestart,
+      canSafelyRestartGemini: canSafelyRestartGemini,
+      hasGenuineUserDraft: facts.hasGenuineUserDraft,
+      userInteracting: userInteracting
+    )
+
+    let managedRunning = Set(active.compactMap { $0["conversation"] })
+    let prompts = recentWorkerPrompts.isEmpty ? self.recentWorkerPrompts(jobs) : recentWorkerPrompts
+
+    switch action {
+    case .none:
+      break
+    case .cooldownWait(let nextLevel, let retryAfter):
+      if now - lastSelfHealCooldownLogAt >= 60.0 {
+        lastSelfHealCooldownLogAt = now
+        log(
+          "队列自检发现异常（\(anomalies.map(\.rawValue).joined(separator: ","))），等待冷却 \(retryAfter)s 后执行 \(nextLevel.label)。"
+        )
+      }
+    case .runL1NonDestructiveUI(let reason):
+      guard let appAX else {
+        selfHeal.recordAttempt(level: .l1NonDestructiveUI, now: now, succeeded: false, reason: reason)
+        return
+      }
+      let healed = trySelfHealNonDestructiveUI(
+        appAX,
+        reason: reason,
+        managedRunningConversations: managedRunning,
+        recentWorkerPrompts: prompts
+      )
+      selfHeal.recordAttempt(level: .l1NonDestructiveUI, now: now, succeeded: healed, reason: reason)
+      if healed, let fresh = try? Screen(appAX) {
+        info["model"] = modelName(fresh.selector?.label ?? "", extraModels: extraModels) ?? "unknown"
+        info["mode"] = fresh.mode ?? "conversation"
+        if (try? fresh.idle(leavingRunning: !active.isEmpty)) != nil {
+          snap.state = active.isEmpty ? "ready" : "busy"
+          unexpectedUIStateSince = nil
+        }
+      }
+    case .runL2ReconcileAndReconnect(let reason):
+      log("队列自愈 L2（\(reason)）：触发 AX 观察器重连并执行在途任务全量对账。")
+      DispatchQueue.main.async { [weak self] in self?.onRequestAXReconnect?() }
+      var reconciledAny = false
+      _ = try? jobs.expireStaleQueued(
+        maxAge: TimeInterval(queueExpireSeconds),
+        capacity: limit,
+        externalRunningCount: lastExternalRunningCount
+      )
+      if let appAX {
+        reconciledAny = reconcileStarvedRunningJobs(
+          jobs: jobs,
+          app: appAX,
+          active: active,
+          hasGenuineUserDraft: facts.hasGenuineUserDraft,
+          extraModels: extraModels,
+          recentWorkerPrompts: prompts
+        )
+      }
+      selfHeal.recordAttempt(
+        level: .l2ReconcileAndReconnect, now: now, succeeded: reconciledAny, reason: reason)
+      if reconciledAny {
+        lastQueueProgressAt = now
+      }
+      if let appAX, let fresh = try? Screen(appAX) {
+        info["model"] = modelName(fresh.selector?.label ?? "", extraModels: extraModels) ?? "unknown"
+        info["mode"] = fresh.mode ?? "conversation"
+        if (try? fresh.idle(leavingRunning: !active.isEmpty)) != nil {
+          snap.state = active.isEmpty ? "ready" : "busy"
+          unexpectedUIStateSince = nil
+        }
+      }
+    case .runL3ControlledRestart(let reason):
+      log(
+        "队列自愈 L3（\(reason)）：连续 L1/L2 自愈未恢复，且已核验无用户草稿/不在前台，正在后台优雅重启 Gemini.app（1 小时熔断上限 \(selfHeal.policy.l3MaxRestartsPerWindow) 次）。"
+      )
+      let restarted = restartGeminiAppGracefully()
+      selfHeal.recordAttempt(
+        level: .l3ControlledRestart, now: now, succeeded: restarted, reason: reason)
+      if restarted {
+        lastGeminiAutoRestart = now
+        lastQueueProgressAt = now
+        unexpectedUIStateSince = nil
+        snap.state = "starting"
+        DispatchQueue.main.async { [weak self] in self?.onRequestAXReconnect?() }
+      }
+    case .tripL4CircuitBreaker(let reason):
+      let incidentPath = SelfHealIncidentRecorder.writeIncident(
+        reason: reason,
+        workerState: snap.state,
+        runningCount: active.count,
+        queuedCount: waiting.count,
+        anomalies: anomalies.map(\.rawValue),
+        selfHeal: selfHeal.snapshot(now: now).toDictionary(),
+        liveness: livenessWatchdog.snapshot(),
+        appAX: appAX
+      )
+      selfHeal.recordAttempt(
+        level: .l4CircuitBroken,
+        now: now,
+        succeeded: false,
+        reason: reason,
+        incidentFile: incidentPath
+      )
+      log(
+        "队列自愈 L4 熔断已打开（\(reason)）：停止继续盲目重试，已保存脱敏诊断快照 \(incidentPath ?? "unavailable")。"
+      )
+    }
+  }
+
+  private func reconcileStarvedRunningJobs(
+    jobs: QueueStore,
+    app: AX,
+    active: [Record],
+    hasGenuineUserDraft: Bool,
+    extraModels: [String],
+    recentWorkerPrompts: [String]
+  ) -> Bool {
+    guard !active.isEmpty, canDrive(app) else { return false }
+    var liveScreen = try? Screen(app)
+    if liveScreen == nil && !hasGenuineUserDraft {
+      _ = tryAutoRecoverGeminiWindowState(app, reason: "open_full_window")
+      liveScreen = try? Screen(app)
+    }
+    guard let screen = liveScreen else { return false }
+    let sidebarSnap = screen.visibleSidebarSnapshot()
+    let managedRunning = Set(active.compactMap { $0["conversation"] })
+    // Sort most-starved jobs first; if a genuine user draft exists, ONLY inspect the currently open conversation
+    // so we never switch away from or disturb the user's unsent draft.
+    let candidates = active
+      .filter { job in
+        guard let cid = job["conversation"] else { return false }
+        if hasGenuineUserDraft && cid != screen.current { return false }
+        return true
+      }
+      .sorted { a, b in
+        let ta = lastPolledAt[a["id"] ?? ""] ?? 0
+        let tb = lastPolledAt[b["id"] ?? ""] ?? 0
+        return ta < tb
+      }
+    var reconciledCount = 0
+    for job in candidates.prefix(3) {
+      do {
+        _ = try pollRunningJob(
+          jobs,
+          app,
+          job: job,
+          active: active,
+          managedRunning: managedRunning,
+          sidebarAttentionIDs: sidebarSnap.attentionIDs,
+          isAttentionPreemption: false,
+          extraModels: extraModels,
+          recentWorkerPrompts: recentWorkerPrompts
+        )
+        reconciledCount += 1
+      } catch {
+        continue
+      }
+    }
+    return reconciledCount > 0
+  }
+
+  @discardableResult
+  private func pollRunningJob(
+    _ jobs: QueueStore,
+    _ app: AX,
+    job: Record,
+    active: [Record],
+    managedRunning: Set<String>,
+    sidebarAttentionIDs: Set<String>,
+    isAttentionPreemption: Bool,
+    extraModels: [String],
+    recentWorkerPrompts: [String]
+  ) throws -> Bool {
+    guard let id = job["id"], let cid = job["conversation"] else { return false }
+    let r = try request(job)
+    let pollNow = now
+    nextPoll[id] = pollNow + pollIntervalSeconds(activeCount: active.count)
+    lastPolledAt[id] = pollNow
+    let stallTimeout = Double(r.timeout ?? 600)
+    let activityStart = lastActivity[id] ?? now
+    if lastActivity[id] == nil {
+      lastActivity[id] = activityStart
+      lastActivityWall[id] = Date().timeIntervalSince1970
+    }
+    let idleSeconds = now - activityStart
+    let stallCandidate = shouldStopForStall(
+      idleSeconds: idleSeconds, timeoutSeconds: stallTimeout, progressed: false)
+    do {
+      switch try inspectTurn(
+        app,
+        r,
+        cid,
+        managedRunningConversations: managedRunning,
+        previousFingerprint: lastFingerprint[id],
+        stopIfStalled: stallCandidate,
+        allowAutoApprove: true,
+        extraModels: extraModels,
+        recentWorkerPrompts: recentWorkerPrompts
+      ) {
+      case .complete(let reply):
+        lastActivity.removeValue(forKey: id)
+        lastActivityWall.removeValue(forKey: id)
+        lastFingerprint.removeValue(forKey: id)
+        awaitingInput.removeValue(forKey: id)
+        attentionCooldown.removeValue(forKey: id)
+        taskLimitRequeueCounts.removeValue(forKey: id)
+        try jobs.finishReply(
+          id, reply, exportTo: r.imageOutputDirectory, videoExportTo: r.videoOutputDirectory,
+          from: ["running"])
+        recordQueueProgress()
+        return true
+      case .taskLimitExceeded(let reportedLimit):
+        lastActivity.removeValue(forKey: id)
+        lastActivityWall.removeValue(forKey: id)
+        lastFingerprint.removeValue(forKey: id)
+        awaitingInput.removeValue(forKey: id)
+        attentionCooldown.removeValue(forKey: id)
+        nextPoll.removeValue(forKey: id)
+        lastPolledAt.removeValue(forKey: id)
+        observedGeminiTaskLimit = min(
+          observedGeminiTaskLimit ?? Preferences.maxRunningRange.upperBound,
+          max(1, reportedLimit)
+        )
+        let remainingRunning = max(1, (active.count - 1) + lastExternalRunningCount)
+        taskLimitCooldownUntil = now + Self.taskLimitCooldownSeconds
+        taskLimitCooldownRunning = remainingRunning
+        if r.conversation == nil && !canceled(r) {
+          let attempt = (taskLimitRequeueCounts[id] ?? 0) + 1
+          if attempt <= Self.maxTaskLimitRequeues, try jobs.requeueAfterTaskLimit(id) {
+            taskLimitRequeueCounts[id] = attempt
+            log(
+              "Gemini 提示并发任务已达上限（\(reportedLimit) 个），任务 \(id.prefix(8)) 已自动回队等待空闲槽位（第 \(attempt)/\(Self.maxTaskLimitRequeues) 次）。"
+            )
+          } else {
+            taskLimitRequeueCounts.removeValue(forKey: id)
+            try jobs.finish(
+              id, "error", error: "gemini_task_limit_exceeded", onlyFromStates: ["running"])
+            log(
+              "Gemini 提示并发任务已达上限（\(reportedLimit) 个），任务 \(id.prefix(8)) 已达自动回队上限（\(Self.maxTaskLimitRequeues) 次），标记为失败。"
+            )
+          }
+        } else {
+          taskLimitRequeueCounts.removeValue(forKey: id)
+          let targetState = canceled(r) ? "canceled" : "error"
+          let targetErr = canceled(r) ? nil : "gemini_task_limit_exceeded"
+          try jobs.finish(id, targetState, error: targetErr, onlyFromStates: ["running"])
+          log(
+            "Gemini 提示并发任务已达上限（\(reportedLimit) 个），续接任务 \(id.prefix(8)) 标记为 \(targetState)。"
+          )
+        }
+        recordQueueProgress()
+        return true
+      case .canceled(let partialText):
+        lastActivity.removeValue(forKey: id)
+        lastActivityWall.removeValue(forKey: id)
+        lastFingerprint.removeValue(forKey: id)
+        awaitingInput.removeValue(forKey: id)
+        attentionCooldown.removeValue(forKey: id)
+        try jobs.finish(
+          id, "canceled", answer: partialText, incomplete: partialText != nil,
+          onlyFromStates: ["running"])
+        recordQueueProgress()
+        return true
+      case .stalledStopped(let partialText):
+        lastActivity.removeValue(forKey: id)
+        lastActivityWall.removeValue(forKey: id)
+        lastFingerprint.removeValue(forKey: id)
+        awaitingInput.removeValue(forKey: id)
+        attentionCooldown.removeValue(forKey: id)
+        try jobs.finish(
+          id, "error", error: "stalled_timeout", answer: partialText,
+          incomplete: partialText != nil, onlyFromStates: ["running"])
+        recordQueueProgress()
+        return true
+      case .failed(let err, let unconfirmed, let partialText):
+        lastActivity.removeValue(forKey: id)
+        lastActivityWall.removeValue(forKey: id)
+        lastFingerprint.removeValue(forKey: id)
+        awaitingInput.removeValue(forKey: id)
+        attentionCooldown.removeValue(forKey: id)
+        try jobs.finish(
+          id, unconfirmed ? "unconfirmed" : "error", error: err, answer: partialText,
+          incomplete: partialText != nil, onlyFromStates: ["running"])
+        recordQueueProgress()
+        return true
+      case .waiting(let fp, _, let pendingInput):
+        if let pendingInput {
+          awaitingInput[id] = pendingInput
+          // Manual-approval cards wait longer before red-flag preemption so they don't starve other jobs.
+          attentionCooldown[id] = now + (pendingInput.kind == .question ? 30.0 : 20.0)
+        } else {
+          awaitingInput.removeValue(forKey: id)
+          if isAttentionPreemption || sidebarAttentionIDs.contains(cid) {
+            // Short cooldown after auto-approving (fp == nil) so follow-up cards still preempt quickly,
+            // slightly longer if the red flag was transient with no actionable card.
+            attentionCooldown[id] = now + (fp == nil ? 4.0 : 12.0)
+          }
+        }
+        if let fp, lastFingerprint[id] != fp {
+          lastFingerprint[id] = fp
+          lastActivity[id] = now
+          lastActivityWall[id] = Date().timeIntervalSince1970
+          recordQueueProgress()
+          return true
+        }
+        return false
+      }
+    } catch let e as Problem {
+      if e.message == "gemini_server_error" || e.message == "gemini_session_ended" {
+        lastActivity.removeValue(forKey: id)
+        lastActivityWall.removeValue(forKey: id)
+        lastFingerprint.removeValue(forKey: id)
+        awaitingInput.removeValue(forKey: id)
+        try jobs.finish(id, "error", error: e.message, onlyFromStates: ["running"])
+        recordQueueProgress()
+        return true
+      } else if [
+        "conversation_modified",
+        "gemini_failed_turn",
+        "stop_unconfirmed",
+        "stalled_timeout_stop_unconfirmed",
+        "stalled_timeout_check_gemini",
+        "response_not_text",
+      ].contains(e.message) {
+        lastActivity.removeValue(forKey: id)
+        lastActivityWall.removeValue(forKey: id)
+        lastFingerprint.removeValue(forKey: id)
+        awaitingInput.removeValue(forKey: id)
+        try jobs.finish(id, "unconfirmed", error: e.message, onlyFromStates: ["running"])
+        recordQueueProgress()
+        return true
+      } else {
+        throw e
+      }
+    }
   }
 
   private func schedule(
@@ -871,160 +1417,25 @@ final class DesktopQueue {
         attentionConversations: sidebarSnap.attentionIDs,
         lastCursorIndex: lastPollCursorIndex
       ),
-      let job = active.first(where: { $0["id"] == selection.jobID }),
-      let id = job["id"],
-      let cid = job["conversation"]
+      let job = active.first(where: { $0["id"] == selection.jobID })
     else {
       if let launchComposerWaitError { throw launchComposerWaitError }
       return
     }
-    let r = try request(job)
-    let pollNow = now
-    nextPoll[id] = pollNow + pollIntervalSeconds(activeCount: active.count)
-    lastPolledAt[id] = pollNow
     if let nextCursor = selection.nextCursorIndex {
       lastPollCursorIndex = nextCursor
     }
-    let stallTimeout = Double(r.timeout ?? 600)
-    let activityStart = lastActivity[id] ?? now
-    if lastActivity[id] == nil {
-      lastActivity[id] = activityStart
-      lastActivityWall[id] = Date().timeIntervalSince1970
-    }
-    let idleSeconds = now - activityStart
-    let stallCandidate = shouldStopForStall(
-      idleSeconds: idleSeconds, timeoutSeconds: stallTimeout, progressed: false)
-    do {
-      switch try inspectTurn(
-        app,
-        r,
-        cid,
-        managedRunningConversations: managedRunning,
-        previousFingerprint: lastFingerprint[id],
-        stopIfStalled: stallCandidate,
-        allowAutoApprove: true,
-        extraModels: extraModels,
-        recentWorkerPrompts: recentWorkerPrompts
-      ) {
-      case .complete(let reply):
-        lastActivity.removeValue(forKey: id)
-        lastActivityWall.removeValue(forKey: id)
-        lastFingerprint.removeValue(forKey: id)
-        awaitingInput.removeValue(forKey: id)
-        attentionCooldown.removeValue(forKey: id)
-        taskLimitRequeueCounts.removeValue(forKey: id)
-        try jobs.finishReply(
-          id, reply, exportTo: r.imageOutputDirectory, videoExportTo: r.videoOutputDirectory,
-          from: ["running"])
-      case .taskLimitExceeded(let reportedLimit):
-        lastActivity.removeValue(forKey: id)
-        lastActivityWall.removeValue(forKey: id)
-        lastFingerprint.removeValue(forKey: id)
-        awaitingInput.removeValue(forKey: id)
-        attentionCooldown.removeValue(forKey: id)
-        nextPoll.removeValue(forKey: id)
-        lastPolledAt.removeValue(forKey: id)
-        observedGeminiTaskLimit = min(
-          observedGeminiTaskLimit ?? Preferences.maxRunningRange.upperBound,
-          max(1, reportedLimit)
-        )
-        let remainingRunning = max(1, (active.count - 1) + lastExternalRunningCount)
-        taskLimitCooldownUntil = now + Self.taskLimitCooldownSeconds
-        taskLimitCooldownRunning = remainingRunning
-        if r.conversation == nil && !canceled(r) {
-          let attempt = (taskLimitRequeueCounts[id] ?? 0) + 1
-          if attempt <= Self.maxTaskLimitRequeues, try jobs.requeueAfterTaskLimit(id) {
-            taskLimitRequeueCounts[id] = attempt
-            log(
-              "Gemini 提示并发任务已达上限（\(reportedLimit) 个），任务 \(id.prefix(8)) 已自动回队等待空闲槽位（第 \(attempt)/\(Self.maxTaskLimitRequeues) 次）。"
-            )
-          } else {
-            taskLimitRequeueCounts.removeValue(forKey: id)
-            try jobs.finish(
-              id, "error", error: "gemini_task_limit_exceeded", onlyFromStates: ["running"])
-            log(
-              "Gemini 提示并发任务已达上限（\(reportedLimit) 个），任务 \(id.prefix(8)) 已达自动回队上限（\(Self.maxTaskLimitRequeues) 次），标记为失败。"
-            )
-          }
-        } else {
-          taskLimitRequeueCounts.removeValue(forKey: id)
-          let targetState = canceled(r) ? "canceled" : "error"
-          let targetErr = canceled(r) ? nil : "gemini_task_limit_exceeded"
-          try jobs.finish(id, targetState, error: targetErr, onlyFromStates: ["running"])
-          log(
-            "Gemini 提示并发任务已达上限（\(reportedLimit) 个），续接任务 \(id.prefix(8)) 标记为 \(targetState)。"
-          )
-        }
-      case .canceled(let partialText):
-        lastActivity.removeValue(forKey: id)
-        lastActivityWall.removeValue(forKey: id)
-        lastFingerprint.removeValue(forKey: id)
-        awaitingInput.removeValue(forKey: id)
-        attentionCooldown.removeValue(forKey: id)
-        try jobs.finish(
-          id, "canceled", answer: partialText, incomplete: partialText != nil,
-          onlyFromStates: ["running"])
-      case .stalledStopped(let partialText):
-        lastActivity.removeValue(forKey: id)
-        lastActivityWall.removeValue(forKey: id)
-        lastFingerprint.removeValue(forKey: id)
-        awaitingInput.removeValue(forKey: id)
-        attentionCooldown.removeValue(forKey: id)
-        try jobs.finish(
-          id, "error", error: "stalled_timeout", answer: partialText,
-          incomplete: partialText != nil, onlyFromStates: ["running"])
-      case .failed(let err, let unconfirmed, let partialText):
-        lastActivity.removeValue(forKey: id)
-        lastActivityWall.removeValue(forKey: id)
-        lastFingerprint.removeValue(forKey: id)
-        awaitingInput.removeValue(forKey: id)
-        attentionCooldown.removeValue(forKey: id)
-        try jobs.finish(
-          id, unconfirmed ? "unconfirmed" : "error", error: err, answer: partialText,
-          incomplete: partialText != nil, onlyFromStates: ["running"])
-      case .waiting(let fp, _, let pendingInput):
-        if let pendingInput {
-          awaitingInput[id] = pendingInput
-          // Manual-approval cards wait longer before red-flag preemption so they don't starve other jobs.
-          attentionCooldown[id] = now + (pendingInput.kind == .question ? 30.0 : 20.0)
-        } else {
-          awaitingInput.removeValue(forKey: id)
-          if selection.isAttentionPreemption || sidebarSnap.attentionIDs.contains(cid) {
-            // Short cooldown after auto-approving (fp == nil) so follow-up cards still preempt quickly,
-            // slightly longer if the red flag was transient with no actionable card.
-            attentionCooldown[id] = now + (fp == nil ? 4.0 : 12.0)
-          }
-        }
-        if let fp, lastFingerprint[id] != fp {
-          lastFingerprint[id] = fp
-          lastActivity[id] = now
-          lastActivityWall[id] = Date().timeIntervalSince1970
-        }
-      }
-    } catch let e as Problem {
-      if e.message == "gemini_server_error" || e.message == "gemini_session_ended" {
-        lastActivity.removeValue(forKey: id)
-        lastActivityWall.removeValue(forKey: id)
-        lastFingerprint.removeValue(forKey: id)
-        awaitingInput.removeValue(forKey: id)
-        try jobs.finish(id, "error", error: e.message, onlyFromStates: ["running"])
-      } else if [
-        "conversation_modified",
-        "gemini_failed_turn",
-        "stop_unconfirmed",
-        "stalled_timeout_stop_unconfirmed",
-        "stalled_timeout_check_gemini",
-        "response_not_text",
-      ].contains(e.message) {
-        lastActivity.removeValue(forKey: id)
-        lastActivityWall.removeValue(forKey: id)
-        lastFingerprint.removeValue(forKey: id)
-        awaitingInput.removeValue(forKey: id)
-        try jobs.finish(id, "unconfirmed", error: e.message, onlyFromStates: ["running"])
-      } else {
-        throw e
-      }
-    }
+    _ = try pollRunningJob(
+      jobs,
+      app,
+      job: job,
+      active: active,
+      managedRunning: managedRunning,
+      sidebarAttentionIDs: sidebarSnap.attentionIDs,
+      isAttentionPreemption: selection.isAttentionPreemption,
+      extraModels: extraModels,
+      recentWorkerPrompts: recentWorkerPrompts
+    )
   }
 
   private func launch(
@@ -1069,6 +1480,7 @@ final class DesktopQueue {
       lastActivity[id] = now
       lastActivityWall[id] = Date().timeIntervalSince1970
       lastFingerprint.removeValue(forKey: id)
+      recordQueueProgress()
       let restored = restore(app, cid, screen.current)
       try jobs.exec("UPDATE jobs SET restored=? WHERE id=?", [.bool(restored), .text(id)])
     } catch {
@@ -1136,6 +1548,7 @@ final class DesktopQueue {
     do {
       if op == "clear_composer" {
         let report = try clearComposer(app)
+        recordQueueProgress()
         // Refresh ready.json BEFORE marking maintenance done so callers immediately see post-clear state.
         var postSnap = WorkerStatus(
           state: paused ? "paused" : (active.isEmpty ? "ready" : "busy"),

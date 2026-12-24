@@ -4199,6 +4199,206 @@ func tryAutoRecoverGeminiWindowState(_ app: AX, reason: String) -> Bool {
   return didAct && (try? Screen(app)) != nil
 }
 
+struct ComposerAuditFacts: Equatable {
+  let boxEmpty: Bool
+  let hasAttachment: Bool
+  let hasStopButton: Bool
+  let hasEnabledSendButton: Bool
+  let hasGenuineUserDraft: Bool
+  let hasOpenPanelOrSheet: Bool
+  let hasOpenMenu: Bool
+}
+
+/// Read-only inspection of Gemini's current composer & window state for queue self-audit.
+/// Never mutates UI or steals focus.
+func inspectComposerStateForAudit(
+  _ app: AX,
+  screen: Screen? = nil,
+  recentWorkerPrompts: [String] = []
+) -> ComposerAuditFacts {
+  let windows = geminiMainWindows(app)
+  let hasOpenPanelOrSheet = windows.contains { w in
+    w.id == "open-panel" || w.children.contains(where: { $0.role == kAXSheetRole })
+  }
+  if let screen {
+    let text = screen.boxText
+    let boxEmpty = text.isEmpty
+    let hasAttachment = containsSelection(screen)
+    let hasStop = screen.button("stop_button") != nil
+    let sendBtn = screen.button("send_button")
+    let sendEnabled = sendBtn.map { (ax($0, kAXEnabledAttribute) as? Bool) != false } ?? false
+    let isReturnedWorkerDraft =
+      !boxEmpty
+      && recentWorkerPrompts.contains {
+        shouldAutoClearReturnedDraft(composerText: text, jobPrompt: $0)
+      }
+    let hasGenuineDraft = (!boxEmpty && !isReturnedWorkerDraft) || hasAttachment
+    let hasOpenMenu =
+      screen.controls.contains { $0.role == "AXMenu" } || (screen.selector?.children.isEmpty == false)
+    return ComposerAuditFacts(
+      boxEmpty: boxEmpty,
+      hasAttachment: hasAttachment,
+      hasStopButton: hasStop,
+      hasEnabledSendButton: sendEnabled,
+      hasGenuineUserDraft: hasGenuineDraft,
+      hasOpenPanelOrSheet: hasOpenPanelOrSheet,
+      hasOpenMenu: hasOpenMenu
+    )
+  }
+  guard windows.count == 1,
+    let split = windows[0].children.filter({ $0.role == kAXGroupRole })
+      .flatMap({ $0.children })
+      .first(where: { $0.role == kAXSplitGroupRole }),
+    split.children.count == 3
+  else {
+    return ComposerAuditFacts(
+      boxEmpty: true,
+      hasAttachment: false,
+      hasStopButton: false,
+      hasEnabledSendButton: false,
+      hasGenuineUserDraft: false,
+      hasOpenPanelOrSheet: hasOpenPanelOrSheet,
+      hasOpenMenu: false
+    )
+  }
+  let right = split.children[2]
+  guard let resolved = resolveComposerPanel(in: right) else {
+    return ComposerAuditFacts(
+      boxEmpty: true,
+      hasAttachment: false,
+      hasStopButton: false,
+      hasEnabledSendButton: false,
+      hasGenuineUserDraft: false,
+      hasOpenPanelOrSheet: hasOpenPanelOrSheet,
+      hasOpenMenu: false
+    )
+  }
+  let text = resolved.box.text
+  let boxEmpty = text.isEmpty
+  let panelControls = resolved.panel.children
+  let hasAttachment = panelControls.contains {
+    $0.role == "AXButton" && (isAttachmentPreviewLabel($0.label) || isRemoveSelectionLabel($0.label))
+  }
+  let hasStop = panelControls.contains { $0.id == "stop_button" }
+  let sendBtn = panelControls.first { $0.id == "send_button" }
+  let sendEnabled = sendBtn.map { (ax($0, kAXEnabledAttribute) as? Bool) != false } ?? false
+  let isReturnedWorkerDraft =
+    !boxEmpty
+    && recentWorkerPrompts.contains {
+      shouldAutoClearReturnedDraft(composerText: text, jobPrompt: $0)
+    }
+  let hasGenuineDraft = (!boxEmpty && !isReturnedWorkerDraft) || hasAttachment
+  let hasOpenMenu = panelControls.contains { $0.role == "AXMenu" }
+  return ComposerAuditFacts(
+    boxEmpty: boxEmpty,
+    hasAttachment: hasAttachment,
+    hasStopButton: hasStop,
+    hasEnabledSendButton: sendEnabled,
+    hasGenuineUserDraft: hasGenuineDraft,
+    hasOpenPanelOrSheet: hasOpenPanelOrSheet,
+    hasOpenMenu: hasOpenMenu
+  )
+}
+
+/// Tier-L1 non-destructive self-healing: restores Gemini window/sidebar/New Chat or dismisses
+/// stray menus ONLY when composer is strictly verified empty with no user draft, no attachment,
+/// no open file dialog, and no active user interaction.
+@discardableResult
+func trySelfHealNonDestructiveUI(
+  _ app: AX,
+  reason: String,
+  managedRunningConversations: Set<String> = [],
+  recentWorkerPrompts: [String] = []
+) -> Bool {
+  guard canRecoverWindow(app), canDrive(app) else { return false }
+  let focusGuard = BackgroundFocusGuard.capture()
+  defer { _ = focusGuard.restoreIfGeminiStoleFocus() }
+
+  let initialScreen = try? Screen(app)
+  let facts = inspectComposerStateForAudit(
+    app, screen: initialScreen, recentWorkerPrompts: recentWorkerPrompts)
+  // Hard safety boundary: never touch genuine user drafts, attachments, or open dialogs.
+  if facts.hasGenuineUserDraft || facts.hasAttachment || facts.hasOpenPanelOrSheet {
+    return false
+  }
+
+  var didAct = false
+
+  // 1. If Screen(app) cannot even be constructed, run full window/sidebar/selection recovery.
+  if initialScreen == nil {
+    if tryAutoRecoverGeminiWindowState(app, reason: "open_full_window") {
+      didAct = true
+    } else if tryRestoreSidebarSelectionIfEmpty(app) {
+      didAct = true
+    }
+  }
+
+  // 2. If a stray AXMenu/selector popover is stuck open on an empty composer, cancel it cleanly.
+  if let screen = try? Screen(app),
+    screen.boxText.isEmpty,
+    !containsSelection(screen)
+  {
+    let openMenus = screen.controls.filter { $0.role == "AXMenu" }
+    for menu in openMenus {
+      _ = AXUIElementPerformAction(menu, kAXCancelAction as CFString)
+      didAct = true
+    }
+    if let sel = screen.selector, !sel.children.isEmpty {
+      for child in sel.children where child.role == "AXMenu" {
+        _ = AXUIElementPerformAction(child, kAXCancelAction as CFString)
+        didAct = true
+      }
+      if !sel.children.isEmpty {
+        sel.press(1.0)
+        didAct = true
+      }
+    }
+    if didAct {
+      nap(0.25)
+    }
+  }
+
+  // 3. If still in an unexpected/phantom state with empty box, no enabled Send, and safe to leave,
+  // bounce to neutral New Chat via sidebar button.
+  if let screen = try? Screen(app) {
+    let postFacts = inspectComposerStateForAudit(
+      app, screen: screen, recentWorkerPrompts: recentWorkerPrompts)
+    let canLeave = canLeaveActiveScreen(
+      current: screen.current,
+      hasStopButton: postFacts.hasStopButton,
+      managedRunningConversations: managedRunningConversations
+    )
+    if postFacts.boxEmpty && !postFacts.hasAttachment && !postFacts.hasEnabledSendButton
+      && !postFacts.hasGenuineUserDraft && canLeave
+    {
+      let currentModelUnknown = modelName(screen.selector?.label ?? "") == nil
+      let needsBounce =
+        reason.contains(QueueInvariantAnomaly.phantomComposerBlocker.rawValue)
+        || reason.contains(QueueInvariantAnomaly.unexpectedUIState.rawValue)
+        || reason.contains(QueueInvariantAnomaly.queueProgressStalled.rawValue)
+        || currentModelUnknown
+        || postFacts.hasOpenMenu
+      if needsBounce, let newBtn = screen.newChatButton {
+        newBtn.press(1.0)
+        didAct = true
+        _ = try? until(2.0, "self_heal_new_chat_timeout") {
+          guard let s = try? Screen(app), s.current == "new" else { return nil as Bool? }
+          return true
+        }
+        _ = focusGuard.restoreIfGeminiStoleFocus()
+      }
+    }
+  } else if tryRestoreSidebarSelectionIfEmpty(app) {
+    didAct = true
+    _ = focusGuard.restoreIfGeminiStoleFocus()
+  }
+
+  if didAct {
+    log("队列自愈 L1（\(reason)）：已完成无损界面归位（已核验无用户草稿与附件）。")
+  }
+  return didAct && (try? Screen(app)) != nil
+}
+
 private func findGeminiSettingsWindow(_ app: AX, excluding knownMain: [AX] = []) -> AX? {
   let ws = ax(app, "AXWindows") as? [AX] ?? []
   for w in ws {

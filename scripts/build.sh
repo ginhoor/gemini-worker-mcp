@@ -19,7 +19,7 @@ if [[ ! -f "$repo_root/VERSION" ]]; then
     exit 1
 fi
 app_version=$(tr -d ' \t\r\n' < "$repo_root/VERSION")
-app_build="63"
+app_build="64"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -88,6 +88,15 @@ if [[ -d "extensions/antigravity" ]]; then
     mkdir -p "$app/Contents/Resources/extensions"
     cp -R "extensions/antigravity" "$app/Contents/Resources/extensions/antigravity"
     chmod 0755 "$app/Contents/Resources/extensions/antigravity/scripts/relay-hook.sh"
+fi
+
+# Apple's /usr/bin/python3 xcrun shim can inject a CommandLineTools SDKROOT into child processes
+# even when xcode-select points to Xcode.app, breaking SwiftUI macro plugin resolution.
+if [[ "${SDKROOT:-}" == /Library/Developer/CommandLineTools/* ]]; then
+    dev_dir=$(xcode-select -p 2>/dev/null || true)
+    if [[ "$dev_dir" == /Applications/Xcode*.app/* ]]; then
+        unset SDKROOT
+    fi
 fi
 
 if [[ "$universal" -eq 1 ]]; then

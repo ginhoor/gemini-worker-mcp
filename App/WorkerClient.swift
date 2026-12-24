@@ -1248,6 +1248,8 @@ struct WorkerClient {
       "mcp_tools": ["generate_image": mcpGenerateImageEnabled(), "generate_video": true],
       "fixed_root": fixedRoot,
       "aliases": aliases,
+      "self_heal_auto_restart": (config["self_heal_auto_restart"] as? Bool)
+        ?? Preferences.defaultSelfHealAutoRestart,
       "usage": usageSnapshot() ?? NSNull(),
     ]
 
@@ -1282,6 +1284,19 @@ struct WorkerClient {
       if let cachedUpdate = UpdateChecker.loadCached(inDataDir: dataDir) {
         out["update"] = cachedUpdate.dictionary(
           currentVersion: clientVersion, source: "cache", lang: lang)
+      }
+      let incidentURL = dataDir.appendingPathComponent("self-heal-incident.json")
+      if let sh = out["self_heal"] as? [String: Any],
+        ((sh["circuit_open"] as? Bool) == true || (sh["liveness_stalled_s"] as? Int ?? 0) > 0),
+        let incident = SelfHealIncidentRecorder.readIncident(from: incidentURL)
+      {
+        var summary: [String: Any] = [
+          "incident_file": incidentURL.path,
+          "reason": incident["reason"] ?? "",
+        ]
+        if let recordedAt = incident["recorded_at"] { summary["recorded_at"] = recordedAt }
+        if let anomalies = incident["anomalies"] { summary["anomalies"] = anomalies }
+        out["self_heal_incident"] = summary
       }
       return out
     }

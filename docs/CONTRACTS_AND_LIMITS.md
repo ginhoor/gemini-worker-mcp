@@ -92,6 +92,7 @@ Every `status`, `result_by_id`, `submit`, `followup`, and `cancel` response incl
 | `queue_expire_seconds` | `3,600s` | `0` (disabled) or `300–86,400s` | `App/Settings.swift` |
 | `retention_days` / `retention_max_jobs` | `30d` / `1,000` | `0` (unlimited) or `1–3,650d` / `10–100,000` | `App/Settings.swift` |
 | `auto_restart_gemini_mb` | `3,072 MB` | `0` (disabled) or `1,024–16,384 MB` | `App/Settings.swift` |
+| `self_heal_auto_restart` | `true` | L3 queue self-heal restart toggle (30m cooldown, max `2/hour` circuit breaker; never clears user drafts or interrupts frontmost interaction) | `App/Settings.swift`, `App/QueueWatchdog.swift` |
 | `list_jobs` `limit` | `20` | Clamped to `1–500` | `App/WorkerClient.swift` |
 | Stdio MCP concurrent tool calls | `16` | `DispatchSemaphore(value: 16)` | `App/MCPServer.swift` |
 | Relay session binding TTL | `30 days` | Auto-pruned under `<dataDir>/relays/` (`0600`) | `App/RelayPlugin.swift` |

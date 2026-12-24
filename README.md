@@ -11,14 +11,14 @@
 
 ## 项目状态与功能概览
 
-**维护状态：活跃维护中。** 当前稳定版为 [v3.7.2](https://github.com/ginhoor/gemini-worker-mcp/releases/tag/v3.7.2)。稳定版本经本机全量验证与 Universal 2 打包后通过 [GitHub Releases](https://github.com/ginhoor/gemini-worker-mcp/releases) 发布。欢迎通过 [Issues](https://github.com/ginhoor/gemini-worker-mcp/issues) 报告问题或提出功能建议，也欢迎按 [CONTRIBUTING.md](CONTRIBUTING.md) 提交 Pull Request。
+**维护状态：活跃维护中。** 当前稳定版为 [v3.8.0](https://github.com/ginhoor/gemini-worker-mcp/releases/tag/v3.8.0)。稳定版本经本机全量验证与 Universal 2 打包后通过 [GitHub Releases](https://github.com/ginhoor/gemini-worker-mcp/releases) 发布。欢迎通过 [Issues](https://github.com/ginhoor/gemini-worker-mcp/issues) 报告问题或提出功能建议，也欢迎按 [CONTRIBUTING.md](CONTRIBUTING.md) 提交 Pull Request。
 
 | 能力 | 说明 |
 | --- | --- |
 | 连接官方 Gemini 客户端 | 通过 macOS Accessibility API 驱动官方 Gemini 桌面客户端，默认使用本地 stdio MCP，不开放网络端口。 |
 | Chat / Task / 追问 | 从 Codex、Antigravity、Claude Code、Cursor、Windsurf、Zed、OpenCode、DSH 等客户端派发 Chat 或 Task，回收 Markdown 结果并支持同一会话追问。 |
 | 图片与视频生成（Omni） | 通过 `generate_image` 生图、通过 `generate_video` 驱动 Gemini 原生 Omni 视频工具（10s/15s、16:9/9:16、MP4/GIF、最多 5 张参考图），自动回收 MP4 与零 FFmpeg 2×2 关键帧预览拼图。 |
-| 并发队列与后台守望 | 支持多会话并发、项目目录冲突保护、SQLite WAL 队列、额度查询，以及零 Token 的 `watch` 事件守望。 |
+| 并发队列与分级自愈 | 支持多会话并发、项目目录冲突保护、SQLite WAL 队列、独立双通道看门狗与 L1–L4 分级自愈熔断，以及零 Token 的 `watch` 事件守望。 |
 | CLI、菜单栏 App 与可选远程模式 | 提供原生菜单栏设置、CLI、11 个 MCP 工具和可选的 Tailscale 加固 HTTP MCP。 |
 
 ![Gemini Worker MCP 架构与核心流程总览](docs/images/architecture.png)

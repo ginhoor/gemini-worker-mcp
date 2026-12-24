@@ -9,6 +9,7 @@ struct Preferences: Equatable {
   static let defaultAutoRestartGeminiMB = 3072
   static let autoRestartGeminiRange = 1024...16384
   static let autoRestartPresetsMB = [2048, 3072, 4096, 6144]
+  static let defaultSelfHealAutoRestart = true
   static let defaultRetentionDays = 30
   static let retentionDaysRange = 1...3650
   static let defaultRetentionMaxJobs = 1000
@@ -25,6 +26,7 @@ struct Preferences: Equatable {
   var folder = ""
   var maxRunning = Preferences.defaultMaxRunning
   var autoRestartGeminiMB = Preferences.defaultAutoRestartGeminiMB
+  var selfHealAutoRestart = Preferences.defaultSelfHealAutoRestart
   var retentionDays = Preferences.defaultRetentionDays
   var retentionMaxJobs = Preferences.defaultRetentionMaxJobs
   var queueExpireSeconds = Preferences.defaultQueueExpireSeconds
@@ -105,6 +107,8 @@ struct Preferences: Equatable {
     // instead of failing with config_error on upgrade; values <= 0 still fail validation.
     let limit = rawLimit > Self.maxRunningRange.upperBound ? Self.maxRunningRange.upperBound : rawLimit
     let restartMB = json["auto_restart_gemini_mb"] as? Int ?? Self.defaultAutoRestartGeminiMB
+    let selfHealAutoRestart =
+      json["self_heal_auto_restart"] as? Bool ?? Self.defaultSelfHealAutoRestart
     let retentionDays = json["retention_days"] as? Int ?? Self.defaultRetentionDays
     let retentionMaxJobs = json["retention_max_jobs"] as? Int ?? Self.defaultRetentionMaxJobs
     let queueExpireSeconds = json["queue_expire_seconds"] as? Int ?? Self.defaultQueueExpireSeconds
@@ -128,6 +132,7 @@ struct Preferences: Equatable {
       folder: t["folder"] as? String ?? "",
       maxRunning: limit,
       autoRestartGeminiMB: restartMB,
+      selfHealAutoRestart: selfHealAutoRestart,
       retentionDays: retentionDays,
       retentionMaxJobs: retentionMaxJobs,
       queueExpireSeconds: queueExpireSeconds,
@@ -193,6 +198,7 @@ struct Preferences: Equatable {
     json["folders"] = folders
     json["max_running"] = maxRunning
     json["auto_restart_gemini_mb"] = autoRestartGeminiMB
+    json["self_heal_auto_restart"] = selfHealAutoRestart
     json["retention_days"] = retentionDays
     json["retention_max_jobs"] = retentionMaxJobs
     json["queue_expire_seconds"] = queueExpireSeconds
@@ -887,10 +893,14 @@ struct SettingsView: View {
             }
           }
         }
+        Toggle(
+          t("队列自愈时允许自动重启 Gemini（L3）", "Allow automatic Gemini.app restart during queue self-healing (L3)"),
+          isOn: $config.selfHealAutoRestart
+        )
         Text(
           t(
-            "默认并发 5（可调 1–15，对齐 Gemini 官方 15 任务并发硬上限）；独立项目并行，同项目或父子项目排队。空闲自动重启仅在队列为空、无草稿且 Gemini 不在最前台时触发（冷却 30 分钟）。",
-            "Default concurrency is 5 (1–15, matching Gemini's official 15-task concurrency cap). Disjoint project directories run in parallel; overlapping paths serialize. Idle auto-restart triggers only when queue is empty, composer has no draft, and Gemini is not frontmost (30-min cooldown)."
+            "默认并发 5（可调 1–15，对齐 Gemini 官方 15 任务并发硬上限）；独立项目并行，同项目或父子项目排队。空闲自动重启与队列 L3 自愈重启均仅在无真实用户草稿且 Gemini 不在最前台时触发（冷却 30 分钟，1 小时最多 2 次熔断）。",
+            "Default concurrency is 5 (1–15, matching Gemini's official 15-task concurrency cap). Disjoint project directories run in parallel; overlapping paths serialize. Idle memory restart and L3 queue self-heal restart only trigger when no user draft exists and Gemini is in the background (30-min cooldown, max 2/hour circuit breaker)."
           )
         )
         .foregroundStyle(.secondary)
