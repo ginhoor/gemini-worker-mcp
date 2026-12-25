@@ -87,6 +87,10 @@ fi
 if [[ -d "extensions/antigravity" ]]; then
     mkdir -p "$app/Contents/Resources/extensions"
     cp -R "extensions/antigravity" "$app/Contents/Resources/extensions/antigravity"
+    if [[ -f "skills/gemini-worker/SKILL.md" ]]; then
+        mkdir -p "$app/Contents/Resources/extensions/antigravity/skills/gemini-worker"
+        cp "skills/gemini-worker/SKILL.md" "$app/Contents/Resources/extensions/antigravity/skills/gemini-worker/SKILL.md"
+    fi
     chmod 0755 "$app/Contents/Resources/extensions/antigravity/scripts/relay-hook.sh"
 fi
 

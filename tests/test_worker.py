@@ -136,6 +136,12 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
         self.assertTrue((resources / "adapters/dsh/dsh-project-context.mjs").is_file())
         self.assertTrue((resources / "extensions/antigravity/plugin.json").is_file())
         self.assertTrue((resources / "extensions/antigravity/scripts/relay-hook.sh").is_file())
+        plugin_skill = resources / "extensions/antigravity/skills/gemini-worker/SKILL.md"
+        self.assertTrue(plugin_skill.is_file())
+        self.assertEqual(
+            (resources / "SKILL.md").read_bytes(),
+            plugin_skill.read_bytes(),
+        )
 
     def test_doctor_custom_models_bilingual_prompt_and_sync_skills(self) -> None:
         doc = json.loads(self._run_cli("doctor").stdout)
