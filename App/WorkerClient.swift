@@ -2539,6 +2539,18 @@ struct WorkerClient {
         synced.append(destFile.path)
       }
     }
+    let installedPluginSkillDir = home.appendingPathComponent(
+      ".gemini/config/plugins/gemini-worker/skills/gemini-worker", isDirectory: true)
+    var isPluginDir: ObjCBool = false
+    if fm.fileExists(atPath: installedPluginSkillDir.path, isDirectory: &isPluginDir),
+      isPluginDir.boolValue
+    {
+      let destFile = installedPluginSkillDir.appendingPathComponent("SKILL.md")
+      try content.write(to: destFile, options: .atomic)
+      if seen.insert(destFile.path).inserted {
+        synced.append(destFile.path)
+      }
+    }
     return synced
   }
 
