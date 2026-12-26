@@ -352,6 +352,7 @@ final class QueueStore {
 
   func bootstrap(
     queueExpireSeconds: Int = Preferences.defaultQueueExpireSeconds,
+    serializedQueueExpireSeconds: Int = Preferences.defaultSerializedQueueExpireSeconds,
     capacity: Int? = nil
   ) throws {
     let nowTS = Date().timeIntervalSince1970
@@ -363,19 +364,25 @@ final class QueueStore {
     try exec(
       "UPDATE jobs SET state='unconfirmed', error='google_flow_interrupted_check_flow', changed=? WHERE state='running' AND conversation LIKE 'google-flow:%'",
       [.double(nowTS)])
-    try expireStaleQueued(maxAge: TimeInterval(queueExpireSeconds), capacity: capacity, nowTS: nowTS)
+    _ = try expireStaleQueued(
+      maxAge: TimeInterval(queueExpireSeconds),
+      serializedMaxAge: TimeInterval(serializedQueueExpireSeconds),
+      capacity: capacity,
+      nowTS: nowTS)
   }
 
+  @discardableResult
   func expireStaleQueued(
     maxAge: TimeInterval = TimeInterval(Preferences.defaultQueueExpireSeconds),
+    serializedMaxAge: TimeInterval = TimeInterval(Preferences.defaultSerializedQueueExpireSeconds),
     capacity: Int? = nil,
     externalRunningCount: Int = 0,
     nowTS: Double = Date().timeIntervalSince1970
-  ) throws {
-    guard maxAge > 0 else { return }
+  ) throws -> (unblocked: Int, serialized: Int) {
+    guard maxAge > 0 || serializedMaxAge > 0 else { return (0, 0) }
     let queuedRows = try query(
       "SELECT id, created, changed, request FROM jobs WHERE state='queued' ORDER BY rowid")
-    guard !queuedRows.isEmpty else { return }
+    guard !queuedRows.isEmpty else { return (0, 0) }
 
     let activeRows = try query(
       "SELECT conversation, request FROM jobs WHERE state IN ('starting','sending','running')")
@@ -399,9 +406,13 @@ final class QueueStore {
       }
     }
 
-    let cutoff = nowTS - maxAge
-    let refreshInterval = min(60.0, max(1.0, maxAge / 4.0))
-    var anyExpired = false
+    let unblockedCutoff = maxAge > 0 ? (nowTS - maxAge) : nil
+    let effectiveSerializedCap: TimeInterval =
+      serializedMaxAge > 0 ? (maxAge > 0 ? max(serializedMaxAge, maxAge) : serializedMaxAge) : 0
+    let serializedCutoff = effectiveSerializedCap > 0 ? (nowTS - effectiveSerializedCap) : nil
+    let refreshInterval = maxAge > 0 ? min(60.0, max(1.0, maxAge / 4.0)) : 60.0
+    var expiredUnblocked = 0
+    var expiredSerialized = 0
 
     for row in queuedRows {
       guard let id = row["id"] as? String else { continue }
@@ -423,9 +434,19 @@ final class QueueStore {
       let waitSince = max(created, changed)
 
       if blockedByActive {
-        // Keep the unblocked-wait baseline fresh while legitimately serialized behind active work
-        // so the job does not expire the instant its predecessor finishes after > maxAge.
-        if nowTS - waitSince >= refreshInterval {
+        // Legitimately serialized jobs are protected past `maxAge` (default 10m),
+        // but still obey the total `effectiveSerializedCap` (default 30m from `created`)
+        // so queued work never hangs indefinitely behind stalled/long chains.
+        if let serializedCutoff, created < serializedCutoff {
+          try exec(
+            "UPDATE jobs SET state='error', error='queue_expired', changed=?, parent=NULL WHERE id=? AND state='queued'",
+            [.double(nowTS), .text(id)])
+          if changes > 0 { expiredSerialized += 1 }
+          continue
+        }
+        // Keep the unblocked-wait baseline fresh while within the serialized cap
+        // so the job does not expire the instant its predecessor finishes.
+        if maxAge > 0, nowTS - waitSince >= refreshInterval {
           try exec(
             "UPDATE jobs SET changed=? WHERE id=? AND state='queued'",
             [.double(nowTS), .text(id)])
@@ -433,16 +454,21 @@ final class QueueStore {
         continue
       }
 
-      if waitSince < cutoff {
-        try exec(
-          "UPDATE jobs SET state='error', error='queue_expired', changed=?, parent=NULL WHERE id=? AND state='queued'",
-          [.double(nowTS), .text(id)])
-        if changes > 0 { anyExpired = true }
+      if let unblockedCutoff {
+        let exceededUnblocked = waitSince < unblockedCutoff
+        let exceededTotalCap = serializedCutoff.map { created < $0 } ?? false
+        if exceededUnblocked || exceededTotalCap {
+          try exec(
+            "UPDATE jobs SET state='error', error='queue_expired', changed=?, parent=NULL WHERE id=? AND state='queued'",
+            [.double(nowTS), .text(id)])
+          if changes > 0 { expiredUnblocked += 1 }
+        }
       }
     }
-    if anyExpired {
+    if expiredUnblocked > 0 || expiredSerialized > 0 {
       QueueNotify.postQueueChanged()
     }
+    return (expiredUnblocked, expiredSerialized)
   }
 
   func claim(_ id: String) throws -> Bool {

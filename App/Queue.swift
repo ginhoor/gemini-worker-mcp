@@ -95,6 +95,7 @@ struct WorkerPaths {
       "retention_days": Preferences.defaultRetentionDays,
       "retention_max_jobs": Preferences.defaultRetentionMaxJobs,
       "queue_expire_seconds": Preferences.defaultQueueExpireSeconds,
+      "serialized_queue_expire_seconds": Preferences.defaultSerializedQueueExpireSeconds,
       "check_for_updates": Preferences.defaultCheckForUpdates,
       "mcp_tools": ["generate_image": true, "generate_video": true],
       "custom_models": [String](),
@@ -493,6 +494,7 @@ final class DesktopQueue {
     var extraModels: [String] = []
     var limit: Int?
     var queueExpireSeconds = Preferences.defaultQueueExpireSeconds
+    var serializedQueueExpireSeconds = Preferences.defaultSerializedQueueExpireSeconds
     var resolvedAppAX: AX?
     var resolvedScreen: Screen?
     var knownPrompts: [String] = []
@@ -502,17 +504,29 @@ final class DesktopQueue {
       limit = loadedPrefs?.maxRunning
       queueExpireSeconds =
         loadedPrefs?.queueExpireSeconds ?? Preferences.defaultQueueExpireSeconds
+      serializedQueueExpireSeconds =
+        loadedPrefs?.serializedQueueExpireSeconds
+        ?? Preferences.defaultSerializedQueueExpireSeconds
       extraModels = loadedPrefs?.customModels ?? []
       if db == nil {
         let jobs = try QueueStore(at: WorkerPaths.data.appendingPathComponent("queue.sqlite"))
-        try jobs.bootstrap(queueExpireSeconds: queueExpireSeconds, capacity: limit)
+        try jobs.bootstrap(
+          queueExpireSeconds: queueExpireSeconds,
+          serializedQueueExpireSeconds: serializedQueueExpireSeconds,
+          capacity: limit)
         db = jobs
       }
       guard let jobs = db else { return }
-      try jobs.expireStaleQueued(
+      let expired = try jobs.expireStaleQueued(
         maxAge: TimeInterval(queueExpireSeconds),
+        serializedMaxAge: TimeInterval(serializedQueueExpireSeconds),
         capacity: limit,
         externalRunningCount: lastExternalRunningCount)
+      if expired.unblocked > 0 || expired.serialized > 0 {
+        log(
+          "已自动抛弃超时排队任务（queue_expired）：发车受阻超时 \(expired.unblocked) 条（阈值 \(queueExpireSeconds)s），串行总上限超时 \(expired.serialized) 条（阈值 \(serializedQueueExpireSeconds)s）。"
+        )
+      }
       let allActive = try jobs.queryRecords(
         "SELECT id,changed,conversation,request FROM jobs WHERE state='running' ORDER BY changed")
       flowActive = allActive.filter { ($0["conversation"] ?? "").hasPrefix("google-flow:") }
@@ -778,6 +792,7 @@ final class DesktopQueue {
         allowControlledRestart:
           loadedPrefs?.selfHealAutoRestart ?? Preferences.defaultSelfHealAutoRestart,
         queueExpireSeconds: queueExpireSeconds,
+        serializedQueueExpireSeconds: serializedQueueExpireSeconds,
         limit: limit,
         extraModels: extraModels,
         recentWorkerPrompts: knownPrompts
@@ -1139,6 +1154,7 @@ final class DesktopQueue {
     waiting: [Record],
     allowControlledRestart: Bool,
     queueExpireSeconds: Int,
+    serializedQueueExpireSeconds: Int,
     limit: Int?,
     extraModels: [String],
     recentWorkerPrompts: [String]
@@ -1286,6 +1302,7 @@ final class DesktopQueue {
       var reconciledAny = false
       _ = try? jobs.expireStaleQueued(
         maxAge: TimeInterval(queueExpireSeconds),
+        serializedMaxAge: TimeInterval(serializedQueueExpireSeconds),
         capacity: limit,
         externalRunningCount: lastExternalRunningCount
       )

@@ -58,7 +58,7 @@ description: >-
 - **附件（`attachments`）**：最多 **5 个**、单文件 ≤ **20 MiB**、总计 ≤ **40 MiB**；严格按魔数仅允许 **PNG / JPEG / WebP / GIF / PDF**（代码/文本/压缩包/视频文件不可走 `attachments`；远程 HTTP MCP 不可用本机 `attachments` 与 `output_dir`）。
 - **生图输出**：单回复最多 **8 张**（总 PNG 预算 64 MiB，单卡 ≤64 MiB / 8,192px / 24 MP）；`preview` 返回 768px 预览图。
 - **生视频输出**：单回复最多 **4 段**（单段 ≤256 MiB）；支持 `10s`/`15s`（H.264 MP4 含同步原生音轨）或 ~3s `gif`，原生 `16:9`/`9:16`；Flow 侧受分辨率（`360p`/`720p`）与 `google_flow_max_credits`（默认 100 点）门禁保护。
-- **超时与排队过期**：`timeout`（默认 `600s`，范围 `30–3,600s`）为**无进展/静默超时**，无总时长硬上限（有输出或工具进展即自动续期）；因目录锁/同会话/并发上限正常排队的任务会自动续期不误过期，仅被桌面阻塞卡满 `queue_expire_seconds`（默认 1 小时）才会 `queue_expired`。
+- **超时与排队过期**：`timeout`（默认 `600s`，范围 `30–3,600s`）为**无进展/静默超时**，无总时长硬上限（有输出或工具进展即自动续期）；发车受阻（草稿/窗口异常/自愈熔断/暂停等）在队列等待超过 `queue_expire_seconds`（默认 **10 分钟 / 600s**）会直接抛弃并报 `error: queue_expired`；因目录锁/同会话/并发上限/Flow 槽位正常串行等待前方在途任务的排队同样受 `serialized_queue_expire_seconds` 总上限（默认 **30 分钟 / 1800s**）保护，避免极端情况无限堆积。
 
 ### 2.4 安全护栏与人机边界（`v4.0.0+`）
 - **出站密钥硬拦截**：prompt 含 PEM 私钥或 `gwk_`/`gwt1.` 网关密钥会被直接拒绝（`[SECRET_IN_PROMPT_BLOCKED]`）。
@@ -112,7 +112,7 @@ description: >-
      ```
      健康运行期间 0 LLM Token；任一任务结束、需要授权/提问或持续阻塞时立即退出并输出紧凑 JSON 唤醒原会话。唤醒后再调 `result_by_id(job_id=..., wait_seconds=0)` 取正文。
    - **短任务即时等待**：`result_by_id(job_id=..., wait_seconds=45)`；轻量查状态与静默秒数（`idle_s`）用 `status(job_id=...)`。
-   - **草稿静默排队**：`wait_reason` 为 `draft_present` / `busy_or_draft` / `existing_attachment`（且 `client_action: "watch_or_wait"`）时**不要打断用户或调 `clear_blocker`**，继续挂 `watch` 静默等待（前 10 分钟静默，草稿消失后自动续跑；满 10 分钟仍未处理才提前提醒）。
+   - **草稿静默排队与 10 分钟自动超时**：`wait_reason` 为 `draft_present` / `busy_or_draft` / `existing_attachment`（且 `client_action: "watch_or_wait"`）时**不要打断用户或调 `clear_blocker`**，继续挂 `watch` 静默等待；草稿发送或清空后自动续跑，若连续超过 `queue_expire_seconds`（默认 **10 分钟**）仍无法发车，任务会自动抛弃并以 `state: "error", error: "queue_expired"` 直接唤醒返回失败。
    - **结构性阻塞短路**：返回 `blocked_reason`（如 `menu_or_dialog_open` / `dialog_or_minimized` / `need_one_gemini_window` / `open_sidebar` / `open_gemini` / `paused` 等）时立即停止等待，汇报 `job_id` 与 `blocked_reason`。**严禁未经用户本轮明确确认调用 `clear_blocker`**；获得确认后调用 `clear_blocker(confirm_clear=True, clear_draft=True, expected_draft_sha256=...)`。
    - **内嵌授权等待**：`awaiting_approval: true`（`watch` `event: "approval_required"`）时立刻汇报用户在 Gemini 中点击确认（或在设置中开启自动允许），确认后继续 `watch`。
    - **交互式多选提问卡片**：`awaiting_question: true`（`watch` `event: "question_required"`）不会阻塞其他并发任务且绝不自动盲选；明确的技术/战术问题可直接调 `answer_question(job_id=..., choice=<1..N> | text=... | dismiss=true, expected_question_sha256=...)` 远程代答，涉及业务取舍或破坏性操作先问用户。
