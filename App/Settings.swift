@@ -21,8 +21,12 @@ struct Preferences: Equatable {
   static let retentionDaysRange = 1...3650
   static let defaultRetentionMaxJobs = 1000
   static let retentionMaxJobsRange = 10...100000
-  static let defaultQueueExpireSeconds = 3600
-  static let queueExpireRange = 300...86400
+  static let defaultQueueExpireSeconds = 600
+  static let queueExpireRange = 60...86400
+  static let queueExpirePresets = [300, 600, 900, 1800, 3600]
+  static let defaultSerializedQueueExpireSeconds = 1800
+  static let serializedQueueExpireRange = 300...86400
+  static let serializedQueueExpirePresets = [600, 900, 1800, 3600, 7200]
   static let defaultCheckForUpdates = true
   static let models = ["hydrogen", "neon", "carbon"]
 
@@ -43,6 +47,7 @@ struct Preferences: Equatable {
   var retentionDays = Preferences.defaultRetentionDays
   var retentionMaxJobs = Preferences.defaultRetentionMaxJobs
   var queueExpireSeconds = Preferences.defaultQueueExpireSeconds
+  var serializedQueueExpireSeconds = Preferences.defaultSerializedQueueExpireSeconds
   var checkForUpdates = Preferences.defaultCheckForUpdates
   var customModels: [String] = []
   var fixedHome = false
@@ -150,6 +155,8 @@ struct Preferences: Equatable {
     let retentionDays = json["retention_days"] as? Int ?? Self.defaultRetentionDays
     let retentionMaxJobs = json["retention_max_jobs"] as? Int ?? Self.defaultRetentionMaxJobs
     let queueExpireSeconds = json["queue_expire_seconds"] as? Int ?? Self.defaultQueueExpireSeconds
+    let serializedQueueExpireSeconds =
+      json["serialized_queue_expire_seconds"] as? Int ?? Self.defaultSerializedQueueExpireSeconds
     let checkForUpdates = json["check_for_updates"] as? Bool ?? Self.defaultCheckForUpdates
     let language = AppLanguage.parse(json["language"] as? String)
     let mcpTools = json["mcp_tools"] as? [String: Any]
@@ -160,6 +167,8 @@ struct Preferences: Equatable {
         && (retentionDays == 0 || Self.retentionDaysRange.contains(retentionDays))
         && (retentionMaxJobs == 0 || Self.retentionMaxJobsRange.contains(retentionMaxJobs))
         && (queueExpireSeconds == 0 || Self.queueExpireRange.contains(queueExpireSeconds))
+        && (serializedQueueExpireSeconds == 0
+          || Self.serializedQueueExpireRange.contains(serializedQueueExpireSeconds))
         && Self.googleFlowMaxCreditsRange.contains(googleFlowMaxCredits)
         && ["", "low", "medium", "high"].contains(level),
       "config_error")
@@ -181,6 +190,7 @@ struct Preferences: Equatable {
       retentionDays: retentionDays,
       retentionMaxJobs: retentionMaxJobs,
       queueExpireSeconds: queueExpireSeconds,
+      serializedQueueExpireSeconds: serializedQueueExpireSeconds,
       checkForUpdates: checkForUpdates,
       customModels: customModels,
       fixedHome: t["fixed_home"] as? Bool ?? false,
@@ -219,6 +229,13 @@ struct Preferences: Equatable {
       L(
         "排队超时需为 0（不过期）或 \(Self.queueExpireRange.lowerBound)–\(Self.queueExpireRange.upperBound) 秒。",
         "Queue expiry must be 0 (never expire) or \(Self.queueExpireRange.lowerBound)–\(Self.queueExpireRange.upperBound) seconds.",
+        lang: language))
+    try require(
+      serializedQueueExpireSeconds == 0
+        || Self.serializedQueueExpireRange.contains(serializedQueueExpireSeconds),
+      L(
+        "正常串行排队总上限需为 0（不限）或 \(Self.serializedQueueExpireRange.lowerBound)–\(Self.serializedQueueExpireRange.upperBound) 秒。",
+        "Serialized queue cap must be 0 (unlimited) or \(Self.serializedQueueExpireRange.lowerBound)–\(Self.serializedQueueExpireRange.upperBound) seconds.",
         lang: language))
     try require(
       Self.googleFlowMaxCreditsRange.contains(googleFlowMaxCredits),
@@ -263,6 +280,7 @@ struct Preferences: Equatable {
     json["retention_days"] = retentionDays
     json["retention_max_jobs"] = retentionMaxJobs
     json["queue_expire_seconds"] = queueExpireSeconds
+    json["serialized_queue_expire_seconds"] = serializedQueueExpireSeconds
     json["check_for_updates"] = checkForUpdates
     json["custom_models"] = Self.parseCustomModels(customModels)
     var mcpTools = (json["mcp_tools"] as? [String: Any]) ?? [:]
@@ -954,6 +972,33 @@ struct SettingsView: View {
             }
           }
         }
+        Picker(
+          t("发车受阻排队超时", "Blocked Queue Timeout"),
+          selection: $config.queueExpireSeconds
+        ) {
+          ForEach(
+            Array(Set(Preferences.queueExpirePresets + [config.queueExpireSeconds])).filter { $0 > 0 }.sorted(),
+            id: \.self
+          ) { sec in
+            Text(sec % 60 == 0 ? t("\(sec / 60) 分钟", "\(sec / 60) min") : t("\(sec) 秒", "\(sec)s"))
+              .tag(sec)
+          }
+          Text(t("不过期（0）", "Never (0)")).tag(0)
+        }
+        Picker(
+          t("串行排队总上限", "Serialized Queue Cap"),
+          selection: $config.serializedQueueExpireSeconds
+        ) {
+          ForEach(
+            Array(Set(Preferences.serializedQueueExpirePresets + [config.serializedQueueExpireSeconds]))
+              .filter { $0 > 0 }.sorted(),
+            id: \.self
+          ) { sec in
+            Text(sec % 60 == 0 ? t("\(sec / 60) 分钟", "\(sec / 60) min") : t("\(sec) 秒", "\(sec)s"))
+              .tag(sec)
+          }
+          Text(t("不限（0）", "Unlimited (0)")).tag(0)
+        }
         Toggle(
           t("队列自愈时允许自动重启 Gemini（L3）", "Allow automatic Gemini.app restart during queue self-healing (L3)"),
           isOn: $config.selfHealAutoRestart
@@ -998,8 +1043,8 @@ struct SettingsView: View {
         )
         Text(
           t(
-            "默认并发 5（可调 1–15，对齐 Gemini 官方 15 任务并发硬上限）；独立项目并行，同项目或父子项目排队。空闲自动重启与队列 L3 自愈重启均仅在无真实用户草稿且 Gemini 不在最前台时触发（冷却 30 分钟，1 小时最多 2 次熔断）。本地物理确认门禁开启后，远程无人值守清障将超时自动拒绝（Fail-Closed）。",
-            "Default concurrency is 5 (1–15, matching Gemini's official 15-task concurrency cap). Disjoint project directories run in parallel; overlapping paths serialize. Idle memory restart and L3 queue self-heal restart only trigger when no user draft exists and Gemini is in the background (30-min cooldown, max 2/hour circuit breaker). When local physical confirmation gate is enabled, unattended remote draft clearing fails closed after 30s."
+            "默认并发 5（可调 1–15，对齐 Gemini 官方 15 任务并发硬上限）；独立项目并行，同项目或父子项目排队。发车受阻默认 10 分钟未进入运行队列即自动抛弃并报 queue_expired；正常串行等待前方在途任务默认总上限 30 分钟（避免无限堆积）。空闲自动重启与队列 L3 自愈重启均仅在无真实用户草稿且 Gemini 不在最前台时触发（冷却 30 分钟，1 小时最多 2 次熔断）。本地物理确认门禁开启后，远程无人值守清障将超时自动拒绝（Fail-Closed）。",
+            "Default concurrency is 5 (1–15, matching Gemini's official 15-task concurrency cap). Disjoint project directories run in parallel; overlapping paths serialize. Queued jobs blocked from entering Gemini expire after 10 min by default (error: queue_expired), while legitimately serialized jobs waiting behind active work have a 30-min total cap by default. Idle memory restart and L3 queue self-heal restart only trigger when no user draft exists and Gemini is in the background (30-min cooldown, max 2/hour circuit breaker). When local physical confirmation gate is enabled, unattended remote draft clearing fails closed after 30s."
           )
         )
         .foregroundStyle(.secondary)

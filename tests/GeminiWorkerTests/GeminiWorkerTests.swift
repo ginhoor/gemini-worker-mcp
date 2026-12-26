@@ -33,8 +33,11 @@ final class GeminiWorkerTests: XCTestCase {
     XCTAssertTrue(try db.claim("queued"))
     XCTAssertFalse(try db.claim("queued"))
 
-    // Configurable queue expiry: maxAge=0 must not expire old queued jobs; maxAge=3600 must expire them.
-    let staleTS = nowTS - 3700
+    // Configurable queue expiry: default 600s (10m) unblocked, 1800s (30m) serialized total cap;
+    // maxAge=0 must not expire unblocked queued jobs.
+    XCTAssertEqual(Preferences.defaultQueueExpireSeconds, 600)
+    XCTAssertEqual(Preferences.defaultSerializedQueueExpireSeconds, 1800)
+    let staleTS = nowTS - 650
     try db.exec(
       "INSERT INTO jobs(id,state,changed,created) VALUES(?,?,?,?)",
       [.text("stale-queued"), .text("queued"), .double(staleTS), .double(staleTS)])
@@ -45,13 +48,16 @@ final class GeminiWorkerTests: XCTestCase {
     try db.expireStaleQueued(maxAge: 0)
     XCTAssertEqual(try db.getJob("stale-queued").state, "queued")
 
-    try db.expireStaleQueued(maxAge: 3600)
+    let expiredRes = try db.expireStaleQueued()
+    XCTAssertEqual(expiredRes.unblocked, 1)
+    XCTAssertEqual(expiredRes.serialized, 0)
     let expired = try db.getJob("stale-queued")
     XCTAssertEqual(expired.state, "error")
     XCTAssertEqual(expired.error, "queue_expired")
     XCTAssertEqual(try db.getJob("fresh-queued").state, "queued")
 
-    // Serialized queued jobs (project overlap, same conversation, full capacity) must NOT falsely expire.
+    // Serialized queued jobs (project overlap, same conversation, full capacity) survive past
+    // the 10m unblocked timeout while active predecessors run, yet still expire at the 30m hard cap.
     let expiryDB = try QueueStore(at: dir.appendingPathComponent("expiry.sqlite"))
     let t0: Double = 1_800_000_000
     let reqRoot = #"{"op":"submit","mode":"task","folder":"/home/example","project":"/home/example/repo"}"#
@@ -84,8 +90,11 @@ final class GeminiWorkerTests: XCTestCase {
         .text("parent-chat"),
       ])
 
-    let t1 = t0 + 4000
-    try expiryDB.expireStaleQueued(maxAge: 3600, capacity: 5, nowTS: t1)
+    // At t0 + 700s (> 600s unblocked, < 1800s serialized cap): unrelated expires, serialized jobs survive & refresh.
+    let t1 = t0 + 700
+    let step1 = try expiryDB.expireStaleQueued(maxAge: 600, serializedMaxAge: 1800, capacity: 5, nowTS: t1)
+    XCTAssertEqual(step1.unblocked, 1)
+    XCTAssertEqual(step1.serialized, 0)
     XCTAssertEqual(try expiryDB.getJob("queued-same").state, "queued")
     XCTAssertEqual(try expiryDB.getJob("queued-same").changed, t1)
     XCTAssertEqual(try expiryDB.getJob("queued-child").state, "queued")
@@ -94,24 +103,46 @@ final class GeminiWorkerTests: XCTestCase {
     XCTAssertEqual(try expiryDB.getJob("queued-followup").state, "queued")
     XCTAssertEqual(try expiryDB.getJob("queued-followup").parent, "parent-chat")
 
+    // Once active-root finishes, queued-same/child do NOT immediately expire at t1 + 5,
+    // but DO expire once unblocked wait exceeds 600s (t1 + 605).
     try expiryDB.finish("active-root", "done", answer: "done")
-    try expiryDB.expireStaleQueued(maxAge: 3600, capacity: 5, nowTS: t1 + 5)
+    try expiryDB.expireStaleQueued(maxAge: 600, serializedMaxAge: 1800, capacity: 5, nowTS: t1 + 5)
     XCTAssertEqual(try expiryDB.getJob("queued-same").state, "queued")
     XCTAssertEqual(try expiryDB.getJob("queued-child").state, "queued")
 
-    try expiryDB.expireStaleQueued(maxAge: 3600, capacity: 5, nowTS: t1 + 3605)
+    try expiryDB.expireStaleQueued(maxAge: 600, serializedMaxAge: 1800, capacity: 5, nowTS: t1 + 605)
     XCTAssertEqual(try expiryDB.getJob("queued-same").state, "error")
     XCTAssertEqual(try expiryDB.getJob("queued-child").state, "error")
+    // Meanwhile queued-followup (still blocked by active-chat) stays alive at 1305s (< 1800s),
+    // then expires once total wait since created exceeds 1800s (t0 + 1805).
+    XCTAssertEqual(try expiryDB.getJob("queued-followup").state, "queued")
+    let stepCap = try expiryDB.expireStaleQueued(
+      maxAge: 600, serializedMaxAge: 1800, capacity: 5, nowTS: t0 + 1805)
+    XCTAssertEqual(stepCap.serialized, 1)
+    XCTAssertEqual(try expiryDB.getJob("queued-followup").state, "error")
+    XCTAssertEqual(try expiryDB.getJob("queued-followup").error, "queue_expired")
+    XCTAssertNil(try expiryDB.getJob("queued-followup").parent)
 
-    // Capacity limit protects queued jobs while active count >= capacity.
-    let t2 = t1 + 4000
+    // Capacity limit protects queued jobs past 10m while active count >= capacity,
+    // obeys serializedMaxAge=0 (unlimited) when explicitly disabled, and expires once unblocked.
+    let t2 = t0 + 4000
     try expiryDB.exec(
       "INSERT INTO jobs(id,created,changed,state,request) VALUES(?,?,?,?,?)",
       [.text("queued-cap"), .double(t2), .double(t2), .text("queued"), .text(reqOther)])
-    try expiryDB.expireStaleQueued(maxAge: 3600, capacity: 1, nowTS: t2 + 4000)
+    try expiryDB.expireStaleQueued(maxAge: 600, serializedMaxAge: 0, capacity: 1, nowTS: t2 + 4000)
     XCTAssertEqual(try expiryDB.getJob("queued-cap").state, "queued")
-    try expiryDB.expireStaleQueued(maxAge: 3600, capacity: 2, nowTS: t2 + 4000 + 3605)
+    try expiryDB.expireStaleQueued(maxAge: 600, serializedMaxAge: 0, capacity: 2, nowTS: t2 + 4000 + 605)
     XCTAssertEqual(try expiryDB.getJob("queued-cap").state, "error")
+
+    // Watch composerBlockerGrace avoids racing daemon 600s expiry at the exact same second.
+    XCTAssertEqual(
+      WorkerClient.effectiveComposerBlockerGrace(baseGrace: 600.0, queueExpireSeconds: 600), 615.0)
+    XCTAssertEqual(
+      WorkerClient.effectiveComposerBlockerGrace(baseGrace: 0.25, queueExpireSeconds: 600), 0.25)
+    XCTAssertEqual(
+      WorkerClient.effectiveComposerBlockerGrace(baseGrace: 600.0, queueExpireSeconds: 3600), 600.0)
+    XCTAssertEqual(
+      WorkerClient.effectiveComposerBlockerGrace(baseGrace: 600.0, queueExpireSeconds: 0), 600.0)
 
     // Launch failure disposition & QueueStore.requeue safety checks.
     XCTAssertEqual(launchFailureAction(code: "draft_present", pressed: true, isCanceled: false), .unconfirmed)
@@ -503,17 +534,20 @@ final class GeminiWorkerTests: XCTestCase {
     let prefs = try Preferences.load(cfg)
     XCTAssertEqual(prefs.customModels, ["oxygen", "pro"])
     XCTAssertEqual(prefs.queueExpireSeconds, 7200)
+    XCTAssertEqual(prefs.serializedQueueExpireSeconds, Preferences.defaultSerializedQueueExpireSeconds)
     XCTAssertEqual(prefs.language, .auto)
 
     var next = prefs
     next.language = .en
     next.task = "oxygen"
     next.maxRunning = 15
+    next.serializedQueueExpireSeconds = 2400
     try next.save(prefs, file: cfg)
     let reloaded = try Preferences.load(cfg)
     XCTAssertEqual(reloaded.language, .en)
     XCTAssertEqual(reloaded.task, "oxygen")
     XCTAssertEqual(reloaded.maxRunning, 15)
+    XCTAssertEqual(reloaded.serializedQueueExpireSeconds, 2400)
     let rawJSON = try JSONSerialization.jsonObject(with: Data(contentsOf: cfg)) as? [String: Any]
     XCTAssertEqual(rawJSON?["future"] as? Int, 1)
 

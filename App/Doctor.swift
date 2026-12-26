@@ -96,7 +96,11 @@ enum WorkerDoctor {
       let prefs = try Preferences.load(client.configURL)
       configValid = true
       configuredLang = prefs.language
-      addCheck("config", "ok", "max_running=\(prefs.maxRunning), fixed_home=\(prefs.fixedHome)")
+      addCheck(
+        "config",
+        "ok",
+        "max_running=\(prefs.maxRunning), fixed_home=\(prefs.fixedHome), queue_expire_s=\(prefs.queueExpireSeconds), serialized_queue_expire_s=\(prefs.serializedQueueExpireSeconds)"
+      )
     } catch let e as Problem {
       configErr = e.message
       addCheck("config", "fail", e.message)

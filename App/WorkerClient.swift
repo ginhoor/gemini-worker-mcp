@@ -1329,6 +1329,10 @@ struct WorkerClient {
       "aliases": aliases,
       "self_heal_auto_restart": (config["self_heal_auto_restart"] as? Bool)
         ?? Preferences.defaultSelfHealAutoRestart,
+      "queue_expire_seconds": (config["queue_expire_seconds"] as? Int)
+        ?? Preferences.defaultQueueExpireSeconds,
+      "serialized_queue_expire_seconds": (config["serialized_queue_expire_seconds"] as? Int)
+        ?? Preferences.defaultSerializedQueueExpireSeconds,
       "usage": usageSnapshot() ?? NSNull(),
     ]
 
@@ -1699,6 +1703,19 @@ struct WorkerClient {
     return 2.0
   }
 
+  /// Avoid racing `expireStaleQueued` at the exact same second (e.g. both 600s):
+  /// give the daemon a 15s margin to mark a stalled queued job `error: queue_expired`
+  /// so `watch` wakes cleanly with `event: "job_finished"` instead of `worker_blocked`.
+  static func effectiveComposerBlockerGrace(baseGrace: Double, queueExpireSeconds: Int) -> Double {
+    guard baseGrace > 0 else { return 0.0 }
+    guard queueExpireSeconds > 0 else { return baseGrace }
+    let expire = Double(queueExpireSeconds)
+    if baseGrace >= expire && baseGrace < expire + 15.0 {
+      return expire + 15.0
+    }
+    return baseGrace
+  }
+
   func result(
     jobID: String,
     waitSeconds: Int = 0,
@@ -1945,10 +1962,17 @@ struct WorkerClient {
           (hasQueued || hasGeminiRunning)
           ? blockerInfo(snap, ignorePaused: !hasQueued, ignoreComposerWait: false)
           : [:]
-        if composerBlockerGrace > 0, !composerBlocker.isEmpty {
+        let configuredQueueExpire =
+          (try? loadSettings()["queue_expire_seconds"] as? Int)
+          ?? Preferences.defaultQueueExpireSeconds
+        let effectiveComposerGrace = Self.effectiveComposerBlockerGrace(
+          baseGrace: composerBlockerGrace,
+          queueExpireSeconds: configuredQueueExpire
+        )
+        if effectiveComposerGrace > 0, !composerBlocker.isEmpty {
           if composerBlockedSince == nil {
             composerBlockedSince = nowMono
-          } else if nowMono - (composerBlockedSince ?? nowMono) >= composerBlockerGrace {
+          } else if nowMono - (composerBlockedSince ?? nowMono) >= effectiveComposerGrace {
             let waitedS = Int((nowMono - (composerBlockedSince ?? nowMono)).rounded())
             var out: [String: Any] = [
               "event": "worker_blocked",
