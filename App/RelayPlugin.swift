@@ -931,7 +931,7 @@ enum ClientIntegration {
 
     let relayCmdBody = """
       ---
-      description: "Enable quota-saving Gemini Worker Haiku subagent relay for this conversation (usage: /gemini-worker-relay [chat|task] [model])"
+      description: "开启或切换省额中继模式（用轻量 Haiku 子代理转发本会话给 Gemini App）。Enable quota-saving Gemini Worker Haiku subagent relay for this conversation (usage: /gemini-worker-relay [chat|task] [model])"
       ---
 
       Enable Gemini Worker relay mode for the current session using the `host_session_key` injected by the hook (or `default` if absent):
@@ -941,7 +941,7 @@ enum ClientIntegration {
 
     let offCmdBody = """
       ---
-      description: "Disable Gemini Worker subagent relay for this conversation and return to direct host responses."
+      description: "关闭当前会话的省额中继转发，恢复由当前主模型直接回复。Disable Gemini Worker subagent relay for this conversation and return to direct host responses."
       ---
 
       Run `"\(executablePath)" relay-state off --session <host_session_key>` and confirm relay mode is now off.

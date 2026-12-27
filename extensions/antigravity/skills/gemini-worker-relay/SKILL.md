@@ -1,6 +1,7 @@
 ---
 name: gemini-worker-relay
 description: >-
+  开启或切换省额中继模式（用轻量 flash_lite 子代理转发本会话给 Gemini App）。
   Configure or toggle quota-saving Gemini Worker flash_lite subagent relay mode
   for the current conversation (/gemini-worker-relay).
 ---
