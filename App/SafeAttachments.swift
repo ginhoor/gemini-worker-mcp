@@ -218,16 +218,3 @@ enum SafeAttachmentReader {
     try readAttachments(paths: paths).map(\.path)
   }
 }
-
-/// Returns true if a shell/tool command string references a protected secret path (e.g. .env, *.pem, id_rsa).
-func commandReferencesProtectedSecretPath(_ command: String) -> Bool {
-  let separators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'`;|&()<>="))
-  for rawToken in command.components(separatedBy: separators) {
-    let token = rawToken.trimmingCharacters(in: CharacterSet(charactersIn: ",:"))
-    guard !token.isEmpty, !token.hasPrefix("-") else { continue }
-    if SafeAttachmentReader.isProtectedSecretPath(token) {
-      return true
-    }
-  }
-  return false
-}

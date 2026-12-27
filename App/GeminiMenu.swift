@@ -6,11 +6,6 @@ import SwiftUI
 let defaultBundleID = "io.github.ginhoor.gemini-worker"
 
 final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
-  private enum ApprovalTrigger {
-    case automatic
-    case user(remember: Bool)
-  }
-
   private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
   private let menu = NSMenu()
   private let worker = DesktopQueue()
@@ -37,23 +32,21 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
   private let status = NSMenuItem(
     title: L("正在连接 Gemini…", "Connecting to Gemini…"), action: nil, keyEquivalent: "")
   private let review = NSMenuItem(
-    title: L("审核当前命令…", "Review Command…"), action: #selector(reviewCurrent), keyEquivalent: "")
+    title: L("打开 Gemini 处理授权…", "Open Gemini to Approve…"),
+    action: #selector(reviewCurrent), keyEquivalent: "")
   private var monitor: Monitor?
   private var escapeMonitor: GlobalEscapeMonitor?
   private var activePID: pid_t?
   private var connection = UUID()
   private var rules: ApprovalRules?
-  private var jevRequest: (id: UUID, candidate: CommandReview, task: Task<Void, Never>)?
   private var approving = false
   private var runningLocalScript = false
-  private var manualReviewRequested = false
-  private var unreadableNoticeDismissed = false
-  private var unreadableNoticeWork: DispatchWorkItem?
   private var stabilityCheckWork: DispatchWorkItem?
   private var reconnectWork: DispatchWorkItem?
   private var reconnectPID: pid_t?
   private var reconnectAttempts = 0
   private var scriptStability: [String: Date] = [:]
+  private var pendingLocalScripts: [CommandReview] = []
   private var presentedReviews: [CommandReview] = []
   private var attemptedReviews: [CommandReview] = []
   private var panel: CommandReviewPanel?
@@ -62,7 +55,9 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
   private lazy var reviewSound = NSSound(named: "Tink")
   private lazy var successSound = NSSound(named: "Hero")
   private lazy var failureSound = NSSound(named: "Basso")
-  private var pendingCount = 0
+  private var pendingGeminiCardsCount = 0
+  private var pendingLocalScriptsCount = 0
+  private var pendingCount: Int { pendingGeminiCardsCount + pendingLocalScriptsCount }
   private static let handledScriptHashesKey = "handledLocalScriptHashes"
   private var handledScriptHashes: [String] =
     UserDefaults.standard.stringArray(forKey: handledScriptHashesKey) ?? []
@@ -174,8 +169,6 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
   deinit {
     NSWorkspace.shared.notificationCenter.removeObserver(self)
     updateTimer?.invalidate()
-    jevRequest?.task.cancel()
-    unreadableNoticeWork?.cancel()
     stabilityCheckWork?.cancel()
     reconnectWork?.cancel()
     escapeMonitor?.stop()
@@ -227,7 +220,6 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
   private func reloadRules() {
     let current = try? ApprovalRules.load()
     if current != rules {
-      cancelJev()
       rules = current
     }
     monitor?.readScriptsEnabled = (rules?.markedScriptsEnabled == true)
@@ -237,41 +229,29 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     guard monitor != nil, !approving, !runningLocalScript else { return }
     if rules == nil {
       updateStatus(L("规则 JSON 无法读取，自动放行已暂停", "Cannot read rules.json; auto-allow paused"))
-    } else if rules?.allowsEverything == true {
+    } else if rules?.autoApprovesGeminiCard() == true {
       updateStatus(
-        pendingCount > 0
-          ? L("\(pendingCount) 条 Gemini 命令 · 全部自动允许中", "\(pendingCount) Gemini command(s) · Auto-allowing")
+        pendingGeminiCardsCount > 0
+          ? L(
+            "\(pendingGeminiCardsCount) 条 Gemini 授权 · 直通自动放行中",
+            "\(pendingGeminiCardsCount) Gemini card(s) · Pass-through auto-allowing")
           : L("正在监听 Gemini（全部自动允许）", "Watching Gemini (Auto-Allow On)"))
+    } else if pendingGeminiCardsCount > 0 {
+      updateStatus(
+        L(
+          "\(pendingGeminiCardsCount) 条 Gemini 授权待你在客户端处理",
+          "\(pendingGeminiCardsCount) Gemini approval(s) waiting in Gemini.app"))
+    } else if pendingLocalScriptsCount > 0 {
+      updateStatus(
+        L(
+          "\(pendingLocalScriptsCount) 条本机脚本待审核",
+          "\(pendingLocalScriptsCount) local script(s) pending review"))
     } else {
       updateStatus(
-        pendingCount > 0
-          ? L("\(pendingCount) 条 Gemini 命令待审核", "\(pendingCount) Gemini command(s) pending review")
-          : L("正在监听 Gemini", "Watching Gemini"))
+        L(
+          "正在监听 Gemini（授权由你在客户端决定）",
+          "Watching Gemini (Manual Approval in Gemini)"))
     }
-  }
-
-  @discardableResult
-  private func modifyRules(_ edit: (inout ApprovalRules) -> Void) -> Bool {
-    reloadRules()
-    guard var current = rules else {
-      updateStatus(L("规则 JSON 无法读取", "Cannot read rules.json"))
-      return false
-    }
-    edit(&current)
-    do {
-      try current.save()
-      reloadRules()
-      monitor?.scheduleScan()
-      return true
-    } catch {
-      updateStatus(L("无法保存规则 JSON", "Failed to save rules.json"))
-      return false
-    }
-  }
-
-  private func cancelJev() {
-    jevRequest?.task.cancel()
-    jevRequest = nil
   }
 
   private func refreshSystemPermissions() {
@@ -301,19 +281,17 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     monitor?.stopObserving()
     reconnectWork?.cancel()
     reconnectWork = nil
-    cancelJev()
     monitor = nil
     activePID = nil
     if pid != reconnectPID {
       reconnectPID = pid
       reconnectAttempts = 0
     }
-    pendingCount = 0
+    pendingGeminiCardsCount = 0
+    pendingLocalScriptsCount = 0
+    pendingLocalScripts.removeAll()
     presentedReviews.removeAll()
     attemptedReviews.removeAll()
-    manualReviewRequested = false
-    unreadableNoticeDismissed = false
-    cancelUnreadableNotice()
     approving = false
     hideReview()
     connection = UUID()
@@ -331,7 +309,6 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let currentConnection = connection
     let newMonitor = Monitor(
       pid: pid,
-      autoAllowReadOnly: false,
       readScriptsEnabled: rules?.markedScriptsEnabled == true
     ) { [weak self] count, reviews in
       guard let self, self.connection == currentConnection else { return }
@@ -378,6 +355,11 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     status.isEnabled = action != nil
     let busy = approving || runningLocalScript
     review.isHidden = pendingCount == 0
+    if pendingLocalScriptsCount > 0 {
+      review.title = L("审核本机脚本…", "Review Local Script…")
+    } else {
+      review.title = L("打开 Gemini 处理授权…", "Open Gemini to Approve…")
+    }
     review.isEnabled = monitor != nil && !busy
     refreshIcon()
   }
@@ -657,69 +639,33 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
       stabilityCheckWork?.cancel()
       stabilityCheckWork = nil
     }
-    pendingCount = cardCount + localScripts.count
-    presentedReviews.removeAll { old in !reviews.contains(where: old.matches) }
+    pendingGeminiCardsCount = cardCount
+    pendingLocalScriptsCount = localScripts.count
+    pendingLocalScripts = localScripts
+    presentedReviews.removeAll { old in !localScripts.contains(where: old.matches) }
     attemptedReviews.removeAll { old in !reviews.contains(where: old.matches) }
-    let unreadable = cardCount > cardReviews.count
-    if let request = jevRequest, !reviews.contains(where: request.candidate.matches) {
-      cancelJev()
-    }
-    if !unreadable {
-      unreadableNoticeDismissed = false
-      cancelUnreadableNotice()
-    }
-    if let displayed = panel?.review, !reviews.contains(where: displayed.matches) {
+    if let displayed = panel?.review, !localScripts.contains(where: displayed.matches) {
       if !runningLocalScript { hideReview() }
-    } else if panel != nil && panel?.review == nil && !unreadable {
-      hideReview()
     }
     guard !approving && !runningLocalScript else { return }
-    if rules == nil {
-      updateStatus(L("规则 JSON 无法读取，自动放行已暂停", "Cannot read rules.json; auto-allow paused"))
-    } else if unreadable {
-      updateStatus(L("已检测到请求，暂时读不到命令正文", "Command card detected; waiting for readable text"))
-    } else if rules?.allowsEverything == true {
-      updateStatus(
-        pendingCount > 0
-          ? L("\(pendingCount) 条 Gemini 命令 · 全部自动允许中", "\(pendingCount) Gemini command(s) · Auto-allowing")
-          : L("正在监听 Gemini（全部自动允许）", "Watching Gemini (Auto-Allow On)"))
-    } else {
-      updateStatus(
-        pendingCount > 0
-          ? L("\(pendingCount) 条 Gemini 命令待审核", "\(pendingCount) Gemini command(s) pending review")
-          : L("正在监听 Gemini", "Watching Gemini"))
-    }
+    refreshApprovalStatus()
 
-    if manualReviewRequested {
-      manualReviewRequested = false
-      if pendingCount > 0 {
-        showReview(reviews.first)
-      } else {
-        updateStatus(L("暂无待审核命令", "No pending commands"))
-      }
-      return
-    }
-    // An unreadable card or review in one window must not stall other windows.
-    if panel?.review == nil, jevRequest == nil, let rules, rules.allowsEverything,
+    // Pure pass-through for Gemini inline cards when Auto-Allow All is enabled:
+    // zero secondary content validation, never blocked by unreadable text or local script UI.
+    if let rules, rules.autoApprovesGeminiCard(),
       let next = cardReviews.first(where: { candidate in
-        rules.autoApprovesUnderYolo(candidate.command, isLocalScript: false)
-          && !attemptedReviews.contains(where: candidate.matches)
+        !attemptedReviews.contains(where: candidate.matches)
       })
     {
-      submitApproval(next, trigger: .automatic)
-      return
-    }
-    guard panel == nil else { return }
-    if jevRequest != nil {
-      updateStatus(L("Jev 正在审核命令…", "Jev is reviewing command…"))
-      return
-    }
-    if unreadable && !unreadableNoticeDismissed {
-      scheduleUnreadableNotice()
+      approveGeminiCard(next)
       return
     }
 
-    for candidate in reviews where !attemptedReviews.contains(where: candidate.matches) {
+    // Never pop up a secondary review window for Gemini cards when Auto-Allow is disabled;
+    // the user approves directly in Gemini.app.
+    guard allowMarked, panel == nil else { return }
+
+    for candidate in localScripts where !attemptedReviews.contains(where: candidate.matches) {
       if let script = candidate.localScript, !script.isComplete {
         let nowDate = Date()
         let firstSeen = scriptStability[script.id] ?? nowDate
@@ -733,117 +679,34 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
           continue
         }
       }
-      if let rules,
-        rules.autoApprovesUnderYolo(candidate.command, isLocalScript: candidate.isLocalScript)
-      {
-        axLog.notice("Auto-allowing command under allow-all mode")
-        submitApproval(candidate, trigger: .automatic)
-        return
-      }
-      if !candidate.isLocalScript && !candidate.isPermissionCard && rules?.allows(candidate.command) == true {
-        submitApproval(candidate, trigger: .automatic)
+      if let rules, rules.autoApprovesUnderYolo(candidate.command, isLocalScript: true) {
+        axLog.notice("Auto-executing marked local script under opt-in allow-all mode")
+        executeLocalScript(candidate)
         return
       }
       if !presentedReviews.contains(where: candidate.matches) {
-        if !candidate.isLocalScript && !candidate.isPermissionCard,
-          let rules, rules.shouldReviewWithJev(candidate.command)
-        {
-          reviewWithJev(candidate, rules: rules)
-          return
-        }
-        showReview(candidate)
+        showLocalScriptReview(candidate)
         return
       }
     }
   }
 
-  private func cancelUnreadableNotice() {
-    unreadableNoticeWork?.cancel()
-    unreadableNoticeWork = nil
-  }
-
-  private func scheduleUnreadableNotice() {
-    guard unreadableNoticeWork == nil else { return }
-    let notice = DispatchWorkItem { [weak self] in
-      guard let self else { return }
-      self.unreadableNoticeWork = nil
-      guard self.pendingCount > 0, !self.approving, !self.runningLocalScript, self.panel == nil,
-        !self.unreadableNoticeDismissed
-      else { return }
-      self.showReview(nil)
-    }
-    unreadableNoticeWork = notice
-    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(700), execute: notice)
-  }
-
   @objc private func reviewCurrent() {
-    guard let monitor, !approving, !runningLocalScript else { return }
+    guard !approving, !runningLocalScript else { return }
     if let panel {
       panel.orderFrontRegardless()
       return
     }
-    cancelJev()
-    manualReviewRequested = true
-    updateStatus(L("正在读取当前命令…", "Reading current command…"))
-    monitor.scheduleScan()
-  }
-
-  private func submitApproval(_ candidate: CommandReview, trigger: ApprovalTrigger) {
-    if candidate.isLocalScript {
-      executeLocalScript(candidate, trigger: trigger)
-    } else {
-      approve(candidate, trigger: trigger)
+    if let script = pendingLocalScripts.first {
+      showLocalScriptReview(script)
+      return
+    }
+    if let gemini = NSRunningApplication.runningApplications(withBundleIdentifier: geminiBundleID).first {
+      gemini.activate()
     }
   }
 
-  private func reviewWithJev(_ candidate: CommandReview, rules initialRules: ApprovalRules) {
-    let id = UUID()
-    let configuration = JevReview.configurationURL(at: initialRules.jevConfigurationPath)
-    let threshold = initialRules.effectiveJevThreshold
-    let instructions = initialRules.jevInstructions
-    updateStatus(L("Jev 正在审核命令…", "Jev is reviewing command…"))
-    let task = Task { @MainActor [weak self] in
-      let decision = await JevReview.review(
-        command: candidate.command, configuration: configuration,
-        threshold: threshold, instructions: instructions)
-      guard let self, self.jevRequest?.id == id else { return }
-      self.jevRequest = nil
-      self.reloadRules()
-      if self.rules?.allows(candidate.command) == true {
-        self.submitApproval(candidate, trigger: .automatic)
-      } else if case .approved(let score) = decision, let rules = self.rules,
-        rules.shouldReviewWithJev(candidate.command),
-        JevReview.configurationURL(at: rules.jevConfigurationPath) == configuration
-      {
-        axLog.notice("Jev approved command (score: \(score, privacy: .public))")
-        self.submitApproval(candidate, trigger: .automatic)
-      } else {
-        let notice: String
-        switch decision {
-        case .rejected(let score):
-          axLog.notice("Jev rejected command (score: \(score, privacy: .public))")
-          let formatted = String(format: "%.2f", score)
-          notice = L(
-            "Jev 未通过审核（安全分 \(formatted)），请人工核对下方命令。",
-            "Jev rejected this command (score \(formatted)). Please review manually.")
-        case .unavailable(let reason):
-          axLog.notice("Jev review unavailable: \(reason, privacy: .public)")
-          notice = L(
-            "Jev 审核未通过（\(reason)），请人工核对下方命令。",
-            "Jev review unavailable (\(reason)). Please review manually.")
-        case .approved:
-          notice = L("规则已变更，请人工核对下方命令。", "Rules changed during review. Please review manually.")
-        }
-        self.updateStatus(
-          L("\(self.pendingCount) 条 Gemini 命令待审核", "\(self.pendingCount) Gemini command(s) pending review")
-        )
-        self.showReview(candidate, notice: notice)
-      }
-    }
-    jevRequest = (id, candidate, task)
-  }
-
-  private func executeLocalScript(_ candidate: CommandReview, trigger: ApprovalTrigger) {
+  private func executeLocalScript(_ candidate: CommandReview) {
     guard let script = candidate.localScript, !runningLocalScript,
       !attemptedReviews.contains(where: candidate.matches)
     else { return }
@@ -857,16 +720,14 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
       let result = await LocalScriptRunner.run(candidate.command)
       guard let self else { return }
       self.runningLocalScript = false
-      self.pendingCount = max(0, self.pendingCount - 1)
+      self.pendingLocalScriptsCount = max(0, self.pendingLocalScriptsCount - 1)
+      self.pendingLocalScripts.removeAll { $0.matches(candidate) }
       let summaryLine = result.output
         .split(whereSeparator: \.isNewline)
         .map { $0.trimmingCharacters(in: .whitespaces) }
         .last { !$0.isEmpty }
       if result.succeeded {
         self.hideReview()
-        if case .user(let remember) = trigger {
-          _ = self.modifyRules { $0.recordManualApproval(candidate.command, remember: remember) }
-        }
         self.successSound?.play()
         self.updateStatus(L("本机脚本执行成功", "Local script succeeded"))
         self.showToast(
@@ -895,52 +756,33 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
   }
 
-  private func showReview(_ candidate: CommandReview?, notice: String? = nil) {
-    cancelUnreadableNotice()
-    if let panel,
-      (candidate == nil && panel.review == nil)
-        || (candidate.flatMap { panel.review?.matches($0) } == true)
-    {
+  private func showLocalScriptReview(_ candidate: CommandReview) {
+    guard candidate.isLocalScript else { return }
+    if let panel, panel.review.matches(candidate) {
       panel.orderFrontRegardless()
       return
     }
     hideReview()
     let firstPresentation: Bool
-    if let candidate, !presentedReviews.contains(where: candidate.matches) {
+    if !presentedReviews.contains(where: candidate.matches) {
       presentedReviews.append(candidate)
       firstPresentation = true
     } else {
       firstPresentation = false
     }
-    let isLocal = candidate?.isLocalScript == true
-    let isPermission = candidate?.isPermissionCard == true
-    let rememberAllowed =
-      !isLocal && !isPermission && (candidate.map { rules?.requiresReview($0.command) == false } ?? false)
-    let adbHost =
-      rememberAllowed
-      ? candidate.flatMap { adbConnectionHost($0.command, sdkRoots: rules?.sdkRoots ?? []) } : nil
-    let canRememberParts =
-      !isLocal && !isPermission && (candidate.flatMap { rules?.rememberableParts(in: $0.command) } != nil)
     let window = CommandReviewPanel(
-      review: candidate, rememberAllowed: canRememberParts, adbHost: adbHost,
-      notice: notice,
-      onApprove: { [weak self] remember in
-        guard let candidate else { return }
-        self?.submitApproval(candidate, trigger: .user(remember: remember))
-      },
-      onRetry: { [weak self] in
-        self?.monitor?.scheduleScan()
+      review: candidate,
+      onApprove: { [weak self] in
+        self?.executeLocalScript(candidate)
       },
       onDismiss: { [weak self] in
-        if candidate == nil {
-          self?.unreadableNoticeDismissed = true
-        } else if let script = candidate?.localScript {
+        if let script = candidate.localScript {
           self?.markScriptHandled(script.id)
         }
         self?.hideReview()
       })
     panel = window
-    axLog.notice("Showing Gemini command review")
+    axLog.notice("Showing local marked script review")
     window.center()
     window.orderFrontRegardless()
     if firstPresentation {
@@ -953,59 +795,38 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     panel = nil
   }
 
-  private func approve(_ candidate: CommandReview, trigger: ApprovalTrigger) {
-    guard let monitor, !approving,
+  private func approveGeminiCard(_ candidate: CommandReview) {
+    guard let monitor, !approving, !candidate.isLocalScript,
       !attemptedReviews.contains(where: candidate.matches)
     else { return }
     axLog.notice("Submitting Gemini command approval")
     approving = true
     attemptedReviews.append(candidate)
-    panel?.setProgress(L("正在向 Gemini 发送允许…", "Sending Allow to Gemini…"), canApprove: false)
-    updateStatus(L("正在确认当前命令…", "Confirming command…"))
+    updateStatus(L("正在直通放行 Gemini 授权…", "Passing through Gemini approval…"))
     monitor.approveReview(candidate) { [weak self, weak monitor] result in
       guard let self, let monitor, self.monitor === monitor else { return }
       self.approving = false
       var refresh = true
       switch result {
       case .changed:
-        self.panel?.setProgress(
-          L("Gemini 的命令卡片已变化。请重新打开审核。", "Command card changed in Gemini. Reopen review."),
-          canApprove: false)
-        self.updateStatus(L("当前命令已变化", "Command card changed"))
+        self.updateStatus(L("当前卡片已变化", "Approval card changed"))
       case .pressed(_, true):
-        self.hideReview()
-        var saved = true
-        if case .user(let remember) = trigger {
-          saved = self.modifyRules { rules in
-            rules.recordManualApproval(candidate.command, remember: remember)
-          }
-        } else {
-          log(
-            candidate.isPermissionCard
-              ? "已自动放行前台会话中的 Gemini 权限确认卡片。"
-              : "已自动放行前台会话中的 Gemini 命令确认卡片。")
-        }
-        self.pendingCount = max(0, self.pendingCount - 1)
+        log(
+          candidate.isPermissionCard
+            ? "已自动放行前台会话中的 Gemini 权限确认卡片。"
+            : "已自动放行前台会话中的 Gemini 命令确认卡片。")
+        self.pendingGeminiCardsCount = max(0, self.pendingGeminiCardsCount - 1)
         self.updateStatus(
-          saved
-            ? (candidate.isPermissionCard
-              ? L("已确认 Gemini 权限卡片关闭", "Permission card approved & dismissed")
-              : L("已确认原命令卡片关闭", "Command card approved & dismissed"))
-            : L("已允许，但审批记录未保存", "Allowed, but failed to save rules"))
+          candidate.isPermissionCard
+            ? L("已确认 Gemini 权限卡片关闭", "Permission card approved & dismissed")
+            : L("已确认原命令卡片关闭", "Command card approved & dismissed"))
       case .pressed(let error, false):
         let uncertain = error == .success || error == .cannotComplete
         if !uncertain {
-          if self.panel == nil {
-            self.showReview(candidate)
-          }
           self.attemptedReviews.removeAll(where: candidate.matches)
           refresh = false
         }
-        self.panel?.setProgress(
-          uncertain
-            ? L("已向 Gemini 发送允许，尚未确认关闭。请检查 Gemini。", "Sent Allow, waiting for dismissal. Check Gemini.")
-            : L("Gemini 未接受点击（\(error.rawValue)）。可再点一次。", "Click rejected (\(error.rawValue)). Try again."),
-          canApprove: !uncertain)
+        log("自动放行 Gemini 卡片未确认关闭（AXError \(error.rawValue)）。")
         self.updateStatus(
           L("AXPress 返回 \(error.rawValue)，请查看 Gemini", "AXPress returned \(error.rawValue); check Gemini"))
       }
@@ -1017,35 +838,27 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
 }
 
 private final class CommandReviewPanel: NSPanel, NSWindowDelegate {
-  let review: CommandReview?
-  private let onApprove: (Bool) -> Void
-  private let onRetry: () -> Void
+  let review: CommandReview
+  private let onApprove: () -> Void
   private let onDismiss: () -> Void
   private let progress = NSTextField(wrappingLabelWithString: "")
   private var approvalButtons: [NSButton] = []
 
   init(
-    review: CommandReview?, rememberAllowed: Bool, adbHost: String?, notice: String? = nil,
-    onApprove: @escaping (Bool) -> Void, onRetry: @escaping () -> Void,
+    review: CommandReview,
+    onApprove: @escaping () -> Void,
     onDismiss: @escaping () -> Void
   ) {
     self.review = review
     self.onApprove = onApprove
-    self.onRetry = onRetry
     self.onDismiss = onDismiss
     super.init(
-      contentRect: NSRect(
-        x: 0, y: 0, width: review == nil ? 440 : 620, height: review == nil ? 120 : 390),
+      contentRect: NSRect(x: 0, y: 0, width: 620, height: 390),
       styleMask: [.titled, .closable, .nonactivatingPanel],
       backing: .buffered,
       defer: false
     )
-    title =
-      review?.isLocalScript == true
-      ? L("审核本机执行脚本", "Review Local Script")
-      : (review?.isPermissionCard == true
-        ? L("审核 Gemini 权限请求", "Review Gemini Permission")
-        : L("审核 Gemini 命令", "Review Gemini Command"))
+    title = L("审核本机执行脚本", "Review Local Script")
     level = .floating
     collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
     isReleasedWhenClosed = false
@@ -1053,31 +866,10 @@ private final class CommandReviewPanel: NSPanel, NSWindowDelegate {
     becomesKeyOnlyIfNeeded = true
     delegate = self
 
-    guard let review else {
-      let message = NSTextField(
-        wrappingLabelWithString: L(
-          "检测到待审请求，但 Gemini 暂未提供可读的命令正文。",
-          "Pending approval detected, but Gemini has not exposed readable command text yet."))
-      let dismiss = ReviewButton(title: L("关闭", "Close"), target: self, action: #selector(dismiss))
-      let retry = ReviewButton(title: L("重新读取", "Retry"), target: self, action: #selector(retry))
-      let buttons = NSStackView(views: [dismiss, retry])
-      buttons.spacing = 8
-      let stack = addContent([message, buttons])
-      message.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-      return
-    }
-
-    let defaultDescription =
-      review.isLocalScript
-      ? L(
+    let description = NSTextField(
+      wrappingLabelWithString: L(
         "核对下方带 # gemini-worker:run 标记的脚本，再决定是否在本机执行。",
-        "Review the # gemini-worker:run script below before running it locally.")
-      : (review.isPermissionCard
-        ? L(
-          "核对下方 Gemini 内嵌权限请求，再决定是否点击「允许」。",
-          "Review the inline Gemini permission request below before clicking Allow.")
-        : L("核对下方命令，再决定是否允许这次执行。", "Review the command below before approving it."))
-    let description = NSTextField(wrappingLabelWithString: notice ?? defaultDescription)
+        "Review the # gemini-worker:run script below before running it locally."))
     let scroll = NSScrollView()
     scroll.hasVerticalScroller = true
     scroll.borderType = .bezelBorder
@@ -1089,43 +881,19 @@ private final class CommandReviewPanel: NSPanel, NSWindowDelegate {
     command.textContainerInset = NSSize(width: 10, height: 8)
     command.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
     command.string = review.displayCommand
-    command.setAccessibilityLabel(L("Gemini 命令内容", "Gemini command content"))
+    command.setAccessibilityLabel(L("本机脚本内容", "Local script content"))
     scroll.documentView = command
 
-    let rememberable = rememberAllowed
     let later = ReviewButton(title: L("稍后", "Later"), target: self, action: #selector(dismiss))
-    let allowTitle =
-      review.isLocalScript
-      ? L("在本机执行", "Run Locally")
-      : (rememberable ? L("允许并记住", "Allow & Remember") : L("允许", "Allow"))
     let allow = ReviewButton(
-      title: allowTitle, target: self,
-      action: rememberable ? #selector(rememberAndAllow) : #selector(allowOnce))
+      title: L("在本机执行", "Run Locally"), target: self, action: #selector(runScript))
     approvalButtons.append(allow)
     let buttons = NSStackView(views: [later, allow])
     buttons.spacing = 8
 
-    if review.isLocalScript {
-      progress.stringValue = L(
-        "将在本机 zsh 中执行（支持联网），输出记录在 last-run.log。",
-        "Will execute in local /bin/zsh; output is saved to last-run.log.")
-    } else if let adbHost {
-      let rememberDevice = ReviewButton(
-        title: L("允许并记住设备地址", "Allow & Trust ADB Host"),
-        target: self, action: #selector(rememberAndAllow))
-      buttons.addArrangedSubview(rememberDevice)
-      approvalButtons.append(rememberDevice)
-      progress.stringValue = L(
-        "记住 \(adbHost) 的 ADB 连接和设备列表，端口变化后仍可放行。",
-        "Remember ADB connect & device listing for \(adbHost) across port changes.")
-    } else {
-      progress.stringValue =
-        review.isPermissionCard
-        ? L("仅适用于当前这张 Gemini 权限确认卡片。", "Applies only to this Gemini permission card.")
-        : (rememberable
-          ? L("会分别记住每条完整命令，下次组合时仍可复用。", "Each exact command will be remembered for reuse.")
-          : L("适用于当前这张命令卡片。", "Applies only to this command card."))
-    }
+    progress.stringValue = L(
+      "将在本机 zsh 中执行（支持联网），输出记录在 last-run.log。",
+      "Will execute in local /bin/zsh; output is saved to last-run.log.")
     progress.textColor = .secondaryLabelColor
     let stack = addContent([description, scroll, progress, buttons])
     NSLayoutConstraint.activate([
@@ -1164,9 +932,7 @@ private final class CommandReviewPanel: NSPanel, NSWindowDelegate {
   }
 
   @objc private func dismiss() { onDismiss() }
-  @objc private func retry() { onRetry() }
-  @objc private func allowOnce() { onApprove(false) }
-  @objc private func rememberAndAllow() { onApprove(true) }
+  @objc private func runScript() { onApprove() }
 }
 
 private final class ReviewButton: NSButton {

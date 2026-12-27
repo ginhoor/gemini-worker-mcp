@@ -166,10 +166,6 @@ func collectAXButtonTexts(from children: [AXUIElement], maxDepth: Int = 2, limit
     }
     return result
 }
-let readOnlyCommands = ["/usr/bin/true", "/bin/pwd", "/usr/bin/uname -m"]
-let defaultReadOnlyCommands = Set(readOnlyCommands)
-let defaultADBSDKRoots: Set<String> = ["Library/Android/sdk", "android-sdk"]
-
 func axValue(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
     var result: CFTypeRef?
     guard AXUIElementCopyAttributeValue(element, attribute as CFString, &result) == .success else {
@@ -195,134 +191,6 @@ private func axChildTail(_ element: AXUIElement, limit: Int) -> [AXUIElement]? {
 
 func log(_ message: String) {
     WorkerLogger.info(message)
-}
-
-func allowsReadOnlyCommand(_ command: String?, allowed: Set<String> = defaultReadOnlyCommands) -> Bool {
-    guard let command else { return false }
-    if allowed.contains(command) { return true }
-
-    let parts = diagnosticCommandParts(command)
-    guard parts.count > 1 else { return false }
-    return parts.allSatisfy(allowed.contains)
-}
-
-func diagnosticCommandParts(_ command: String) -> [String] {
-    let separatorSpacing = CharacterSet(charactersIn: " \t")
-    let separators = #"(?:&&|;)(?:[ \t]*\n)*|(?:\n[ \t]*)+"#
-    return command.replacingOccurrences(of: separators, with: ";", options: .regularExpression)
-        .split(separator: ";", omittingEmptySubsequences: false)
-        .map { $0.trimmingCharacters(in: separatorSpacing) }
-}
-
-func approvalCommandParts(_ command: String, sdkRoots: Set<String>) -> [String] {
-    let parts = diagnosticCommandParts(command)
-    var grouped: [String] = []
-    var index = 0
-    while index < parts.count {
-        let part = parts[index]
-        // Treat known SDK setup statements and their ADB operation as one unit.
-        if part.hasPrefix("export "), index + 5 <= parts.count {
-            let setupAndADB = parts[index..<(index + 5)].joined(separator: "\n")
-            if adbConnection(setupAndADB, sdkRoots: sdkRoots) != nil ||
-                adbDeviceListCommand(setupAndADB, sdkRoots: sdkRoots) != nil {
-                grouped.append(setupAndADB)
-                index += 5
-                continue
-            }
-        }
-        grouped.append(part)
-        index += 1
-    }
-    return grouped
-}
-
-func canRememberCommand(_ command: String) -> Bool {
-    if localDiagnosticOperation(command) != nil { return true }
-
-    let words = command.split(separator: " ", omittingEmptySubsequences: false)
-    guard words.count >= 4, words[0] == "adb", words[1] == "-s" else { return false }
-    let endpoint = words[2].split(separator: ":", omittingEmptySubsequences: false)
-    guard endpoint.count == 2, endpoint[1].utf8.allSatisfy({ (48...57).contains($0) }),
-          let port = UInt16(endpoint[1]), port > 0 else { return false }
-    let address = endpoint[0].split(separator: ".", omittingEmptySubsequences: false)
-    guard address.count == 4, address.allSatisfy({ part in
-        !part.isEmpty && part.utf8.allSatisfy { (48...57).contains($0) } && UInt8(part) != nil
-    }) else { return false }
-    let arguments = Array(words.dropFirst(3))
-    return arguments == ["get-state"] || arguments == ["shell", "wm", "size"] ||
-        arguments == ["shell", "wm", "density"]
-}
-
-func rememberableCommandParts(_ command: String) -> [String]? {
-    let parts = diagnosticCommandParts(command)
-    return parts.allSatisfy(canRememberCommand) ? parts : nil
-}
-
-func isRememberedCommand(_ command: String, remembered: Set<String>, builtIns: Set<String>) -> Bool {
-    guard let parts = rememberableCommandParts(command) else { return false }
-    return parts.allSatisfy { remembered.contains($0) || builtIns.contains($0) }
-}
-
-// Gemini can flatten line breaks in its accessibility text.
-private let adbWorkflowSeparator = #"(?:[ \t]*(?:&&|;)[ \t\n]*|[ \t\n]+)"#
-private let adbSDKSetup = [
-        #"export[ \t]+ANDROID_HOME="\$HOME/([A-Za-z0-9_./ -]+)""#,
-        #"export[ \t]+ANDROID_USER_HOME="\$HOME/\.android""#,
-        #"unset[ \t]+ANDROID_PREFS_ROOT"#,
-        #"export[ \t]+PATH="\$ANDROID_HOME/platform-tools:\$PATH""#,
-].joined(separator: adbWorkflowSeparator) + adbWorkflowSeparator
-private let adbConnectionPattern = try! NSRegularExpression(
-    pattern: "\\A[ \\t\\n]*(?:\(adbSDKSetup))?adb[ \\t]+connect[ \\t]+([0-9]{1,3}(?:\\.[0-9]{1,3}){3}):([0-9]{1,5})(?:[ \\t]*\\|\\|[ \\t]*true)?(?:\(adbWorkflowSeparator)(adb[ \\t]+devices(?:[ \\t]+(-l))?))?[ \\t\\n]*\\z"
-)
-private let adbDeviceListPattern = try! NSRegularExpression(
-    pattern: "\\A[ \\t\\n]*(?:\(adbSDKSetup))?adb[ \\t]+devices(?:[ \\t]+(-l))?[ \\t\\n]*\\z"
-)
-
-func adbDeviceListCommand(_ command: String, sdkRoots: Set<String>) -> String? {
-    guard let match = adbDeviceListPattern.firstMatch(in: command, range: NSRange(command.startIndex..., in: command)) else {
-        return nil
-    }
-    if let sdkRange = Range(match.range(at: 1), in: command),
-       !sdkRoots.contains(String(command[sdkRange])) { return nil }
-    return match.range(at: 2).location == NSNotFound ? "adb devices" : "adb devices -l"
-}
-
-struct ADBConnection {
-    let host: String
-    let port: UInt16
-    let devicesCommand: String?
-
-    var commands: [String] {
-        let connect = "adb connect \(host):\(port)"
-        return devicesCommand.map { [connect, $0] } ?? [connect]
-    }
-}
-
-func adbConnection(_ command: String, sdkRoots: Set<String> = defaultADBSDKRoots) -> ADBConnection? {
-    guard let match = adbConnectionPattern.firstMatch(in: command, range: NSRange(command.startIndex..., in: command)),
-          let hostRange = Range(match.range(at: 2), in: command),
-          let portRange = Range(match.range(at: 3), in: command),
-          let port = UInt16(command[portRange]), port > 0, String(port) == command[portRange] else { return nil }
-    if let sdkRange = Range(match.range(at: 1), in: command),
-       !sdkRoots.contains(String(command[sdkRange])) { return nil }
-    let host = command[hostRange]
-    guard host.split(separator: ".").allSatisfy({ part in
-        guard let byte = UInt8(part) else { return false }
-        return String(byte) == part
-    }) else { return nil }
-    let devicesCommand = match.range(at: 4).location == NSNotFound ? nil :
-        (match.range(at: 5).location == NSNotFound ? "adb devices" : "adb devices -l")
-    return ADBConnection(host: String(host), port: port, devicesCommand: devicesCommand)
-}
-
-func adbConnectionHost(_ command: String, sdkRoots: Set<String> = defaultADBSDKRoots) -> String? {
-    adbConnection(command, sdkRoots: sdkRoots)?.host
-}
-
-func isTrustedADBConnection(_ command: String, hosts: Set<String>, sdkRoots: Set<String> = defaultADBSDKRoots) -> Bool {
-    guard !hosts.isEmpty else { return false }
-    if let host = adbConnectionHost(command, sdkRoots: sdkRoots) { return hosts.contains(host) }
-    return adbDeviceListCommand(command, sdkRoots: sdkRoots) != nil
 }
 
 struct Node {
@@ -759,7 +627,9 @@ struct Prompt {
         return value
     }
 
-    func recheck(text: String) -> Prompt? {
+    /// Structural-only recheck: confirms the exact same card and enabled Allow button are still
+    /// present without any modal macOS AXSheet covering the window. Does not inspect command text.
+    func recheck() -> Prompt? {
         let current: Prompt?
         if isMCPConnectSheet {
             current = Prompt(mcpConnectSheet: card)
@@ -776,14 +646,8 @@ struct Prompt {
         guard let current,
               current.kind == kind,
               CFEqual(current.allow, allow),
-              (axValue(current.allow, kAXEnabledAttribute) as? Bool) != false,
-              let currentText = current.reviewText,
-              text.utf8.elementsEqual(currentText.utf8) else { return nil }
+              (axValue(current.allow, kAXEnabledAttribute) as? Bool) != false else { return nil }
         return current
-    }
-
-    func recheck(command: String) -> Prompt? {
-        recheck(text: command)
     }
 }
 
@@ -796,7 +660,7 @@ struct CommandReview {
     let target: ReviewTarget
     let command: String
 
-    init(prompt: Prompt, command: String) {
+    init(prompt: Prompt, command: String = "") {
         self.target = .geminiCard(prompt)
         self.command = command
     }
@@ -829,7 +693,7 @@ struct CommandReview {
     func matches(_ other: CommandReview) -> Bool {
         switch (target, other.target) {
         case (.geminiCard(let a), .geminiCard(let b)):
-            return CFEqual(a.allow, b.allow) && command.utf8.elementsEqual(other.command.utf8)
+            return CFEqual(a.allow, b.allow)
         case (.localScript(let a), .localScript(let b)):
             return a.id == b.id
         default:
@@ -1111,27 +975,26 @@ func findGeminiMCPConnectSheet(inApplication app: AXUIElement) -> Prompt? {
 @discardableResult
 func tryAutoApproveGeminiMCPConnectSheet(in app: AXUIElement) -> Bool {
     guard canDrive(app),
-          let rules = try? ApprovalRules.loadOrMigrate(), rules.allowsEverything,
-          let sheetPrompt = findGeminiMCPConnectSheet(inApplication: app),
-          let reviewText = sheetPrompt.reviewText,
-          rules.autoApprovesUnderYolo(reviewText, isLocalScript: false)
+          let rules = try? ApprovalRules.loadOrMigrate(),
+          rules.autoApprovesGeminiCard(),
+          let sheetPrompt = findGeminiMCPConnectSheet(inApplication: app)
     else { return false }
-    if pressAndConfirmInlinePrompt(sheetPrompt, expectedText: reviewText) {
+    if pressAndConfirmInlinePrompt(sheetPrompt) {
         log("已自动确认 Gemini 本地 MCP 扩展关联弹窗（关联）。")
         return true
     }
     return false
 }
 
-func findFirstGeminiPrompt(in rows: [AXUIElement], maxBudgetPerRow: Int = 72) -> Prompt? {
+func findFirstGeminiPrompt(in rows: [AXUIElement], maxBudgetPerRow: Int = 256) -> Prompt? {
     let branches: Set<String> = [kAXRowRole, kAXCellRole, kAXGroupRole, kAXScrollAreaRole, kAXListRole]
-    let deadline = ProcessInfo.processInfo.systemUptime + 0.8
+    let deadline = ProcessInfo.processInfo.systemUptime + 1.2
     for rowElement in rows.reversed() {
         var stack = [Node(rowElement)]
         for _ in 0..<maxBudgetPerRow {
             guard ProcessInfo.processInfo.systemUptime < deadline, let node = stack.popLast() else { break }
             guard !node.children.isEmpty else { continue }
-            let children = node.children.suffix(24).map(Node.init)
+            let children = node.children.suffix(32).map(Node.init)
             if let prompt = Prompt(card: node.element, children: children) {
                 return prompt
             }
@@ -1144,8 +1007,8 @@ func findFirstGeminiPrompt(in rows: [AXUIElement], maxBudgetPerRow: Int = 72) ->
 }
 
 @discardableResult
-func pressAndConfirmInlinePrompt(_ prompt: Prompt, expectedText: String) -> Bool {
-    guard let confirmed = prompt.recheck(text: expectedText),
+func pressAndConfirmInlinePrompt(_ prompt: Prompt) -> Bool {
+    guard let confirmed = prompt.recheck(),
           (axValue(confirmed.allow, kAXEnabledAttribute) as? Bool) == true
     else { return false }
     AXUIElementSetMessagingTimeout(confirmed.allow, 2)
@@ -1154,7 +1017,7 @@ func pressAndConfirmInlinePrompt(_ prompt: Prompt, expectedText: String) -> Bool
     for _ in 0..<6 {
         var roleRef: CFTypeRef?
         let allowState = AXUIElementCopyAttributeValue(confirmed.allow, kAXRoleAttribute as CFString, &roleRef)
-        if allowState == .invalidUIElement || confirmed.recheck(text: expectedText) == nil {
+        if allowState == .invalidUIElement || confirmed.recheck() == nil {
             return true
         }
         Thread.sleep(forTimeInterval: 0.12)
@@ -1168,7 +1031,6 @@ final class Monitor {
         set { UserDefaults.standard.set(!newValue, forKey: "disableBackgroundVisits") }
     }
     private let application: AXUIElement
-    private let autoAllowReadOnly: Bool
     private let onPrompts: ((Int, [CommandReview]) -> Void)?
     private var observer: AXObserver?
     private var watched: [AXUIElement] = []
@@ -1195,12 +1057,10 @@ final class Monitor {
 
     init(
         pid: pid_t,
-        autoAllowReadOnly: Bool,
         readScriptsEnabled: Bool = false,
         onPrompts: ((Int, [CommandReview]) -> Void)? = nil
     ) {
         self.application = AXUIElementCreateApplication(pid)
-        self.autoAllowReadOnly = autoAllowReadOnly
         self.readScriptsEnabled = readScriptsEnabled
         self.onPrompts = onPrompts
         AXUIElementSetMessagingTimeout(application, 0.5)
@@ -1404,7 +1264,7 @@ final class Monitor {
             let watchRow = offset < 5
             var remainingWatches = 6
             var stack = [row]
-            let budget = watchRow ? 72 : 24
+            let budget = watchRow ? 200 : 24
             var markedReplyText: String?
             var copyResponseButton: AXUIElement?
             for _ in 0..<budget {
@@ -1427,7 +1287,7 @@ final class Monitor {
                     }
                 }
                 guard !node.children.isEmpty else { continue }
-                let children = node.children.suffix(watchRow ? 24 : 14).map(Node.init)
+                let children = node.children.suffix(watchRow ? 32 : 14).map(Node.init)
                 if foundPrompt == nil, let prompt = Prompt(card: node.element, children: children) {
                     containers.append(node.element)
                     foundPrompt = prompt
@@ -1541,17 +1401,7 @@ final class Monitor {
         var cardCount = 0
         for prompt in prompts {
             let wasHandled = handled.contains { CFEqual($0, prompt.allow) }
-            if !wasHandled, prompt.kind == .command, autoAllowReadOnly, let command = prompt.command,
-               allowsReadOnlyCommand(command), let current = prompt.recheck(command: command),
-               (axValue(current.allow, kAXEnabledAttribute) as? Bool) == true {
-                handled.append(current.allow)
-                let result = AXUIElementPerformAction(current.allow, kAXPressAction as CFString)
-                if result == .success {
-                    log("已向 Gemini 发送「允许」：\(command)")
-                    continue
-                }
-                log("AXPress 返回 \(result.rawValue)，请在 Gemini 中核对状态。")
-            } else if !wasHandled {
+            if !wasHandled {
                 handled.append(prompt.allow)
                 log(prompt.kind == .permission
                     ? "Gemini 有一条内嵌权限确认请求等待处理。"
@@ -1559,18 +1409,12 @@ final class Monitor {
             }
 
             cardCount += 1
-            if let reviewText = prompt.reviewText {
-                reviews.append(CommandReview(prompt: prompt, command: reviewText))
-            }
+            reviews.append(CommandReview(prompt: prompt, command: prompt.reviewText ?? prompt.title ?? ""))
         }
         for script in scripts {
             reviews.append(CommandReview(localScript: script))
         }
         if let onPrompts {
-            let readableCards = reviews.filter { !$0.isLocalScript }.count
-            if cardCount > readableCards {
-                axLog.notice("Gemini command card found without readable command text")
-            }
             DispatchQueue.main.async { onPrompts(cardCount, reviews) }
         }
         updateSubscriptions(containers)
@@ -1586,7 +1430,7 @@ final class Monitor {
     }
 
     private func visitPendingConversation() {
-        guard Self.backgroundEnabled, (try? ApprovalRules.loadOrMigrate())?.allowsEverything == true else { return }
+        guard Self.backgroundEnabled, (try? ApprovalRules.loadOrMigrate())?.autoApprovesGeminiCard() == true else { return }
         let windows = geminiMainWindows(application)
         let sidebars = windows.compactMap(Sidebar.init)
         let visible = Set(sidebars.map(\.selected))
@@ -1648,21 +1492,19 @@ final class Monitor {
                 return
             }
             var ignored: [AXUIElement] = []
-            guard let prompt = findRecentItems(in: conversation, watching: &ignored, readScripts: false).prompt,
-                  let reviewText = prompt.reviewText else { continue }
+            guard let prompt = findRecentItems(in: conversation, watching: &ignored, readScripts: false).prompt else { continue }
             guard Self.backgroundEnabled, let rules = try? ApprovalRules.loadOrMigrate(),
-                  rules.autoApprovesUnderYolo(reviewText, isLocalScript: false),
+                  rules.autoApprovesGeminiCard(),
                   canSwitch(window), Sidebar.selectedID(in: window) == id,
-                  let confirmed = prompt.recheck(text: reviewText) else { return }
-            let result = pressReviewedPrompt(CommandReview(prompt: confirmed, command: reviewText))
+                  let confirmed = prompt.recheck() else { return }
+            let result = pressReviewedPrompt(
+                CommandReview(prompt: confirmed, command: confirmed.reviewText ?? confirmed.title ?? ""))
             if case .pressed(_, dismissed: true) = result {
                 sidebarQueue.deferVisit(id, until: now + 5)
                 axLog.notice("Background approval card dismissed")
                 log(confirmed.kind == .permission
                     ? "已自动放行后台会话中的 Gemini 权限确认卡片。"
                     : "已自动放行后台会话中的 Gemini 命令确认卡片。")
-                Thread.sleep(forTimeInterval: 0.35)
-                _ = tryAutoApproveGeminiMCPConnectSheet(in: application)
                 // If additional red-flag conversations are still waiting, follow up quickly instead of waiting 12s.
                 if pending.contains(where: { $0 != id && !visible.contains($0) }) {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
@@ -1698,20 +1540,20 @@ final class Monitor {
     private func pressReviewedPrompt(_ review: CommandReview) -> ApprovalResult {
         guard case .geminiCard(let prompt) = review.target else { return .changed }
         let current: Prompt
-        if let original = prompt.recheck(command: review.command) {
+        if let original = prompt.recheck() {
             current = original
         } else {
             let latest = findPrompts().prompts.filter {
                 CFEqual($0.card, prompt.card) ||
                     (CFEqual($0.allow, prompt.allow))
             }
-            guard latest.count == 1, let refreshed = latest.first?.recheck(command: review.command) else {
+            guard latest.count == 1, let refreshed = latest.first?.recheck() else {
                 axLog.notice("Review target changed before AXPress")
                 return .changed
             }
             current = refreshed
         }
-        let attempt = CommandReview(prompt: current, command: review.command)
+        let attempt = CommandReview(prompt: current, command: current.reviewText ?? current.title ?? "")
         guard !pressed.contains(where: attempt.matches) else { return .changed }
         guard (axValue(current.allow, kAXEnabledAttribute) as? Bool) == true else {
             axLog.notice("Allow button unavailable before AXPress")
@@ -1727,8 +1569,10 @@ final class Monitor {
         for _ in 0..<6 {
             var roleRef: CFTypeRef?
             let allowState = AXUIElementCopyAttributeValue(current.allow, kAXRoleAttribute as CFString, &roleRef)
-            if allowState == .invalidUIElement || current.recheck(text: review.command) == nil {
+            if allowState == .invalidUIElement || current.recheck() == nil {
                 axLog.notice("Approved card dismissed")
+                Thread.sleep(forTimeInterval: 0.35)
+                _ = tryAutoApproveGeminiMCPConnectSheet(in: application)
                 return .pressed(result, dismissed: true)
             }
             Thread.sleep(forTimeInterval: 0.12)

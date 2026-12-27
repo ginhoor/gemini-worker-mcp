@@ -14,7 +14,9 @@
 ### Security Defaults & Guardrails
 1. **Marked Local Scripts (`# gemini-worker:run`) Are Opt-In (`false` by Default)**:
    - Disabled by default to prevent indirect prompt injection from untrusted repositories from triggering local `/bin/zsh` execution.
-   - Even if you enable *Auto-allow all Gemini command cards*, local marked scripts remain gated behind a separate explicit opt-in toggle (`autoApproveMarkedScripts`) and always respect `reviewCommands`.
+   - Even if you enable *Auto-allow all Gemini cards (pass-through)*, local marked scripts remain gated behind a separate explicit opt-in toggle (`autoApproveMarkedScripts`).
+   - Gemini inline command, permission, and extension cards perform **zero secondary content validation**: decisions belong strictly to the user (pass-through auto-allow when enabled, or native manual approval directly in Gemini.app with no secondary Worker popup when disabled). Structural UI boundaries still never click macOS system sheets or interactive question cards.
+   - `SafeAttachmentReader` protected secret-path checks apply strictly to local `--attach` file reads, never to Gemini inline command cards.
    - Local script executions run in an isolated process group (`POSIX_SPAWN_SETPGROUP`) with bounded output capture and full process-group termination (`SIGTERM` → `SIGKILL`) on timeout.
 2. **No Automatic Unblocking**:
    - `clear_blocker` requires explicit boolean `confirm_clear: true` (strictly validated as JSON boolean, rejecting numeric truthy values) and never clicks Send or approves macOS system permission sheets.
@@ -28,9 +30,6 @@
 ### Optional Hardened Remote HTTP MCP (`GeminiWorker mcp-http`)
 - **Disabled by default**: the menu-bar app never starts an HTTP listener. Only when a user explicitly runs `GeminiWorker mcp-http serve` does it bind to `127.0.0.1` (refusing non-loopback hosts unless `--allow-remote-bind` is explicitly passed).
 - Designed to be fronted by **Tailscale Serve** (private tailnet, recommended) or **Tailscale Funnel** (public HTTPS), with 8 defense-in-depth layers: 192-bit hidden path prefix (silent empty `404`), stateless HMAC-SHA256 expiring sub-tokens (`gwt1.`, optional CIDR binding + instant JTI revocation, permanent master keys rejected on URL query strings), sliding-window per-IP Fail2Ban (5 failures / 5 min → 15 min ban), strict `Origin` rejection against CSRF/DNS Rebinding, `512 KiB` body / `64` session / `16` concurrency caps, token-fingerprint-bound `Mcp-Session-Id` + `readonly` scope enforcement, idle auto-shutdown watchdog (default 60 min), and `0600` redacted audit logging. See [docs/CONTRACTS_AND_LIMITS.md](docs/CONTRACTS_AND_LIMITS.md) for the full contract.
-
-### Optional External Service Notice (Jev)
-- The optional **Jev** command-review integration (`App/JevReview.swift`, adapted from `vorojar/gemini-ax`) is **disabled by default** (`jevEnabled = false`). Only when explicitly enabled by the user with a local `TYPESAFE_API_KEY` does it send unmatched command strings to `https://api.typesafe.ai/v1/systemone` for safety scoring.
 
 ## Reporting a Vulnerability
 
