@@ -1,6 +1,7 @@
 ---
 name: gemini-worker-off
 description: >-
+  关闭当前会话的省额中继转发，恢复由当前主模型直接回复。
   Disable Gemini Worker subagent relay forwarding for the current conversation
   (/gemini-worker-off) and return to direct host model responses.
 ---

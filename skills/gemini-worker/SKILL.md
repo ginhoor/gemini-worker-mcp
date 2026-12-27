@@ -1,6 +1,7 @@
 ---
 name: gemini-worker
 description: >-
+  委派任务给本机 Gemini App（调研/编码/多轨并行/生图生视频/查额度，含能力边界）。
   Orchestrate and delegate research, design review, codebase investigation, multi-track parallel coding,
   image/video generation (Google Flow priority + Gemini App fallback), usage quota checks, or follow-up
   work to the local Gemini macOS desktop app via the `gemini_worker` MCP server, with explicit capability
