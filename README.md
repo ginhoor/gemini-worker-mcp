@@ -71,7 +71,7 @@
   - 自动识别「`出了点问题。请稍后重试。`」等通用服务端报错，避免假 `done`；
   - 支持**空闲自动重启高内存 Gemini 客户端**（默认 3 GB 阈值，可在设置窗调整或关闭；仅在队列空闲、无草稿且不在最前台时触发，重启后自动重连且不丢云端对话），配合 AX 防抖与渐进扫描大幅降低长跑卡顿；
   - **SQLite WAL 持久化队列 + 自动保留清理**：启用 `WAL` 并发模式避免多 MCP 进程写锁冲突；默认保留 **30 天内且最多 1000 条**已结束任务（`done` / `error` / `canceled`），每 6 小时队列空闲时自动清理（进行中与 `unconfirmed` 记录永不自动删除），支持在「设置 → 后台运行」图形界面自定义保留天数/条数或一键立即清理，也支持 `history` / `prune` 命令行审计与压缩；
-  - **安全默认项与审批引擎**：高风险的 `# gemini-worker:run` 本机脚本执行**默认关闭**（需在设置中显式开启，且与「全部自动允许」独立解耦；运行时使用独立进程组并在超时时清理整个子进程树）；内置可选审批规则引擎与原生 SwiftUI 设置窗口（部分 macOS Accessibility 自动化与审批规则代码直接借鉴/改编并致敬 MIT 开源项目 [`vorojar/gemini-ax`](https://github.com/vorojar/gemini-ax)）。
+  - **安全默认项与直通审批策略**：高风险的 `# gemini-worker:run` 本机脚本执行**默认关闭**（需在设置中显式开启，且与「全部自动允许」独立解耦；运行时使用独立进程组并在超时时清理整个子进程树）；Gemini 内嵌授权采用纯用户掌控的二元策略——开启「全部自动允许」时直通放行不做二次内容校验，关闭时不自动点击也不弹二次审核窗、全部交由用户在 Gemini 客户端内处理（部分 macOS Accessibility 自动化与本机标记脚本代码直接借鉴/改编并致敬 MIT 开源项目 [`vorojar/gemini-ax`](https://github.com/vorojar/gemini-ax)）。
   - **SEP-1865 MCP App 实时侧栏面板（`ui://gemini-worker/panel.html`）**：内置零依赖交互式 HTML 面板（适配深浅色主题与中英双语），在 Antigravity 侧边栏直接打开即可查看实时并发队列、5 小时/每周额度进度条、近期任务历史，并支持带二次人工确认的「取消任务」与「解除 UI 阻塞」。
 - **极省主会话配额的 `flash_lite` / `haiku` 转发插件 + Hook 自动复用**：内置标准 Antigravity 插件（[extensions/antigravity/](extensions/antigravity/README.md)，通过 `agy plugin validate --strict`）及 Claude Code 一键安装器（`gemini-worker install-plugin`），通过编译态零依赖 `GeminiWorker relay-hook` 将所有 MCP 派单与等待隔离在 ~2K 上下文的轻量 `flash_lite` / `haiku` Subagent 中并跨轮自动唤醒复用，大幅降低主会话大上下文配额消耗；配合 `/gemini-worker-relay` 与 `/gemini-worker-off` 一键开关。
 - **可选 Tailscale 加固远程 HTTP MCP（默认关闭）**：通过 `gemini-worker mcp-http` 提供纯 Swift 零依赖 Streamable HTTP MCP，内置 192-bit 隐藏路径、无状态 HMAC-SHA256 短命子令牌（支持 CIDR 绑定、`readonly` 只读沙盒与 JTI 秒级吊销）、滑动窗口 Fail2Ban、Origin 防 CSRF/DNS Rebinding、会话令牌指纹绑定与空闲自动关停，配合 `tailscale serve`（推荐私有 Tailnet）或 `funnel` 实现 Linux/Windows 远程调用家里 Mac 上的官方 Gemini 客户端。
@@ -404,7 +404,8 @@ agy plugin validate --strict extensions/antigravity
 - **零录屏、零抢鼠标的后台 15 路并发 AX 引擎**：不索要高敏「屏幕录制」权限、不注入全局键鼠事件；纯语义 Accessibility IPC + `BackgroundFocusGuard` 后台保活，用户前台写代码零干扰。
 - **确定性事务状态机与崩溃对账**：SQLite WAL 严格区分状态，进程中断自动转 `unconfirmed` 绝不盲重放，配合只读 `recover_answer` 精准核对。
 - **出模护栏、观测锚定与硬件级急停/确认**：
-  - **密钥脱敏与出站硬拦截**：`SecretRedactor` 自动清洗系统日志与 `worker.log` 中的高危密钥，并硬拦截误贴 PEM 私钥与本机网关密钥的出站 prompt；「全部自动允许」模式同样严格受限于敏感路径护栏（`.env` / `~/.ssh` / `rules.json`）。
+  - **密钥脱敏、出站硬拦截与附件路径保护**：`SecretRedactor` 自动清洗系统日志与 `worker.log` 中的高危密钥，并硬拦截误贴 PEM 私钥与本机网关密钥的出站 prompt；`SafeAttachmentReader` 仅在本地 `--attach` 文件上传读取时拦截受保护凭据路径（`.env` / `~/.ssh` / `rules.json`）。
+  - **纯用户掌控的 Gemini 内嵌授权直通策略**：Worker 不对 Gemini 卡片做二次内容校验（避免误拦中断自动链路）。开启「全部自动允许」时直通放行所有匹配的 Gemini 内嵌卡片与本地 MCP 关联弹窗；关闭时不自动点击也不弹二次审核窗，全部由用户在 Gemini 客户端内直接决定。结构安全边界始终保留：绝不自动点击 macOS 系统弹窗或交互式提问卡片。
   - **NOCA 观测锚定（Observation Anchoring）**：`clear_blocker`（`expected_draft_sha256`）、`answer_question`（`expected_question_sha256`）与内嵌授权卡片 `recheck` 在写动作前二次核验会话与内容一致性，防止 SwiftUI 异步重排与盲清草稿。
   - **Freefall 风格 `--dry-run` 预检 + 双击 `Esc` 全局急停**：`submit` / `image` / `video` / `followup` 均支持零副作用只读预检；双击物理 `Esc`（80–350ms）立即暂停派单并中止在途 AX 等待循环。
   - **DeskDive 风格本地物理确认门禁（可选开关）**：在设置中开启 `physical_confirm_gate` 后，清空非空用户草稿必须由本地物理鼠标点击确认（拒绝 `AXPress` 与合成 `CGEventPost`，30s 超时自动 Fail-Closed）。

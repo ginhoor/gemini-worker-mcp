@@ -2,36 +2,28 @@ import Foundation
 
 struct ApprovalRules: Codable, Equatable {
     var version = 1
-    var autoAllowBuiltInDiagnostics = true
-    var allowedDiagnostics = readOnlyCommands
-    var allowedCommands: [String] = []
-    var trustedADBHosts: [String] = []
-    var adbSDKRoots = defaultADBSDKRoots.sorted()
-    var reviewCommands: [String] = []
     var autoAllowAllCommands: Bool?
+    var autoRunMarkedScripts: Bool?
+    var autoApproveMarkedScripts: Bool?
+
+    // Legacy Codable-compatibility fields retained so existing rules.json files decode and round-trip cleanly.
+    // None of these perform secondary validation on Gemini inline approval cards.
+    var autoAllowBuiltInDiagnostics: Bool?
+    var allowedDiagnostics: [String]?
+    var allowedCommands: [String]?
+    var trustedADBHosts: [String]?
+    var adbSDKRoots: [String]?
+    var reviewCommands: [String]?
     var approvalHistory: [String]?
-    var jevEnabled = false
+    var jevEnabled: Bool?
     var jevConfigurationPath: String?
     var jevThreshold: Double?
     var jevInstructions: String?
-    var autoRunMarkedScripts: Bool?
-    var autoApproveMarkedScripts: Bool?
 
     static var file: URL {
         WorkerPaths.data.appendingPathComponent("rules.json")
     }
     private static let migrationKey = "hasCreatedApprovalRules"
-
-    var builtIns: Set<String> {
-        autoAllowBuiltInDiagnostics ? defaultReadOnlyCommands.intersection(allowedDiagnostics) : []
-    }
-
-    var sdkRoots: Set<String> { Set(adbSDKRoots.filter(Self.isSDKRoot)) }
-
-    var effectiveJevThreshold: Double {
-        guard let jevThreshold, jevThreshold.isFinite else { return JevReview.defaultThreshold }
-        return min(max(jevThreshold, 0.5), 1.0)
-    }
 
     /// Disabled by default for open-source safety (explicit opt-in required to intercept `# gemini-worker:run` blocks).
     var markedScriptsEnabled: Bool {
@@ -44,79 +36,26 @@ struct ApprovalRules: Codable, Equatable {
         markedScriptsEnabled && (autoApproveMarkedScripts ?? false)
     }
 
-    /// 「全部自动允许」总开关：打开后识别到的 Gemini 命令卡片一律自动点「允许」（仍尊重 `reviewCommands`）。
+    /// Binary user-owned policy for Gemini inline cards:
+    /// - `true`: pass-through auto-allow all matched Gemini inline cards & in-app MCP connect sheets (zero secondary content checks).
+    /// - `false`: zero automatic clicks and zero secondary Worker review popups; approvals happen directly in Gemini.app.
     var allowsEverything: Bool {
         autoAllowAllCommands ?? false
     }
 
-    /// 全放行模式下仍然尊重 `reviewCommands` 强制人工审核名单、受保护密钥路径护栏，且默认不自动放行本机标记脚本。
-    func autoApprovesUnderYolo(_ command: String, isLocalScript: Bool = false) -> Bool {
-        guard !requiresReview(command) else { return false }
-        guard !commandReferencesProtectedSecretPath(command) else { return false }
+    /// Returns true when Gemini inline command/permission/extension cards should pass straight through without secondary validation.
+    func autoApprovesGeminiCard() -> Bool {
+        allowsEverything
+    }
+
+    /// Unified check kept for readability:
+    /// - Gemini cards (`isLocalScript == false`) strictly follow `autoAllowAllCommands` with zero secondary content checks.
+    /// - Opt-in local marked scripts (`isLocalScript == true`) require `autoAllowAllCommands && markedScriptsEnabled && autoApproveMarkedScripts`.
+    func autoApprovesUnderYolo(_ command: String = "", isLocalScript: Bool = false) -> Bool {
         if isLocalScript {
             return allowsEverything && autoApprovesMarkedScripts
         }
-        return allowsEverything
-    }
-
-    func requiresReview(_ command: String) -> Bool {
-        guard !reviewCommands.isEmpty else { return false }
-        if requiresReviewOfPart(command) ||
-            diagnosticCommandParts(command).contains(where: reviewCommands.contains) { return true }
-        return approvalCommandParts(command, sdkRoots: sdkRoots).contains(where: requiresReviewOfPart)
-    }
-
-    private func requiresReviewOfPart(_ command: String) -> Bool {
-        if reviewCommands.contains(command) { return true }
-        if let listing = adbDeviceListCommand(command, sdkRoots: sdkRoots) {
-            return reviewCommands.contains(listing)
-        }
-        return adbConnection(command, sdkRoots: sdkRoots)?.commands.contains(where: reviewCommands.contains) == true
-    }
-
-    func allows(_ command: String) -> Bool {
-        guard !requiresReview(command) else { return false }
-        guard !commandReferencesProtectedSecretPath(command) else { return false }
-        let builtIns = self.builtIns
-        let remembered = Set(allowedCommands)
-        let hosts = Set(trustedADBHosts)
-        let roots = sdkRoots
-        func allowsPart(_ part: String) -> Bool {
-            return allowsReadOnlyCommand(part, allowed: builtIns) ||
-                isRememberedCommand(part, remembered: remembered, builtIns: builtIns) ||
-                isTrustedADBConnection(part, hosts: hosts, sdkRoots: roots)
-        }
-        if allowsPart(command) { return true }
-        let parts = approvalCommandParts(command, sdkRoots: roots)
-        return parts.count > 1 && parts.allSatisfy(allowsPart)
-    }
-
-    func shouldReviewWithJev(_ command: String) -> Bool {
-        jevEnabled && !requiresReview(command) && !allows(command)
-    }
-
-    mutating func recordManualApproval(_ command: String, remember: Bool) {
-        if approvalHistory == nil { approvalHistory = [] }
-        approvalHistory?.append(command)
-        guard remember, !requiresReview(command) else { return }
-        if let host = adbConnectionHost(command, sdkRoots: sdkRoots) {
-            trustedADBHosts = Set(trustedADBHosts).union([host]).sorted()
-        } else if let parts = rememberableParts(in: command) {
-            allowedCommands = Set(allowedCommands).union(parts).sorted()
-        }
-    }
-
-    func rememberableParts(in command: String) -> [String]? {
-        guard !requiresReview(command) else { return nil }
-        let hosts = Set(trustedADBHosts)
-        let roots = sdkRoots
-        var commands: [String] = []
-        for part in approvalCommandParts(command, sdkRoots: roots) {
-            if isTrustedADBConnection(part, hosts: hosts, sdkRoots: roots) { continue }
-            guard let supported = rememberableCommandParts(part) else { return nil }
-            commands.append(contentsOf: supported)
-        }
-        return commands.isEmpty ? nil : commands
+        return autoApprovesGeminiCard()
     }
 
     static func load(from file: URL = file) throws -> Self {
@@ -134,15 +73,7 @@ struct ApprovalRules: Codable, Equatable {
         }
         if preferences.bool(forKey: migrationKey) { throw CocoaError(.fileNoSuchFile) }
 
-        var rules = Self()
-        if let previous = preferences.object(forKey: "autoAllowBuiltInDiagnostics") as? Bool {
-            rules.autoAllowBuiltInDiagnostics = previous
-        }
-        rules.allowedCommands = (preferences.stringArray(forKey: "approvedCommands") ?? [])
-            .filter(canRememberCommand).sorted()
-        rules.trustedADBHosts = (preferences.stringArray(forKey: "trustedADBHosts") ?? []).sorted()
-        rules.jevEnabled = preferences.bool(forKey: "jevDiagnosticReview")
-        rules.jevConfigurationPath = preferences.string(forKey: "jevConfigurationPath")
+        let rules = Self()
         try rules.save()
         preferences.set(true, forKey: migrationKey)
         return rules
@@ -157,10 +88,5 @@ struct ApprovalRules: Codable, Equatable {
         data.append(0x0A)
         try data.write(to: file, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
-    }
-
-    private static func isSDKRoot(_ path: String) -> Bool {
-        path.range(of: #"\A[A-Za-z0-9_. -]+(?:/[A-Za-z0-9_. -]+)*\z"#, options: .regularExpression) != nil &&
-            !path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." })
     }
 }

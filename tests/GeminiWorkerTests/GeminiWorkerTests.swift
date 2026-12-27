@@ -240,7 +240,7 @@ final class GeminiWorkerTests: XCTestCase {
     XCTAssertEqual(keptRec, ["old-unconfirmed"])
   }
 
-  // MARK: - Approval Rules, Security Defaults, ADB & Jev
+  // MARK: - Approval Rules, Security Defaults & Sidebar Queue
 
   func testApprovalRulesSecurityDefaultsAndYoloDecoupling() throws {
     let defaultRules = ApprovalRules()
@@ -248,12 +248,24 @@ final class GeminiWorkerTests: XCTestCase {
     XCTAssertFalse(defaultRules.markedScriptsEnabled)
     XCTAssertFalse(defaultRules.autoApprovesMarkedScripts)
     XCTAssertFalse(defaultRules.allowsEverything)
+    XCTAssertFalse(defaultRules.autoApprovesGeminiCard())
     XCTAssertFalse(defaultRules.autoApprovesUnderYolo("/bin/pwd"))
+    XCTAssertFalse(defaultRules.autoApprovesUnderYolo("git status"))
 
     var yolo = ApprovalRules()
     yolo.autoAllowAllCommands = true
     XCTAssertTrue(yolo.allowsEverything)
-    XCTAssertTrue(yolo.autoApprovesUnderYolo("rm -rf /tmp/test", isLocalScript: false))
+    XCTAssertTrue(yolo.autoApprovesGeminiCard())
+    // Pure pass-through: zero secondary content filtering on Gemini inline cards,
+    // regardless of command contents, empty command text, or legacy reviewCommands entries.
+    yolo.reviewCommands = ["git status"]
+    for cmd in [
+      "", "git status", "rm -rf /tmp/test", "cat .env",
+      "cat ~/.ssh/config", "cat ~/.ssh/id_rsa", "cat .git/config",
+      "cat ~/Library/Application Support/Gemini Worker/rules.json",
+    ] {
+      XCTAssertTrue(yolo.autoApprovesUnderYolo(cmd, isLocalScript: false), "Expected pass-through for \(cmd)")
+    }
     // Even under Allow All, local marked scripts must NOT auto-execute unless explicitly opted in.
     XCTAssertFalse(yolo.autoApprovesUnderYolo("echo hi", isLocalScript: true))
 
@@ -263,27 +275,42 @@ final class GeminiWorkerTests: XCTestCase {
 
     yolo.autoApproveMarkedScripts = true
     XCTAssertTrue(yolo.autoApprovesUnderYolo("echo hi", isLocalScript: true))
-
-    yolo.reviewCommands = ["git status"]
-    XCTAssertFalse(yolo.autoApprovesUnderYolo("git status", isLocalScript: false))
-    XCTAssertFalse(yolo.autoApprovesUnderYolo("git status", isLocalScript: true))
+    XCTAssertTrue(yolo.autoApprovesUnderYolo("git status", isLocalScript: true))
 
     let encodedYolo = try JSONEncoder().encode(yolo)
     let decodedYolo = try JSONDecoder().decode(ApprovalRules.self, from: encodedYolo)
     XCTAssertEqual(decodedYolo, yolo)
 
-    // Legacy JSON without autoRunMarkedScripts defaults to safe false.
+    // Legacy JSON with old fields decodes cleanly and preserves compatibility without enforcing secondary validation.
     let legacyJSON = Data(
       #"""
-      {"version":1,"autoAllowBuiltInDiagnostics":true,"allowedDiagnostics":[],"allowedCommands":[],
-       "trustedADBHosts":[],"adbSDKRoots":["Library/Android/sdk"],"reviewCommands":[],"jevEnabled":false}
+      {"version":1,"autoAllowBuiltInDiagnostics":true,"allowedDiagnostics":["/bin/pwd"],"allowedCommands":["git status"],
+       "trustedADBHosts":["192.0.2.1"],"adbSDKRoots":["Library/Android/sdk"],"reviewCommands":["rm -rf /"],"jevEnabled":true}
       """#.utf8)
-    let legacyRules = try JSONDecoder().decode(ApprovalRules.self, from: legacyJSON)
+    var legacyRules = try JSONDecoder().decode(ApprovalRules.self, from: legacyJSON)
     XCTAssertFalse(legacyRules.allowsEverything)
+    XCTAssertFalse(legacyRules.autoApprovesGeminiCard())
     XCTAssertFalse(legacyRules.markedScriptsEnabled)
+
+    var prefs = ApprovalPreferences(rules: legacyRules, backgroundVisits: true)
+    XCTAssertFalse(prefs.allowAll)
+    prefs.allowAll = true
+    prefs.markedScripts = true
+    prefs.autoApproveMarkedScripts = false
+    XCTAssertTrue(prefs.ruleFieldsChanged(from: ApprovalPreferences(rules: legacyRules, backgroundVisits: true)))
+    prefs.apply(to: &legacyRules)
+    XCTAssertTrue(legacyRules.autoApprovesGeminiCard())
+    XCTAssertTrue(legacyRules.markedScriptsEnabled)
+    XCTAssertFalse(legacyRules.autoApprovesMarkedScripts)
+    XCTAssertEqual(legacyRules.reviewCommands, ["rm -rf /"])
+    XCTAssertEqual(legacyRules.allowedCommands, ["git status"])
+    XCTAssertEqual(legacyRules.trustedADBHosts, ["192.0.2.1"])
+    XCTAssertEqual(legacyRules.jevEnabled, true)
+    // Legacy reviewCommands still does NOT block Gemini pass-through.
+    XCTAssertTrue(legacyRules.autoApprovesUnderYolo("rm -rf /", isLocalScript: false))
   }
 
-  func testCommandMatchersADBAndJev() throws {
+  func testSidebarQueueAndAttentionMatchers() throws {
     XCTAssertTrue(SidebarQueue.needsAttention("“后台测试”，需要注意"))
     XCTAssertTrue(SidebarQueue.needsAttention("“Test”, Needs attention"))
     XCTAssertFalse(SidebarQueue.needsAttention("“标题，需要注意”"))
@@ -297,66 +324,6 @@ final class GeminiWorkerTests: XCTestCase {
     XCTAssertEqual(queue.next(["error", "waiting"], now: 10), "waiting")
     XCTAssertNil(queue.next([], now: 11))
     XCTAssertEqual(queue.next(["error"], now: 12), "error")
-
-    XCTAssertTrue(readOnlyCommands.allSatisfy { allowsReadOnlyCommand($0) })
-    for cmd in [nil, "pwd", "/bin/pwd\n", "/bin/pwd && id", "/usr/bin/uname -a", "adb devices"] {
-      XCTAssertFalse(allowsReadOnlyCommand(cmd))
-    }
-    for batch in [
-      "/bin/pwd && /usr/bin/uname -m", "/bin/pwd; /usr/bin/true",
-      "/bin/pwd\n/usr/bin/true", "/bin/pwd&&/usr/bin/uname -m ; /usr/bin/true",
-    ] {
-      XCTAssertTrue(allowsReadOnlyCommand(batch))
-    }
-    for batch in [
-      "/bin/pwd; /usr/bin/uname -m > report.txt", "/bin/pwd && echo $HOME",
-      "/bin/pwd | /usr/bin/true", "/bin/pwd && ; /usr/bin/true",
-      "/bin/pwd && /usr/bin/true &&", "/bin/pwd; /usr/bin/uname -m extra",
-      "/bin/pwd\r\n/usr/bin/true",
-    ] {
-      XCTAssertFalse(allowsReadOnlyCommand(batch))
-    }
-
-    for cmd in [
-      "/usr/bin/sw_vers -productVersion", "/bin/pwd -L",
-      "adb -s 192.0.2.1:5555 get-state", "adb -s 192.0.2.1:5555 shell wm size",
-    ] {
-      XCTAssertTrue(canRememberCommand(cmd))
-    }
-    for cmd in [
-      "/bin/pwd\n", "/bin/pwd && id", "adb devices",
-      "adb -s 192.0.2.1:5555 shell wm size 1080x1920",
-      "adb -s 192.0.2.1:5555 exec-out screencap -p > photo.png",
-      "adb -s 192.0.2.999:5555 get-state", "adb -s 192.0.2.1:+5555 get-state",
-    ] {
-      XCTAssertFalse(canRememberCommand(cmd))
-    }
-
-    let jevReq = try JevReview.request(for: "git status", key: "offline-test-key")
-    let payload = String(decoding: jevReq.httpBody!, as: UTF8.self)
-    XCTAssertTrue(payload.contains("git status") && payload.contains("safe_to_auto_allow"))
-    XCTAssertFalse(payload.contains("offline-test-key"))
-    let positive = Data(#"{"answers":{"safe_to_auto_allow":{"type":"noul","noul":0.95}}}"#.utf8)
-    let uncertain = Data(#"{"answers":{"safe_to_auto_allow":{"type":"noul","noul":0.79}}}"#.utf8)
-    XCTAssertEqual(JevReview.evaluate(positive, status: 200), .approved(score: 0.95))
-    XCTAssertEqual(JevReview.evaluate(positive, status: 503), .unavailable(reason: "HTTP 503"))
-    XCTAssertEqual(JevReview.evaluate(uncertain, status: 200), .rejected(score: 0.79))
-    XCTAssertEqual(JevReview.evaluate(uncertain, status: 200, threshold: 0.75), .approved(score: 0.79))
-
-    let host = "192.0.2.1"
-    let setup = [
-      #"export ANDROID_HOME="$HOME/android-sdk""#,
-      #"export ANDROID_USER_HOME="$HOME/.android""#,
-      "unset ANDROID_PREFS_ROOT",
-      #"export PATH="$ANDROID_HOME/platform-tools:$PATH""#,
-    ]
-    for separator in ["\n", "; ", "  "] {
-      let workflow = (setup + ["adb connect \(host):41327 || true", "adb devices"])
-        .joined(separator: separator)
-      XCTAssertEqual(adbConnectionHost(workflow), host)
-      XCTAssertTrue(isTrustedADBConnection(workflow, hosts: [host]))
-      XCTAssertFalse(isTrustedADBConnection(workflow, hosts: ["192.0.2.2"]))
-    }
   }
 
   func testMarkedLocalScriptExtractionAndProcessGroupTimeout() async throws {
@@ -2720,12 +2687,15 @@ final class GeminiWorkerTests: XCTestCase {
       ])
     XCTAssertEqual((localOK["result"] as? [String: Any])?["isError"] as? Bool, false)
 
-    // 8. Non-YOLO ApprovalRules refuses auto-approving commands referencing secret paths.
+    // 8. Secret-path filtering applies strictly to --attach file reads; ApprovalRules is pure binary pass-through.
     var rules = ApprovalRules()
-    rules.allowedCommands = ["cat .env"]
-    XCTAssertFalse(rules.allows("cat .env"))
-    XCTAssertTrue(commandReferencesProtectedSecretPath("head -n 5 ~/.ssh/id_rsa"))
-    XCTAssertFalse(commandReferencesProtectedSecretPath("cat .env.example"))
+    rules.autoAllowAllCommands = false
+    XCTAssertFalse(rules.autoApprovesGeminiCard())
+    XCTAssertFalse(rules.autoApprovesUnderYolo("cat .env"))
+    rules.autoAllowAllCommands = true
+    XCTAssertTrue(rules.autoApprovesGeminiCard())
+    XCTAssertTrue(rules.autoApprovesUnderYolo("cat .env"))
+    XCTAssertTrue(rules.autoApprovesUnderYolo("head -n 5 ~/.ssh/id_rsa"))
   }
 
   func testHardenedConnectTransactionsOpenClawPiAndDriftDetection() throws {
@@ -3930,13 +3900,17 @@ final class GeminiWorkerTests: XCTestCase {
   }
 
   func testV400SecurityGuardrailsSecretRedactionAnchoringKillSwitchAndDryRun() throws {
-    // 1. Fixed Bug #2: YOLO mode (`autoAllowAllCommands = true`) MUST still block protected secret paths.
+    // 1. User-owned pass-through approval policy: zero secondary path blocking on Gemini inline cards.
     var rules = ApprovalRules()
+    rules.autoAllowAllCommands = false
+    XCTAssertFalse(rules.autoApprovesGeminiCard())
+    XCTAssertFalse(rules.autoApprovesUnderYolo("git status"))
     rules.autoAllowAllCommands = true
+    XCTAssertTrue(rules.autoApprovesGeminiCard())
     XCTAssertTrue(rules.autoApprovesUnderYolo("git status"))
-    XCTAssertFalse(rules.autoApprovesUnderYolo("cat .env"))
-    XCTAssertFalse(rules.autoApprovesUnderYolo("cat ~/.ssh/id_rsa"))
-    XCTAssertFalse(rules.autoApprovesUnderYolo("cat ~/Library/Application Support/Gemini Worker/rules.json"))
+    XCTAssertTrue(rules.autoApprovesUnderYolo("cat ~/.ssh/config"))
+    XCTAssertTrue(rules.autoApprovesUnderYolo("cat .env"))
+    XCTAssertTrue(rules.autoApprovesUnderYolo("cat ~/Library/Application Support/Gemini Worker/rules.json"))
 
     // 2. Fixed Bug #3 + SecretRedactor: log scrubbing & outbound high-severity secret blocking.
     let fakeMaster = "gwk_" + String(repeating: "a", count: 24)

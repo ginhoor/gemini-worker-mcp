@@ -4977,12 +4977,11 @@ func inspectTurn(
   } else if let pendingApproval = detectPendingApprovalCard(in: tailNodes) {
     pendingInput = .approval(pendingApproval)
     if allowAutoApprove && !currentOnly && canDrive(app),
-      let rules = try? ApprovalRules.loadOrMigrate(), rules.allowsEverything,
-      let cardPrompt = findFirstGeminiPrompt(in: tailRoots),
-      let reviewText = cardPrompt.reviewText,
-      rules.autoApprovesUnderYolo(reviewText, isLocalScript: false)
+      let rules = try? ApprovalRules.loadOrMigrate(),
+      rules.autoApprovesGeminiCard(),
+      let cardPrompt = findFirstGeminiPrompt(in: tailRoots)
     {
-      if pressAndConfirmInlinePrompt(cardPrompt, expectedText: reviewText) {
+      if pressAndConfirmInlinePrompt(cardPrompt) {
         log(
           cardPrompt.kind == .permission
             ? "已自动放行在途会话中的 Gemini 权限确认卡片。"

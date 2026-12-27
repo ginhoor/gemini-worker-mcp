@@ -34,7 +34,7 @@ description: >-
 | UI 走查、设计稿比对、PDF 规格抽取（多模态输入理解） | **推荐** | `submit(attachments=[...])` | 最多 5 个文件、单文件 ≤20 MiB、总计 ≤40 MiB，仅 PNG/JPEG/WebP/GIF/PDF |
 | 简单单文件小改、快速 `rg`/`git status`、跑单条本地测试/编译（<30s） | **不要派** | 主 Agent 本地直接做 | 走桌面 AX + 云端推理延迟高且浪费 5h 额度 |
 | 确定性 GUI / 浏览器 / 模拟器脚本（XCUITest、simctl、ADB、Playwright、Xcode 弹窗） | **不要派** | 专用 CLI / 测试框架 / 浏览器工具 | Gemini 不适合驱动任意第三方桌面 GUI 或确定性像素脚本 |
-| 读取/调试真实密钥、`.env`、SSH Key、Keychain、登录态、2FA、CAPTCHA、`sudo` 交互 | **禁止派** | 主 Agent 本地受控处理或交由人工 | 含私钥/网关密钥的 prompt 硬拦截；受保护凭据路径即使开 YOLO 也会阻断 |
+| 读取/调试真实密钥、`.env`、SSH Key、Keychain、登录态、2FA、CAPTCHA、`sudo` 交互 | **禁止派** | 主 Agent 本地受控处理或交由人工 | 含私钥/网关密钥的 prompt 硬拦截；`--attach` 拒绝受保护凭据路径 |
 | 像素级精准排版海报、多行准确文字、数据图表、逐帧精剪 | **不要直接出成品** | Worker 出无字底图/空镜 + 主 Agent 程序化合成 | prompt 注明 `NO text overlays, NO watermarks`，文字与排版交代码/FFmpeg 叠加 |
 
 ---
@@ -63,7 +63,8 @@ description: >-
 
 ### 2.4 安全护栏与人机边界（`v4.0.0+`）
 - **出站密钥硬拦截**：prompt 含 PEM 私钥或 `gwk_`/`gwt1.` 网关密钥会被直接拒绝（`[SECRET_IN_PROMPT_BLOCKED]`）。
-- **受保护凭据路径护栏**：无论是否开启 YOLO 自动允许，`.env`（`.env.example`/`.sample`/`.template` 除外）、`.ssh/`、`.git/`、`Library/Keychains/`、`*.pem`/`*.key`/`*.p12`/`*.p8`、`credentials.json`/`auth.json`/`settings.json`/`rules.json`/`queue.sqlite` 均拒绝附件读取与自动放行。
+- **附件凭据路径护栏（仅限 `--attach`）**：`.env`（`.env.example`/`.sample`/`.template` 除外）、`.ssh/`、`.git/`、`Library/Keychains/`、`*.pem`/`*.key`/`*.p12`/`*.p8`、`credentials.json`/`auth.json`/`settings.json`/`rules.json`/`queue.sqlite` 拒绝作为本地附件上传读取。
+- **Gemini 内嵌授权零二次校验（完全由用户掌控）**：开启「全部自动允许」时，Worker 对所有已匹配的 Gemini 内嵌命令/权限/扩展卡片及本地 MCP 关联弹窗直通放行，不做任何命令正文二次校验（仅保留结构安全边界：绝不点击 macOS 系统弹窗或交互式提问卡片）；关闭时，Worker 既不自动点击也不弹二次审核窗，全部交由用户在 Gemini 客户端内直接处理。
 - **零副作用预检（`dry_run=true`）**：多轨批量派单或不确定目录冲突/路由/阻塞状态时，先用 `dry_run=true`（CLI `--dry-run`）预演 `would_route_to`、`would_wait_reason` 与 `draft_sha256`，不写队列、不触碰 UI。
 - **急停与物理门禁**：用户双击 `Esc` 立即触发全局急停（`emergency_stop_triggered` 并暂停派单）；若开启 `physical_confirm_gate`，清空非空真实用户草稿须经本机物理鼠标点击确认（MCP/AX 无法绕过）。
 - **远程 HTTP MCP 权限**：`readonly` 令牌仅允许只读查询工具，禁止 `submit`/`followup`/`cancel_job`/`clear_blocker`。
@@ -115,7 +116,7 @@ description: >-
    - **短任务即时等待**：`result_by_id(job_id=..., wait_seconds=45)`；轻量查状态与静默秒数（`idle_s`）用 `status(job_id=...)`。
    - **草稿静默排队与 10 分钟自动超时**：`wait_reason` 为 `draft_present` / `busy_or_draft` / `existing_attachment`（且 `client_action: "watch_or_wait"`）时**不要打断用户或调 `clear_blocker`**，继续挂 `watch` 静默等待；草稿发送或清空后自动续跑，若连续超过 `queue_expire_seconds`（默认 **10 分钟**）仍无法发车，任务会自动抛弃并以 `state: "error", error: "queue_expired"` 直接唤醒返回失败。
    - **结构性阻塞短路**：返回 `blocked_reason`（如 `menu_or_dialog_open` / `dialog_or_minimized` / `need_one_gemini_window` / `open_sidebar` / `open_gemini` / `paused` 等）时立即停止等待，汇报 `job_id` 与 `blocked_reason`。**严禁未经用户本轮明确确认调用 `clear_blocker`**；获得确认后调用 `clear_blocker(confirm_clear=True, clear_draft=True, expected_draft_sha256=...)`。
-   - **内嵌授权等待**：`awaiting_approval: true`（`watch` `event: "approval_required"`）时立刻汇报用户在 Gemini 中点击确认（或在设置中开启自动允许），确认后继续 `watch`。
+   - **内嵌授权等待**：`awaiting_approval: true`（`watch` `event: "approval_required"`）时立刻汇报用户在 Gemini 客户端中直接点击确认（或由用户在设置中开启「全部自动允许（直通放行）」），Worker 不会弹出二次审核窗，确认后继续 `watch`。
    - **交互式多选提问卡片**：`awaiting_question: true`（`watch` `event: "question_required"`）不会阻塞其他并发任务且绝不自动盲选；明确的技术/战术问题可直接调 `answer_question(job_id=..., choice=<1..N> | text=... | dismiss=true, expected_question_sha256=...)` 远程代答，涉及业务取舍或破坏性操作先问用户。
 3. **同会话追问 `followup`**：围绕已完成任务续聊/改镜头时调 `followup(job_id=<已完成 job_id>, prompt=..., request_id=...)`，沿用原会话、模式、模型与目录上下文。
 4. **查询与审计**：查 5h/周额度用 `usage_limits(refresh=False)`（即时重采传 `refresh=True`）；找回历史 `job_id` 或错误分布用只读 `list_jobs(limit=20, state=...)`。

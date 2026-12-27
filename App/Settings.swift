@@ -299,41 +299,28 @@ struct Preferences: Equatable {
 struct ApprovalPreferences: Equatable {
   var allowAll = false
   var backgroundVisits = true
-  var autoAllowDiagnostics = true
-  var jevEnabled = false
   var markedScripts = false
   var autoApproveMarkedScripts = false
-  var jevConfigPath = ""
 
   init(rules: ApprovalRules?, backgroundVisits: Bool) {
     self.backgroundVisits = backgroundVisits
     if let rules {
       self.allowAll = rules.allowsEverything
-      self.autoAllowDiagnostics = rules.autoAllowBuiltInDiagnostics
-      self.jevEnabled = rules.jevEnabled
       self.markedScripts = rules.markedScriptsEnabled
       self.autoApproveMarkedScripts = rules.autoApprovesMarkedScripts
-      self.jevConfigPath = rules.jevConfigurationPath ?? ""
     }
   }
 
   func apply(to rules: inout ApprovalRules) {
     rules.autoAllowAllCommands = allowAll
-    rules.autoAllowBuiltInDiagnostics = autoAllowDiagnostics
-    rules.jevEnabled = jevEnabled
     rules.autoRunMarkedScripts = markedScripts
     rules.autoApproveMarkedScripts = markedScripts ? autoApproveMarkedScripts : false
-    let trimmed = jevConfigPath.trimmingCharacters(in: .whitespacesAndNewlines)
-    rules.jevConfigurationPath = trimmed.isEmpty ? nil : trimmed
   }
 
   func ruleFieldsChanged(from other: Self) -> Bool {
     allowAll != other.allowAll
-      || autoAllowDiagnostics != other.autoAllowDiagnostics
-      || jevEnabled != other.jevEnabled
       || markedScripts != other.markedScripts
       || autoApproveMarkedScripts != other.autoApproveMarkedScripts
-      || jevConfigPath != other.jevConfigPath
   }
 }
 
@@ -375,7 +362,6 @@ struct SettingsView: View {
   @State private var isPruningNow = false
   @State private var updateStatusNotice = ""
   @State private var integrationNotice = ""
-  @State private var showAdvancedApprovals = false
 
   private func t(_ zh: String, _ en: String) -> String {
     L(zh, en, lang: config.language)
@@ -409,7 +395,6 @@ struct SettingsView: View {
     _retentionDaysText = State(initialValue: String(saved.retentionDays))
     _retentionMaxJobsText = State(initialValue: String(saved.retentionMaxJobs))
     _dbSummaryText = State(initialValue: L("读取中…", "Loading…", lang: saved.language))
-    _showAdvancedApprovals = State(initialValue: initialApproval.jevEnabled)
   }
 
   var body: some View {
@@ -644,11 +629,6 @@ struct SettingsView: View {
   var approvals: some View {
     let rulesMissing = originalRules == nil
     let hasLog = FileManager.default.fileExists(atPath: LocalScriptRunner.logFile.path)
-    let displayJevPath =
-      approval.jevConfigPath.isEmpty
-      ? (JevReview.configurationURL(at: nil).path as NSString).abbreviatingWithTildeInPath
-        + t("（默认）", " (default)")
-      : (approval.jevConfigPath as NSString).abbreviatingWithTildeInPath
     return Form {
       if rulesMissing {
         Section {
@@ -661,29 +641,28 @@ struct SettingsView: View {
           .foregroundStyle(.red)
         }
       }
-      Section(t("Gemini 命令与权限卡片审批", "Gemini Command & Permission Approvals")) {
-        Toggle(t("全部自动允许（不弹窗）", "Auto-allow all Gemini cards"), isOn: $approval.allowAll)
-          .disabled(rulesMissing)
+      Section(t("Gemini 内嵌授权策略", "Gemini Inline Approvals")) {
+        Toggle(
+          t("全部自动允许（直通放行）", "Auto-allow all Gemini cards (pass-through)"),
+          isOn: $approval.allowAll
+        )
+        .disabled(rulesMissing)
         Text(
           t(
-            "打开后，Gemini 对话内嵌的命令卡片、权限确认卡片与扩展连接卡片（如目录/应用访问权限、下载 Python 软件包、桌面扩展「继续」、工具权限「始终允许」等）将自动放行（仍遵守 rules.json 中的 reviewCommands 强制人工审核名单，且绝不自动点击 macOS 系统弹窗）。",
-            "Automatically approves inline Gemini command, permission, and extension-connection cards (folder/app access, Python package downloads, desktop extension Continue, tool Always allow, etc.) while still honoring reviewCommands in rules.json and never touching macOS system sheets."
+            "Worker 不再对 Gemini 卡片做二次内容校验，所有放行判断完全由你掌控：开启后，Gemini 对话内嵌的命令卡片、权限确认卡片、扩展连接卡片与本地 MCP 关联弹窗将直接放行（仅保留结构安全边界：绝不点击 macOS 系统弹窗或交互式提问卡片）；关闭后，Worker 不自动点击也不弹二次审核窗，全部交由你在 Gemini 客户端内直接处理。",
+            "Worker performs zero secondary content validation on Gemini cards—approval decisions belong solely to you. When enabled, all inline Gemini command, permission, extension cards, and local MCP connect sheets pass straight through (structural safety still never clicks macOS system sheets or interactive question cards). When disabled, Worker neither auto-approves nor pops up a secondary review window; approve directly inside Gemini.app."
           )
         )
         .font(.callout).foregroundStyle(.secondary)
         Toggle(t("巡检后台会话（临时切换）", "Sweep background conversations"), isOn: $approval.backgroundVisits)
+          .disabled(!approval.allowAll)
         Text(
           t(
-            "全部自动允许开启时，轮询侧栏中需要注意的会话，处理命令或权限卡片后切回原对话。",
-            "When auto-allow is enabled, temporarily visits background conversations marked Needs Attention, handles approval cards, and returns."
+            "全部自动允许开启时，轮询侧栏中需要注意的会话，直通放行命令或权限卡片后切回原对话。",
+            "When auto-allow is enabled, temporarily visits background conversations marked Needs Attention, passes through approval cards, and returns."
           )
         )
         .font(.callout).foregroundStyle(.secondary)
-        Toggle(
-          t("自动允许内置只读诊断命令", "Auto-allow built-in read-only diagnostics"),
-          isOn: $approval.autoAllowDiagnostics
-        )
-        .disabled(rulesMissing)
       }
       Section(t("本机标记脚本（高风险，默认关闭）", "Marked Local Scripts (Opt-In, Off by Default)")) {
         Toggle(
@@ -705,46 +684,11 @@ struct SettingsView: View {
           )
         )
         .font(.callout).foregroundStyle(.secondary)
-      }
-      Section {
-        DisclosureGroup(
-          t("高级选项（外部 Jev 审核与规则文件）", "Advanced (External Jev Review & Rules)"),
-          isExpanded: $showAdvancedApprovals
-        ) {
-          Toggle(t("未命中规则时由 Jev (typesafe.ai) 审核", "Review unmatched commands with Jev (typesafe.ai)"), isOn: $approval.jevEnabled)
-            .disabled(rulesMissing)
-          LabeledContent(t("Jev 配置文件", "Jev .env File")) {
-            HStack(spacing: 8) {
-              Text(displayJevPath)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .help(displayJevPath)
-              Button(t("选择…", "Choose…")) { chooseJevConfig() }
-                .disabled(rulesMissing)
-              if !approval.jevConfigPath.isEmpty {
-                Button(t("恢复默认", "Reset")) { approval.jevConfigPath = "" }
-                  .disabled(rulesMissing)
-              }
-            }
-          }
-          if let rules = originalRules {
-            LabeledContent(t("规则摘要", "Rules Summary")) {
-              Text(
-                t(
-                  "已记住 \(rules.allowedCommands.count) 条命令 · \(rules.trustedADBHosts.count) 台 ADB 主机 · \(rules.reviewCommands.count) 条强制审核",
-                  "\(rules.allowedCommands.count) remembered · \(rules.trustedADBHosts.count) ADB hosts · \(rules.reviewCommands.count) forced-review"
-                )
-              )
-              .foregroundStyle(.secondary)
-            }
-          }
-          HStack(spacing: 12) {
-            Button(t("编辑 rules.json…", "Edit rules.json…")) { openRulesFile() }
-            Button(t("查看上次本机脚本日志…", "Open Last Script Log…")) { openLastScriptLog() }
-              .disabled(!hasLog)
-              .help(hasLog ? LocalScriptRunner.logFile.path : t("暂无本机脚本执行日志", "No local script log yet"))
-          }
+        HStack(spacing: 12) {
+          Button(t("编辑 rules.json…", "Edit rules.json…")) { openRulesFile() }
+          Button(t("查看上次本机脚本日志…", "Open Last Script Log…")) { openLastScriptLog() }
+            .disabled(!hasLog)
+            .help(hasLog ? LocalScriptRunner.logFile.path : t("暂无本机脚本执行日志", "No local script log yet"))
         }
       }
     }.formStyle(.grouped)
@@ -771,18 +715,6 @@ struct SettingsView: View {
       path = (folder.path as NSString).abbreviatingWithTildeInPath
       if alias.isEmpty { alias = folder.lastPathComponent }
     }
-  }
-  private func chooseJevConfig() {
-    let picker = NSOpenPanel()
-    picker.message = t("请选择含 TYPESAFE_API_KEY 的 .env 文件", "Choose a .env file containing TYPESAFE_API_KEY")
-    picker.showsHiddenFiles = true
-    guard picker.runModal() == .OK, let chosen = picker.url else { return }
-    guard JevReview.apiKey(in: chosen) != nil else {
-      error = t("所选文件没有可读取的 TYPESAFE_API_KEY。", "No valid TYPESAFE_API_KEY found in the selected file.")
-      return
-    }
-    error = ""
-    approval.jevConfigPath = chosen.path
   }
   private func openRulesFile() {
     if !NSWorkspace.shared.open(ApprovalRules.file) {
