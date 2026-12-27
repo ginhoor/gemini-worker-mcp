@@ -864,6 +864,7 @@ enum ClientIntegration {
         if fm.fileExists(atPath: hookScript.path) {
           try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hookScript.path)
         }
+        WorkerClient.removeStandaloneAntigravitySkillIfPresent(homeDir: homeDir)
         results["antigravity"] = ["installed": true, "path": dest.path]
       }
     }

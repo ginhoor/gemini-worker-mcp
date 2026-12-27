@@ -981,6 +981,29 @@ final class GeminiWorkerTests: XCTestCase {
     XCTAssertFalse(
       FileManager.default.fileExists(
         atPath: fakeHome.appendingPathComponent(".claude/agents/gemini-worker-relay.md").path))
+
+    // Antigravity skill deduplication: syncSharedSkill writes standalone copy only when plugin is absent,
+    // and deduplicates into the plugin copy when the Antigravity plugin is installed.
+    let fm = FileManager.default
+    let srcSkill = dir.appendingPathComponent("SKILL.md")
+    try Data("# Gemini Worker Skill\n".utf8).write(to: srcSkill)
+    let agyCfgDir = fakeHome.appendingPathComponent(".gemini/config", isDirectory: true)
+    try fm.createDirectory(at: agyCfgDir, withIntermediateDirectories: true)
+    let standaloneSkill = agyCfgDir.appendingPathComponent("skills/gemini-worker/SKILL.md")
+    let pluginSkillDir = agyCfgDir.appendingPathComponent(
+      "plugins/gemini-worker/skills/gemini-worker", isDirectory: true)
+    let pluginSkill = pluginSkillDir.appendingPathComponent("SKILL.md")
+
+    let syncedNoPlugin = try WorkerClient.syncSharedSkill(homeDir: fakeHome, sourceSkillURL: srcSkill)
+    XCTAssertTrue(syncedNoPlugin.contains(standaloneSkill.path))
+    XCTAssertTrue(fm.fileExists(atPath: standaloneSkill.path))
+
+    try fm.createDirectory(at: pluginSkillDir, withIntermediateDirectories: true)
+    let syncedWithPlugin = try WorkerClient.syncSharedSkill(homeDir: fakeHome, sourceSkillURL: srcSkill)
+    XCTAssertTrue(syncedWithPlugin.contains(pluginSkill.path))
+    XCTAssertFalse(syncedWithPlugin.contains(standaloneSkill.path))
+    XCTAssertTrue(fm.fileExists(atPath: pluginSkill.path))
+    XCTAssertFalse(fm.fileExists(atPath: standaloneSkill.path))
   }
 
   // MARK: - Opt-In Hardened Remote HTTP MCP Server

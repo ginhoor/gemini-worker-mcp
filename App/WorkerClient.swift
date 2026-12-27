@@ -2513,12 +2513,32 @@ struct WorkerClient {
 
   // MARK: - Skill Sync & CLI Symlink Helpers
 
-  static func syncSharedSkill(customTargets: [String] = []) throws -> [String] {
-    guard let src = WorkerPaths.bundledSkillURL else {
+  /// Remove the standalone `~/.gemini/config/skills/gemini-worker/SKILL.md` duplicate
+  /// when the native Antigravity plugin (`~/.gemini/config/plugins/gemini-worker`) is installed,
+  /// preventing Antigravity from listing two identical `/gemini-worker` skills.
+  static func removeStandaloneAntigravitySkillIfPresent(homeDir: URL) {
+    let fm = FileManager.default
+    let standaloneDir = homeDir.appendingPathComponent(
+      ".gemini/config/skills/gemini-worker", isDirectory: true)
+    let standaloneFile = standaloneDir.appendingPathComponent("SKILL.md")
+    if fm.fileExists(atPath: standaloneFile.path) {
+      try? fm.removeItem(at: standaloneFile)
+    }
+    if let entries = try? fm.contentsOfDirectory(atPath: standaloneDir.path), entries.isEmpty {
+      try? fm.removeItem(at: standaloneDir)
+    }
+  }
+
+  static func syncSharedSkill(
+    customTargets: [String] = [],
+    homeDir: URL = FileManager.default.homeDirectoryForCurrentUser,
+    sourceSkillURL: URL? = nil
+  ) throws -> [String] {
+    guard let src = sourceSkillURL ?? WorkerPaths.bundledSkillURL else {
       throw Problem("Bundled SKILL.md not found inside Gemini Worker.app.")
     }
     let fm = FileManager.default
-    let home = fm.homeDirectoryForCurrentUser
+    let home = homeDir
     let content = try Data(contentsOf: src)
     var synced: [String] = []
     var seen: Set<String> = []
@@ -2538,8 +2558,14 @@ struct WorkerClient {
       return synced
     }
 
-    let targets = [
-      home.appendingPathComponent(".gemini/config/skills"),
+    let installedPluginSkillDir = home.appendingPathComponent(
+      ".gemini/config/plugins/gemini-worker/skills/gemini-worker", isDirectory: true)
+    var isPluginDir: ObjCBool = false
+    let hasAntigravityPlugin =
+      fm.fileExists(atPath: installedPluginSkillDir.path, isDirectory: &isPluginDir)
+      && isPluginDir.boolValue
+
+    var targets = [
       home.appendingPathComponent(".codex/skills"),
       home.appendingPathComponent(".claude/skills"),
       home.appendingPathComponent(".cursor/skills"),
@@ -2549,6 +2575,9 @@ struct WorkerClient {
       home.appendingPathComponent(".pi/agent/skills"),
       home.appendingPathComponent(".dsh/skills"),
     ]
+    if !hasAntigravityPlugin {
+      targets.insert(home.appendingPathComponent(".gemini/config/skills"), at: 0)
+    }
     for root in targets {
       let parent = root.deletingLastPathComponent()
       var isDir: ObjCBool = false
@@ -2563,17 +2592,13 @@ struct WorkerClient {
         synced.append(destFile.path)
       }
     }
-    let installedPluginSkillDir = home.appendingPathComponent(
-      ".gemini/config/plugins/gemini-worker/skills/gemini-worker", isDirectory: true)
-    var isPluginDir: ObjCBool = false
-    if fm.fileExists(atPath: installedPluginSkillDir.path, isDirectory: &isPluginDir),
-      isPluginDir.boolValue
-    {
+    if hasAntigravityPlugin {
       let destFile = installedPluginSkillDir.appendingPathComponent("SKILL.md")
       try content.write(to: destFile, options: .atomic)
       if seen.insert(destFile.path).inserted {
         synced.append(destFile.path)
       }
+      removeStandaloneAntigravitySkillIfPresent(homeDir: home)
     }
     return synced
   }
