@@ -1148,13 +1148,31 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
         self.assertEqual(convs["total_managed_conversations"], 1)
         self.assertEqual(convs["conversations"][0]["conversation"], "conv-schema")
 
-        # 4. Hardened connect transactions for openclaw & pi with isolated HOME.
+        # 4. Hardened connect transactions for openclaw & pi with isolated HOME + install guard.
         fake_home = Path(self.tmp.name) / "fake_home"
         fake_home.mkdir()
-        home_env = {"HOME": str(fake_home)}
+        home_env = {"HOME": str(fake_home), "PATH": "/usr/bin:/bin"}
+        oc_missing = self._run_cli("connect", "openclaw", "--write", expect_ok=False, extra_env=home_env)
+        self.assertNotEqual(oc_missing.returncode, 0)
+        self.assertIn("CLIENT_NOT_INSTALLED", oc_missing.stderr + oc_missing.stdout)
+        self.assertFalse((fake_home / ".openclaw").exists())
+        pi_missing = self._run_cli("connect", "pi", "--write", expect_ok=False, extra_env=home_env)
+        self.assertNotEqual(pi_missing.returncode, 0)
+        self.assertIn("CLIENT_NOT_INSTALLED", pi_missing.stderr + pi_missing.stdout)
+        self.assertFalse((fake_home / ".pi").exists())
+
+        (fake_home / ".openclaw").mkdir(parents=True)
+        (fake_home / ".openclaw" / "openclaw.json").write_text("{}", encoding="utf-8")
+        (fake_home / ".pi" / "agent").mkdir(parents=True)
+        (fake_home / ".pi" / "agent" / "settings.json").write_text("{}", encoding="utf-8")
+
         oc = json.loads(self._run_cli("connect", "openclaw", "--write", extra_env=home_env).stdout)
         self.assertTrue(oc["written"])
         self.assertTrue(oc["verified"])
+        self.assertTrue((fake_home / ".openclaw" / "mcp.json").is_file())
+        import pwd
+        real_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        self.assertFalse((real_home / ".openclaw").exists())
         pi = json.loads(self._run_cli("connect", "pi", "--write", extra_env=home_env).stdout)
         self.assertTrue(pi["written"])
         self.assertTrue(pi["verified"])

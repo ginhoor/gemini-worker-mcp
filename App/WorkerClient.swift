@@ -2531,8 +2531,9 @@ struct WorkerClient {
 
   static func syncSharedSkill(
     customTargets: [String] = [],
-    homeDir: URL = FileManager.default.homeDirectoryForCurrentUser,
-    sourceSkillURL: URL? = nil
+    homeDir: URL = ClientIntegration.resolvedHomeDirectory(),
+    sourceSkillURL: URL? = nil,
+    env: [String: String] = ProcessInfo.processInfo.environment
   ) throws -> [String] {
     guard let src = sourceSkillURL ?? WorkerPaths.bundledSkillURL else {
       throw Problem("Bundled SKILL.md not found inside Gemini Worker.app.")
@@ -2584,6 +2585,16 @@ struct WorkerClient {
       guard fm.fileExists(atPath: parent.path, isDirectory: &isDir), isDir.boolValue else {
         continue
       }
+      if root.path == home.appendingPathComponent(".openclaw/skills").path
+        && !ClientIntegration.isClientInstalled(client: "openclaw", homeDir: home, env: env, includeMCPConfig: false)
+      {
+        continue
+      }
+      if root.path == home.appendingPathComponent(".pi/agent/skills").path
+        && !ClientIntegration.isClientInstalled(client: "pi", homeDir: home, env: env, includeMCPConfig: false)
+      {
+        continue
+      }
       let destDir = root.appendingPathComponent("gemini-worker", isDirectory: true)
       try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
       let destFile = destDir.appendingPathComponent("SKILL.md")
@@ -2607,7 +2618,7 @@ struct WorkerClient {
     let fm = FileManager.default
     let dir =
       targetDir
-      ?? fm.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin", isDirectory: true)
+      ?? ClientIntegration.resolvedHomeDirectory().appendingPathComponent(".local/bin", isDirectory: true)
     try fm.createDirectory(at: dir, withIntermediateDirectories: true)
     let link = dir.appendingPathComponent("gemini-worker")
     let exePath: String
@@ -2702,10 +2713,12 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
     var targetClient: String? = nil
     var writeCfg = false
     var removeCfg = false
+    var forceCfg = false
     for a in rest {
       switch a {
       case "--write": writeCfg = true
       case "--remove": removeCfg = true
+      case "--force": forceCfg = true
       default:
         if a.hasPrefix("--") { throw CLIUsageError("Unknown option: \(a)") }
         if targetClient == nil {
@@ -2717,12 +2730,12 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
     }
     guard let targetClient else {
       throw CLIUsageError(
-        "Usage: GeminiWorker connect <agy|codex|claude|cursor|opencode|openclaw|pi|dsh|status> [--write|--remove]"
+        "Usage: GeminiWorker connect <agy|codex|claude|cursor|opencode|openclaw|pi|dsh|status> [--write|--remove] [--force]"
       )
     }
     try printResult(
       try ClientIntegration.connect(
-        client: targetClient, write: writeCfg, remove: removeCfg, dataDir: client.dataDir))
+        client: targetClient, write: writeCfg, remove: removeCfg, force: forceCfg, dataDir: client.dataDir))
     return 0
   case "install-plugin":
     var target = "all"
