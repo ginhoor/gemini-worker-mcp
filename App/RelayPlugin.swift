@@ -415,6 +415,18 @@ enum ClientIntegration {
       let nowTS = Date().timeIntervalSince1970
 
       if remove {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: cfgURL.path) {
+          ownership.targets.removeValue(forKey: clientName)
+          try? saveOwnershipState(ownership, in: dataDir)
+          return [
+            "client": clientName,
+            "config_path": cfgURL.path,
+            "removed": false,
+            "verified": true,
+            "backup_path": NSNull(),
+          ]
+        }
         let existed = section.removeValue(forKey: serverKey) != nil
         doc[sectionKey] = section
         if existed {
@@ -481,9 +493,104 @@ enum ClientIntegration {
     return String(text[startRange.lowerBound..<endRange.upperBound])
   }
 
+  static func resolvedHomeDirectory(
+    env: [String: String] = ProcessInfo.processInfo.environment
+  ) -> URL {
+    if let raw = env["HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !raw.isEmpty,
+      raw.hasPrefix("/")
+    {
+      return URL(fileURLWithPath: raw, isDirectory: true)
+    }
+    return FileManager.default.homeDirectoryForCurrentUser
+  }
+
+  private static func directoryExists(_ url: URL) -> Bool {
+    var isDir: ObjCBool = false
+    return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
+  }
+
+  private static func commandExistsInPATH(_ command: String, env: [String: String]) -> Bool {
+    let rawPath = env["PATH"] ?? ""
+    guard !rawPath.isEmpty else { return false }
+    let fm = FileManager.default
+    for dir in rawPath.split(separator: ":") {
+      let candidate = URL(fileURLWithPath: String(dir), isDirectory: true)
+        .appendingPathComponent(command)
+        .path
+      if fm.isExecutableFile(atPath: candidate) {
+        return true
+      }
+    }
+    return false
+  }
+
+  static func isClientInstalled(
+    client rawClient: String,
+    homeDir: URL,
+    env: [String: String] = ProcessInfo.processInfo.environment,
+    includeMCPConfig: Bool = true
+  ) -> Bool {
+    let fm = FileManager.default
+    let client = rawClient.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    switch client {
+    case "openclaw":
+      let root = homeDir.appendingPathComponent(".openclaw", isDirectory: true)
+      if fm.fileExists(atPath: root.appendingPathComponent("openclaw.json").path)
+        || directoryExists(root.appendingPathComponent("workspace", isDirectory: true))
+      {
+        return true
+      }
+      if includeMCPConfig && fm.fileExists(atPath: root.appendingPathComponent("mcp.json").path) {
+        return true
+      }
+      return commandExistsInPATH("openclaw", env: env)
+    case "pi":
+      let agentDir = homeDir.appendingPathComponent(".pi/agent", isDirectory: true)
+      if fm.fileExists(atPath: agentDir.appendingPathComponent("settings.json").path)
+        || fm.fileExists(atPath: agentDir.appendingPathComponent("models.json").path)
+      {
+        return true
+      }
+      if includeMCPConfig && fm.fileExists(atPath: agentDir.appendingPathComponent("mcp.json").path) {
+        return true
+      }
+      return commandExistsInPATH("pi", env: env)
+    case "opencode":
+      return directoryExists(homeDir.appendingPathComponent(".config/opencode", isDirectory: true))
+        || commandExistsInPATH("opencode", env: env)
+    case "cursor":
+      return directoryExists(homeDir.appendingPathComponent(".cursor", isDirectory: true))
+        || directoryExists(URL(fileURLWithPath: "/Applications/Cursor.app", isDirectory: true))
+    case "claude", "claude-code":
+      return directoryExists(homeDir.appendingPathComponent(".claude", isDirectory: true))
+        || fm.fileExists(atPath: homeDir.appendingPathComponent(".claude.json").path)
+        || commandExistsInPATH("claude", env: env)
+    case "codex":
+      return directoryExists(homeDir.appendingPathComponent(".codex", isDirectory: true))
+        || commandExistsInPATH("codex", env: env)
+    case "agy", "antigravity":
+      return directoryExists(homeDir.appendingPathComponent(".gemini/config", isDirectory: true))
+        || commandExistsInPATH("agy", env: env)
+    case "dsh":
+      return directoryExists(homeDir.appendingPathComponent(".dsh", isDirectory: true))
+        || commandExistsInPATH("dsh", env: env)
+    default:
+      return false
+    }
+  }
+
+  private static func canonicalClientName(_ raw: String) -> String {
+    switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "antigravity": return "agy"
+    case "claude-code": return "claude"
+    default: return raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+  }
+
   static func inspectStatus(
     dataDir: URL = WorkerPaths.resolvedClientData(),
-    homeDir: URL = FileManager.default.homeDirectoryForCurrentUser,
+    homeDir: URL = resolvedHomeDirectory(),
     env: [String: String] = ProcessInfo.processInfo.environment
   ) -> [String: Any] {
     let ownership = loadOwnershipState(in: dataDir)
@@ -567,16 +674,27 @@ enum ClientIntegration {
     client rawClient: String,
     write: Bool = false,
     remove: Bool = false,
+    force: Bool = false,
     executablePath: String = resolvedExecutablePath(),
-    homeDir: URL = FileManager.default.homeDirectoryForCurrentUser,
-    dataDir: URL = WorkerPaths.resolvedClientData()
+    homeDir: URL = resolvedHomeDirectory(),
+    dataDir: URL = WorkerPaths.resolvedClientData(),
+    env: [String: String] = ProcessInfo.processInfo.environment
   ) throws -> [String: Any] {
     let client = rawClient.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     if client == "status" {
-      return inspectStatus(dataDir: dataDir, homeDir: homeDir)
+      return inspectStatus(dataDir: dataDir, homeDir: homeDir, env: env)
     }
     guard !write || !remove else {
       throw Problem("Choose either --write or --remove, not both.")
+    }
+    let canonical = canonicalClientName(client)
+    let guardedClients: Set<String> = ["agy", "cursor", "claude", "opencode", "openclaw", "pi", "codex"]
+    if write && !force && guardedClients.contains(canonical)
+      && !isClientInstalled(client: canonical, homeDir: homeDir, env: env)
+    {
+      throw Problem(
+        "[CLIENT_NOT_INSTALLED] Client '\(canonical)' does not appear to be installed locally. Pass --force to create its config anyway."
+      )
     }
 
     switch client {
@@ -833,7 +951,7 @@ enum ClientIntegration {
   static func installPlugin(
     target rawTarget: String = "all",
     uninstall: Bool = false,
-    homeDir: URL = FileManager.default.homeDirectoryForCurrentUser,
+    homeDir: URL = resolvedHomeDirectory(),
     executablePath: String = resolvedExecutablePath()
   ) throws -> [String: Any] {
     let target = rawTarget.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

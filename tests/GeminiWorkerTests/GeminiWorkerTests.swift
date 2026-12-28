@@ -923,15 +923,20 @@ final class GeminiWorkerTests: XCTestCase {
     XCTAssertEqual(hookSpec?["hookEventName"] as? String, "UserPromptSubmit")
     XCTAssertTrue((hookSpec?["additionalContext"] as? String ?? "").contains("Haiku"))
 
-    // Connect --write and --remove across agy, codex, claude, cursor, opencode.
+    // Connect --write and --remove across agy, codex, claude, cursor, opencode (simulate installed clients).
+    for relDir in [".gemini/config", ".codex", ".claude", ".cursor", ".config/opencode"] {
+      try FileManager.default.createDirectory(
+        at: fakeHome.appendingPathComponent(relDir, isDirectory: true),
+        withIntermediateDirectories: true)
+    }
     for clientName in ["agy", "codex", "claude", "cursor", "opencode"] {
       let wrote = try ClientIntegration.connect(
         client: clientName, write: true, remove: false, executablePath: "/tmp/GeminiWorker",
-        homeDir: fakeHome)
+        homeDir: fakeHome, env: [:])
       XCTAssertEqual(wrote["written"] as? Bool, true, "write failed for \(clientName)")
       let removed = try ClientIntegration.connect(
         client: clientName, write: false, remove: true, executablePath: "/tmp/GeminiWorker",
-        homeDir: fakeHome)
+        homeDir: fakeHome, env: [:])
       XCTAssertEqual(removed["removed"] as? Bool, true, "remove failed for \(clientName)")
     }
 
@@ -2705,20 +2710,23 @@ final class GeminiWorkerTests: XCTestCase {
     try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
     let fakeBin = "/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker"
 
-    // Pre-populate unrelated server to verify preservation.
+    // Pre-populate unrelated server to verify preservation and simulate installed clients.
     let ocDir = home.appendingPathComponent(".openclaw", isDirectory: true)
     try FileManager.default.createDirectory(at: ocDir, withIntermediateDirectories: true)
     let ocCfg = ocDir.appendingPathComponent("mcp.json")
     try Data(#"{"mcpServers":{"other":{"command":"echo"}}}"#.utf8).write(to: ocCfg)
+    let piAgentDir = home.appendingPathComponent(".pi/agent", isDirectory: true)
+    try FileManager.default.createDirectory(at: piAgentDir, withIntermediateDirectories: true)
+    try Data("{}".utf8).write(to: piAgentDir.appendingPathComponent("settings.json"))
 
     let ocWrite = try ClientIntegration.connect(
-      client: "openclaw", write: true, executablePath: fakeBin, homeDir: home, dataDir: dataDir)
+      client: "openclaw", write: true, executablePath: fakeBin, homeDir: home, dataDir: dataDir, env: [:])
     XCTAssertEqual(ocWrite["written"] as? Bool, true)
     XCTAssertEqual(ocWrite["verified"] as? Bool, true)
     XCTAssertNotNil(ocWrite["managed_fingerprint"] as? String)
 
     let piWrite = try ClientIntegration.connect(
-      client: "pi", write: true, executablePath: fakeBin, homeDir: home, dataDir: dataDir)
+      client: "pi", write: true, executablePath: fakeBin, homeDir: home, dataDir: dataDir, env: [:])
     XCTAssertEqual(piWrite["written"] as? Bool, true)
     XCTAssertEqual(piWrite["verified"] as? Bool, true)
 
@@ -2740,13 +2748,59 @@ final class GeminiWorkerTests: XCTestCase {
 
     // Removing openclaw preserves unrelated "other" server and clears ownership entry.
     let ocRemove = try ClientIntegration.connect(
-      client: "openclaw", remove: true, executablePath: fakeBin, homeDir: home, dataDir: dataDir)
+      client: "openclaw", remove: true, executablePath: fakeBin, homeDir: home, dataDir: dataDir, env: [:])
     XCTAssertEqual(ocRemove["removed"] as? Bool, true)
     XCTAssertEqual(ocRemove["verified"] as? Bool, true)
     let afterDoc = try JSONSerialization.jsonObject(with: Data(contentsOf: ocCfg)) as? [String: Any]
     let afterServers = afterDoc?["mcpServers"] as? [String: Any]
     XCTAssertNil(afterServers?["gemini_worker"])
     XCTAssertNotNil(afterServers?["other"])
+  }
+
+  func testConnectAndSyncSkillRespectInstallGuardAndForce() throws {
+    let dir = try makeTempDir("connect-guard")
+    let home = dir.appendingPathComponent("home", isDirectory: true)
+    let dataDir = dir.appendingPathComponent("data", isDirectory: true)
+    try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+    let fakeBin = "/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker"
+    let fm = FileManager.default
+
+    // Empty HOME + empty PATH rejects missing openclaw/pi without creating hidden dirs.
+    XCTAssertThrowsError(
+      try ClientIntegration.connect(
+        client: "openclaw", write: true, executablePath: fakeBin, homeDir: home, dataDir: dataDir, env: [:])
+    ) { err in
+      XCTAssertTrue(String(describing: err).contains("CLIENT_NOT_INSTALLED"))
+    }
+    XCTAssertThrowsError(
+      try ClientIntegration.connect(
+        client: "pi", write: true, executablePath: fakeBin, homeDir: home, dataDir: dataDir, env: [:])
+    ) { err in
+      XCTAssertTrue(String(describing: err).contains("CLIENT_NOT_INSTALLED"))
+    }
+    XCTAssertFalse(fm.fileExists(atPath: home.appendingPathComponent(".openclaw").path))
+    XCTAssertFalse(fm.fileExists(atPath: home.appendingPathComponent(".pi").path))
+
+    // Removing when config is missing does not create hidden dirs.
+    let rmMissing = try ClientIntegration.connect(
+      client: "openclaw", remove: true, executablePath: fakeBin, homeDir: home, dataDir: dataDir, env: [:])
+    XCTAssertEqual(rmMissing["removed"] as? Bool, false)
+    XCTAssertFalse(fm.fileExists(atPath: home.appendingPathComponent(".openclaw").path))
+
+    // Explicit --force creates config anyway.
+    let forced = try ClientIntegration.connect(
+      client: "openclaw", write: true, force: true, executablePath: fakeBin, homeDir: home, dataDir: dataDir, env: [:])
+    XCTAssertEqual(forced["written"] as? Bool, true)
+    XCTAssertTrue(fm.fileExists(atPath: home.appendingPathComponent(".openclaw/mcp.json").path))
+
+    // syncSharedSkill ignores bare directories / lone mcp.json without real install markers.
+    let skillSrc = dir.appendingPathComponent("SKILL.md")
+    try Data("# skill\n".utf8).write(to: skillSrc)
+    let piAgentDir = home.appendingPathComponent(".pi/agent", isDirectory: true)
+    try fm.createDirectory(at: piAgentDir, withIntermediateDirectories: true)
+    let synced = try WorkerClient.syncSharedSkill(homeDir: home, sourceSkillURL: skillSrc, env: [:])
+    XCTAssertFalse(synced.contains(where: { $0.contains(".openclaw/skills") }))
+    XCTAssertFalse(synced.contains(where: { $0.contains(".pi/agent/skills") }))
   }
 
   func testJSONSchemaValidatorAndManagedConversationsAudit() throws {
