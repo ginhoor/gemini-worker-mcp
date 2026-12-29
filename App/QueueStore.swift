@@ -95,6 +95,7 @@ struct JobRow {
   let dedup: String?
   let actualModel: String?
   let incomplete: Bool
+  var ownerKeyID: String = "local"
 }
 
 struct QueuePruneReport {
@@ -151,14 +152,31 @@ final class QueueStore {
       throw Problem("Failed to open queue.sqlite")
     }
     sqlite3_busy_timeout(db, 8000)
-    _ = try? exec("PRAGMA journal_mode=WAL")
     _ = try? exec("PRAGMA synchronous=NORMAL")
+
+    // Fast steady-state path: zero DDL, zero UPDATE, zero PRAGMA user_version writes once schema v2 is present.
+    let currentVersion = Self.intValue(try query("PRAGMA user_version").first?["user_version"])
+    let existingJobColumns = Set(
+      try query("PRAGMA table_info(jobs)").compactMap { $0["name"] as? String })
+    let needsMigration = currentVersion < 2 || !existingJobColumns.contains("owner_key_id")
+
+    if !needsMigration {
+      if currentJournalMode() != "wal" {
+        _ = try? exec("PRAGMA journal_mode=WAL")
+      }
+      return
+    }
+
+    if currentJournalMode() != "wal" {
+      _ = try? exec("PRAGMA journal_mode=WAL")
+    }
     try exec(
       """
       CREATE TABLE IF NOT EXISTS jobs (
         id TEXT PRIMARY KEY, created REAL, changed REAL, state TEXT, request TEXT,
         conversation TEXT, answer TEXT, error TEXT, parent TEXT UNIQUE, restored INTEGER,
-        dedup TEXT UNIQUE, image_manifest TEXT, video_manifest TEXT, actual_model TEXT, incomplete INTEGER)
+        dedup TEXT UNIQUE, image_manifest TEXT, video_manifest TEXT, actual_model TEXT, incomplete INTEGER,
+        owner_key_id TEXT NOT NULL DEFAULT 'local')
       """)
     // Older CLI/daemon processes may still share this queue during a rolling upgrade.
     let jobColumns = Set(
@@ -168,6 +186,7 @@ final class QueueStore {
       ("video_manifest", "TEXT"),
       ("actual_model", "TEXT"),
       ("incomplete", "INTEGER"),
+      ("owner_key_id", "TEXT NOT NULL DEFAULT 'local'"),
     ] where !jobColumns.contains(col) {
       do { try exec("ALTER TABLE jobs ADD COLUMN \(col) \(typeName)") }
       catch {
@@ -176,8 +195,12 @@ final class QueueStore {
         }
       }
     }
+    _ = try? exec("UPDATE jobs SET owner_key_id='local' WHERE owner_key_id IS NULL OR owner_key_id=''")
     try exec("CREATE INDEX IF NOT EXISTS worker_state ON jobs(state)")
     try exec("CREATE INDEX IF NOT EXISTS worker_state_changed ON jobs(state, changed)")
+    try exec("CREATE INDEX IF NOT EXISTS idx_jobs_owner_created ON jobs(owner_key_id, created DESC)")
+    try exec(
+      "CREATE INDEX IF NOT EXISTS idx_jobs_conversation_owner ON jobs(conversation, owner_key_id)")
     try exec(
       """
       CREATE TABLE IF NOT EXISTS recovery (
@@ -190,7 +213,7 @@ final class QueueStore {
         id TEXT PRIMARY KEY, op TEXT, requested REAL, done REAL, result TEXT, error TEXT, payload TEXT)
       """)
     _ = try? exec("ALTER TABLE maintenance ADD COLUMN payload TEXT")
-    _ = try? exec("PRAGMA user_version = 1")
+    try exec("PRAGMA user_version = 2")
   }
 
   convenience init(inDataDir dataDir: URL) throws {
@@ -319,7 +342,9 @@ final class QueueStore {
   }
 
   func parseJob(_ raw: [String: Any]) -> JobRow {
-    JobRow(
+    let rawOwner = (raw["owner_key_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let owner = (rawOwner?.isEmpty == false) ? rawOwner! : "local"
+    return JobRow(
       id: raw["id"] as? String ?? "",
       created: Self.doubleValue(raw["created"]),
       changed: Self.doubleValue(raw["changed"]),
@@ -334,7 +359,8 @@ final class QueueStore {
       restored: Self.intValue(raw["restored"]) != 0,
       dedup: raw["dedup"] as? String,
       actualModel: raw["actual_model"] as? String,
-      incomplete: Self.intValue(raw["incomplete"]) != 0
+      incomplete: Self.intValue(raw["incomplete"]) != 0,
+      ownerKeyID: owner
     )
   }
 
@@ -343,6 +369,127 @@ final class QueueStore {
       throw Problem("Unknown job_id")
     }
     return parseJob(raw)
+  }
+
+  func getOwnedJob(_ id: String, ownerKeyID: String) throws -> JobRow? {
+    guard
+      let raw = try query(
+        "SELECT * FROM jobs WHERE id=? AND owner_key_id=?",
+        [.text(id), .text(ownerKeyID)]
+      ).first
+    else {
+      return nil
+    }
+    return parseJob(raw)
+  }
+
+  func listOwnedJobs(ownerKeyID: String, state: String? = nil, limit: Int = 20) throws -> [JobRow] {
+    let clamped = max(1, min(limit, 100))
+    if let state, !state.isEmpty {
+      return try query(
+        "SELECT * FROM jobs WHERE owner_key_id=? AND state=? ORDER BY COALESCE(changed, created, 0) DESC, rowid DESC LIMIT ?",
+        [.text(ownerKeyID), .text(state), .int64(Int64(clamped))]
+      ).map(parseJob)
+    }
+    return try query(
+      "SELECT * FROM jobs WHERE owner_key_id=? ORDER BY COALESCE(changed, created, 0) DESC, rowid DESC LIMIT ?",
+      [.text(ownerKeyID), .int64(Int64(clamped))]
+    ).map(parseJob)
+  }
+
+  /// Defense against indirect prompt injection via the HTTP API Gateway:
+  /// returns `true` whenever `# gemini-worker:run` / `# gemini-ax:run` host script interception must be blocked.
+  /// Any conversation associated with a non-`local` job (`owner_key_id != 'local'`) is permanently blocked,
+  /// and if the selected conversation is unknown/unsaved while a non-local job is in-flight, fails closed (`true`).
+  func isMarkedScriptBlockedForSession(conversationID: String?) throws -> Bool {
+    let trimmed = conversationID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if !trimmed.isEmpty && trimmed != "new" {
+      if try query(
+        "SELECT 1 AS hit FROM jobs WHERE conversation=? AND owner_key_id != 'local' LIMIT 1",
+        [.text(trimmed)]
+      ).first != nil {
+        return true
+      }
+      let hasNonLocalDispatching =
+        (try query(
+          "SELECT 1 AS hit FROM jobs WHERE owner_key_id != 'local' AND state IN ('starting','sending') LIMIT 1"
+        ).first) != nil
+      if hasNonLocalDispatching {
+        let isKnownLocal =
+          (try query(
+            "SELECT 1 AS hit FROM jobs WHERE conversation=? AND owner_key_id = 'local' LIMIT 1",
+            [.text(trimmed)]
+          ).first) != nil
+        if !isKnownLocal {
+          return true
+        }
+      }
+      return false
+    }
+    return (try query(
+      "SELECT 1 AS hit FROM jobs WHERE owner_key_id != 'local' AND state IN ('starting','sending','running') LIMIT 1"
+    ).first) != nil
+  }
+
+  /// Fail-closed wrapper for AX Monitor / Menu approval checks.
+  static func isMarkedScriptBlockedForSession(conversationID: String?, inDataDir dataDir: URL) -> Bool {
+    let dbURL = dataDir.appendingPathComponent("queue.sqlite")
+    guard FileManager.default.fileExists(atPath: dbURL.path) else {
+      return false
+    }
+    do {
+      let store = try QueueStore(at: dbURL)
+      return try store.isMarkedScriptBlockedForSession(conversationID: conversationID)
+    } catch {
+      // Fail-closed if queue.sqlite exists but cannot be verified.
+      return true
+    }
+  }
+
+  func countActiveOwnedJobs(ownerKeyID: String) throws -> Int {
+    Self.intValue(
+      try query(
+        "SELECT COUNT(*) AS c FROM jobs WHERE owner_key_id=? AND state IN ('queued','starting','sending','running')",
+        [.text(ownerKeyID)]
+      ).first?["c"]
+    )
+  }
+
+  func countDailyOwnedJobs(ownerKeyID: String, sinceUTCStart: Double, mediaOnly: Bool = false) throws -> Int {
+    if mediaOnly {
+      let rows = try query(
+        "SELECT request FROM jobs WHERE owner_key_id=? AND created>=?",
+        [.text(ownerKeyID), .double(sinceUTCStart)]
+      )
+      var count = 0
+      for r in rows {
+        if let req = Self.decodeRequest(r["request"] as? String),
+          req.expectImage == true || req.expectVideo == true
+        {
+          count += 1
+        }
+      }
+      return count
+    }
+    return Self.intValue(
+      try query(
+        "SELECT COUNT(*) AS c FROM jobs WHERE owner_key_id=? AND created>=?",
+        [.text(ownerKeyID), .double(sinceUTCStart)]
+      ).first?["c"]
+    )
+  }
+
+  func queuePositionForOwnedJob(_ id: String, ownerKeyID: String) throws -> (forKey: Int, globalDepth: Int) {
+    let globalDepth = Self.intValue(
+      try query("SELECT COUNT(*) AS c FROM jobs WHERE state='queued'").first?["c"]
+    )
+    let forKey = Self.intValue(
+      try query(
+        "SELECT COUNT(*) AS c FROM jobs WHERE owner_key_id=? AND state='queued' AND rowid <= COALESCE((SELECT rowid FROM jobs WHERE id=? AND owner_key_id=?), 0)",
+        [.text(ownerKeyID), .text(id), .text(ownerKeyID)]
+      ).first?["c"]
+    )
+    return (max(1, forKey), max(1, globalDepth))
   }
 
   private static func decodeRequest(_ raw: String?) -> Request? {

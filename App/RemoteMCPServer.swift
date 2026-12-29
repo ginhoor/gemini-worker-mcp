@@ -340,22 +340,80 @@ enum RemoteMCPAuth {
 // MARK: - Sliding-Window Fail2Ban
 
 final class IPFail2Ban {
+  static let defaultMaxEntries = 4096
+
   private let lock = NSLock()
   private let windowSeconds: TimeInterval
   private let maxFailures: Int
   private let banSeconds: TimeInterval
+  private let maxEntries: Int
   private var failures: [String: [Double]] = [:]
   private var bannedUntil: [String: Double] = [:]
+  private var opsSincePrune: Int = 0
 
-  init(windowSeconds: TimeInterval = 300, maxFailures: Int = 5, banSeconds: TimeInterval = 900) {
+  init(
+    windowSeconds: TimeInterval = 300,
+    maxFailures: Int = 5,
+    banSeconds: TimeInterval = 900,
+    maxEntries: Int = IPFail2Ban.defaultMaxEntries
+  ) {
     self.windowSeconds = windowSeconds
     self.maxFailures = maxFailures
     self.banSeconds = banSeconds
+    self.maxEntries = max(16, maxEntries)
+  }
+
+  var trackedEntryCount: Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return failures.count + bannedUntil.count
+  }
+
+  private func pruneLocked(now: Double) {
+    opsSincePrune = 0
+    if !bannedUntil.isEmpty {
+      bannedUntil = bannedUntil.filter { now < $0.value }
+    }
+    if !failures.isEmpty {
+      var prunedFailures: [String: [Double]] = [:]
+      prunedFailures.reserveCapacity(failures.count)
+      for (ip, stamps) in failures {
+        let recent = stamps.filter { now - $0 <= windowSeconds }
+        if !recent.isEmpty {
+          prunedFailures[ip] = recent
+        }
+      }
+      failures = prunedFailures
+    }
+    if failures.count > maxEntries {
+      let overflow = failures.count - maxEntries
+      let victims = failures
+        .sorted { ($0.value.last ?? 0) < ($1.value.last ?? 0) }
+        .prefix(overflow)
+        .map(\.key)
+      for key in victims {
+        failures.removeValue(forKey: key)
+      }
+    }
+    if bannedUntil.count > maxEntries {
+      let overflow = bannedUntil.count - maxEntries
+      let victims = bannedUntil
+        .sorted { $0.value < $1.value }
+        .prefix(overflow)
+        .map(\.key)
+      for key in victims {
+        bannedUntil.removeValue(forKey: key)
+      }
+    }
   }
 
   func isBanned(_ ip: String, now: Double = ProcessInfo.processInfo.systemUptime) -> Bool {
     lock.lock()
     defer { lock.unlock() }
+    opsSincePrune += 1
+    if opsSincePrune >= 64 || failures.count + bannedUntil.count > maxEntries {
+      pruneLocked(now: now)
+    }
     guard let until = bannedUntil[ip] else { return false }
     if now >= until {
       bannedUntil.removeValue(forKey: ip)
@@ -368,15 +426,25 @@ final class IPFail2Ban {
   func recordFailure(_ ip: String, now: Double = ProcessInfo.processInfo.systemUptime) -> Bool {
     lock.lock()
     defer { lock.unlock() }
+    opsSincePrune += 1
+    if opsSincePrune >= 64 || failures.count >= maxEntries || bannedUntil.count >= maxEntries {
+      pruneLocked(now: now)
+    }
     var list = (failures[ip] ?? []).filter { now - $0 <= windowSeconds }
     list.append(now)
     failures[ip] = list
+    let banned: Bool
     if list.count >= maxFailures {
       bannedUntil[ip] = now + banSeconds
       failures.removeValue(forKey: ip)
-      return true
+      banned = true
+    } else {
+      banned = false
     }
-    return false
+    if failures.count > maxEntries || bannedUntil.count > maxEntries {
+      pruneLocked(now: now)
+    }
+    return banned
   }
 }
 
@@ -673,7 +741,11 @@ final class RemoteMCPHTTPServer {
       guard let colon = line.firstIndex(of: ":") else { continue }
       let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
       let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-      headers[k] = v
+      if k == "x-forwarded-for", let existing = headers[k], !existing.isEmpty {
+        headers[k] = "\(existing), \(v)"
+      } else {
+        headers[k] = v
+      }
     }
 
     var contentLength = 0
@@ -762,12 +834,16 @@ final class RemoteMCPHTTPServer {
 
   private func resolveClientIP(peerIP: String, headers: [String: String]) -> String {
     if RemoteMCPSecurity.isLoopbackIP(peerIP),
-      let xff = headers["x-forwarded-for"],
-      let first = xff.split(separator: ",").first
+      let xff = headers["x-forwarded-for"]
     {
-      let candidate = RemoteMCPSecurity.normalizeIP(String(first))
-      if RemoteMCPSecurity.parseIPBytes(candidate) != nil {
-        return candidate
+      let parts = xff.split(separator: ",")
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+      if let rightmost = parts.last {
+        let candidate = RemoteMCPSecurity.normalizeIP(rightmost)
+        if RemoteMCPSecurity.parseIPBytes(candidate) != nil {
+          return candidate
+        }
       }
     }
     return RemoteMCPSecurity.normalizeIP(peerIP)

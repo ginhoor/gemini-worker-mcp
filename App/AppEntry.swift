@@ -26,6 +26,9 @@ public func runGeminiWorkerMain() -> Never {
         GeminiWorker mcp                           Start stdio MCP server (gemini_worker + SEP-1865 panel)
         GeminiWorker mcp-http <init|token|revoke|serve|serve-ts|funnel>
                                                    Optional opt-in hardened remote HTTP MCP (off by default)
+        GeminiWorker api-gateway [serve] [--host 127.0.0.1|::1] [--port 18489]
+                                                   Optional opt-in loopback-only OpenAI & Jobs HTTP API (off by default)
+        GeminiWorker api-key <create|list|revoke>  Issue, list, or revoke digested HTTP API keys
         GeminiWorker health                        Check worker health, queue and usage
         GeminiWorker doctor [--ax]                 Run diagnostics (optional redacted AX tree)
         GeminiWorker submit [--mode chat|task] [--model ...] [--project DIR] [--dry-run] [--attach FILE]... [--prompt TEXT]
@@ -123,4 +126,20 @@ private func runLightweightSelfCheck() throws {
   try require(
     resources.contains { ($0["uri"] as? String) == MCPAppUI.panelURI },
     "expected_mcp_app_panel_resource")
+
+  let smokeClient = WorkerClient(dataDir: dir, configURL: cfg, allowLaunch: false)
+  let minted = try APIKeyStore.createKey(in: dir, keyID: "smoke01", label: "smoke")
+  let reg = try APIKeyStore.loadRegistry(in: dir)
+  if case .success(let rec) = APIKeyStore.authenticate(
+    bearerToken: minted.apiKey, registry: reg, clientIP: "127.0.0.1"
+  ) {
+    try require(rec.key_id == "smoke01", "api_key_smoke_id")
+  } else {
+    throw Problem("api_key_smoke_auth_failed")
+  }
+  var badOpts = APIGatewayOptions()
+  badOpts.host = "0.0.0.0"
+  if (try? APIGatewayHTTPServer(client: smokeClient, options: badOpts)) != nil {
+    throw Problem("api_gateway_must_reject_non_loopback")
+  }
 }

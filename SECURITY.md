@@ -31,6 +31,11 @@
 - **Disabled by default**: the menu-bar app never starts an HTTP listener. Only when a user explicitly runs `GeminiWorker mcp-http serve` does it bind to `127.0.0.1` (refusing non-loopback hosts unless `--allow-remote-bind` is explicitly passed).
 - Designed to be fronted by **Tailscale Serve** (private tailnet, recommended) or **Tailscale Funnel** (public HTTPS), with 8 defense-in-depth layers: 192-bit hidden path prefix (silent empty `404`), stateless HMAC-SHA256 expiring sub-tokens (`gwt1.`, optional CIDR binding + instant JTI revocation, permanent master keys rejected on URL query strings), sliding-window per-IP Fail2Ban (5 failures / 5 min → 15 min ban), strict `Origin` rejection against CSRF/DNS Rebinding, `512 KiB` body / `64` session / `16` concurrency caps, token-fingerprint-bound `Mcp-Session-Id` + `readonly` scope enforcement, idle auto-shutdown watchdog (default 60 min), and `0600` redacted audit logging. See [docs/CONTRACTS_AND_LIMITS.md](docs/CONTRACTS_AND_LIMITS.md) for the full contract.
 
+### Optional Loopback-Only OpenAI & Jobs HTTP API Gateway (`GeminiWorker api-gateway`, Phase 1)
+- **Disabled by default & strictly loopback-only**: started only via explicit `GeminiWorker api-gateway` (`127.0.0.1` or `::1`, default port `18489`), unconditionally rejecting non-loopback binds (`0.0.0.0`, `::`, LAN/WAN) and never auto-launching desktop GUI apps.
+- **Salted HMAC-SHA256 digested keys & tenant isolation**: credentials (`gw_sk_<key_id>_<secret>`) are stored only as salted digests in `<dataDir>/api-keys.json` (`0600`), rejected on URL query strings (`401`), guarded by CIDR allowlists, scopes, Fail2Ban, per-key RPM/concurrency/UTC-daily quotas, and strict `404 job_not_found` cross-key isolation (including hiding `'local'` CLI/MCP jobs).
+- **Chat-only sandbox & redaction**: `mode="task"`, local paths/attachments/`file://`, `# gemini-worker:run` directives, and outbound private/gateway keys are hard-blocked (`400`), and host filesystem paths and credentials are stripped from HTTP responses and `<dataDir>/api-gateway.log` (`0600`). See [docs/API_GATEWAY_P1.md](docs/API_GATEWAY_P1.md).
+
 ## Reporting a Vulnerability
 
 Please **do not** report security vulnerabilities through public GitHub issues.

@@ -214,11 +214,13 @@ WORKER="/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker"
 "$WORKER" install-plugin [--target antigravity|claude|codex|dsh|all] [--uninstall]
 "$WORKER" relay-hook [--harness antigravity|claude|codex|dsh]
 "$WORKER" mcp-http <init|token|revoke|serve|serve-ts|funnel>
+"$WORKER" api-key <create|list|revoke>
+"$WORKER" api-gateway --host 127.0.0.1 --port 18489
 ```
 
 Runtime data (`settings.json`, `queue.sqlite`, `rules.json`, `ready.json`, `usage.json`) is stored in `~/Library/Application Support/Gemini Worker/` (auto-migrated from legacy `Gemini Desktop Worker` on upgrade).
 
-See [README.md](README.md), [docs/CONTRACTS_AND_LIMITS.md](docs/CONTRACTS_AND_LIMITS.md), [extensions/antigravity/README.md](extensions/antigravity/README.md), [extensions/codex/README.md](extensions/codex/README.md), [extensions/dsh/README.md](extensions/dsh/README.md), [CHANGELOG.md](CHANGELOG.md), [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [skills/gemini-worker/SKILL.md](skills/gemini-worker/SKILL.md) for full CLI usage, multi-track parallel workflows, SwiftPM development (`swift test -Xswiftc -warnings-as-errors`), Homebrew Cask template (`packaging/homebrew/gemini-worker.rb`), and zero-token `watch` integration.
+See [README.md](README.md), [docs/CONTRACTS_AND_LIMITS.md](docs/CONTRACTS_AND_LIMITS.md), [docs/API_GATEWAY_P1.md](docs/API_GATEWAY_P1.md), [extensions/antigravity/README.md](extensions/antigravity/README.md), [extensions/codex/README.md](extensions/codex/README.md), [extensions/dsh/README.md](extensions/dsh/README.md), [CHANGELOG.md](CHANGELOG.md), [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [skills/gemini-worker/SKILL.md](skills/gemini-worker/SKILL.md) for full CLI usage, multi-track parallel workflows, SwiftPM development (`swift test -Xswiftc -warnings-as-errors`), Homebrew Cask template (`packaging/homebrew/gemini-worker.rb`), and zero-token `watch` integration.
 
 ## Security Guardrails (v4.0.0 · Out-of-Model Safety vs Generic GUI Agents)
 

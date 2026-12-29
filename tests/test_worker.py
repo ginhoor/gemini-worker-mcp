@@ -256,7 +256,10 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
         self.assertEqual(canceled["state"], "canceled")
 
     def test_task_fixed_home_and_project_overlap_wait_reason(self) -> None:
-        home_tmp = Path(tempfile.mkdtemp(prefix="gw-proj-", dir=str(Path.home())))
+        import pwd
+
+        real_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+        home_tmp = Path(tempfile.mkdtemp(prefix="gw-proj-", dir=str(real_home)))
         self.addCleanup(lambda: (sub_a.rmdir() if sub_a.exists() else None, sub_b.rmdir() if sub_b.exists() else None, home_tmp.rmdir() if home_tmp.exists() else None))
         sub_a = home_tmp / "a"
         sub_b = home_tmp / "b"
@@ -273,7 +276,7 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
             self._run_cli("submit", "--mode", "task", "--project", str(sub_b), "--prompt", "work b").stdout
         )
 
-        self.assertEqual(j1["folder"], str(Path.home().resolve()))
+        self.assertEqual(j1["folder"], str(real_home))
         self.assertEqual(j1["project"], str(sub_a.resolve()))
         self.assertEqual(j2["wait_reason"], "project_overlap")
         self.assertEqual(j2["blocked_by_job_id"], j1["job_id"])
@@ -1255,6 +1258,9 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
         rm = json.loads(self._run_cli("connect", "openclaw", "--remove", extra_env=home_env).stdout)
         self.assertTrue(rm["removed"])
         self.assertTrue(rm["verified"])
+
+
+from test_api_gateway import APIGatewayIntegrationTest  # noqa: E402,F401
 
 
 if __name__ == "__main__":

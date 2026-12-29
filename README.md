@@ -368,6 +368,8 @@ WORKER="/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker"
 "$WORKER" relay-state <get|set|off|list> [--session KEY]                           # 查看或调整会话级 Subagent 转发状态
 "$WORKER" relay-hook [--harness antigravity|claude|codex|dsh]                      # 原生 PreInvocation / UserPromptSubmit / DSH 转发 Hook
 "$WORKER" mcp-http <init|token|revoke|serve|serve-ts|funnel>                 # 可选加固远程 HTTP MCP（默认关闭）
+"$WORKER" api-key <create|list|revoke>                                       # 签发/查看/吊销摘要存储的 HTTP API Key
+"$WORKER" api-gateway --host 127.0.0.1 --port 18489                          # 可选仅回环 OpenAI 兼容与异步 Jobs HTTP 网关（详见 docs/API_GATEWAY_P1.md）
 ```
 
 ---
