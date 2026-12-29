@@ -203,10 +203,14 @@ enum WorkerDoctor {
 
     let cliLink = fm.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/gemini-worker")
     let cliTarget = try? fm.destinationOfSymbolicLink(atPath: cliLink.path)
+    let shellWrapper = ClientIntegration.resolvedHomeDirectory()
+      .appendingPathComponent(".local/bin/gemini-worker-shell-mcp")
     let cliInfo: [String: Any] = [
       "path": cliLink.path,
       "installed": fm.fileExists(atPath: cliLink.path),
       "target": cliTarget ?? NSNull(),
+      "shell_mcp_wrapper_path": shellWrapper.path,
+      "shell_mcp_wrapper_installed": fm.isExecutableFile(atPath: shellWrapper.path),
     ]
 
     let cachedUpdate = UpdateChecker.loadCached(inDataDir: client.dataDir)?.dictionary(

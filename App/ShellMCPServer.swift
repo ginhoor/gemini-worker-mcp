@@ -465,14 +465,14 @@ final class ShellMCPServer {
     [
       "name": "host_exec",
       "description":
-        "Opt-in workspace command runner executing via /bin/zsh -f -c inside an allowlisted cwd (defense-in-depth policy, not an OS container sandbox) with process-group timeout cleanup, 20 MiB capture cap, secret redaction, and paginated log retrieval.",
+        "Opt-in workspace command runner executing via /bin/zsh -f -o NO_EQUALS -c inside an allowlisted cwd (defense-in-depth policy, not an OS container sandbox) with process-group timeout cleanup, 20 MiB capture cap, secret redaction, and paginated log retrieval.",
       "inputSchema": [
         "type": "object",
         "additionalProperties": false,
         "properties": [
           "command": [
             "type": "string",
-            "description": "Shell command to execute via /bin/zsh -lc.",
+            "description": "Shell command to execute via /bin/zsh -f -o NO_EQUALS -c.",
           ],
           "cwd": [
             "type": "string",

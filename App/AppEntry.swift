@@ -54,7 +54,7 @@ public func runGeminiWorkerMain() -> Never {
         GeminiWorker relay-state <get|set|off|list> [--session KEY] [...]
         GeminiWorker relay-hook                    Native PreInvocation / UserPromptSubmit hook
         GeminiWorker sync-skills [--target DIR]    Copy bundled SKILL.md to local agent skill dirs
-        GeminiWorker install-cli                   Symlink ~/.local/bin/gemini-worker
+        GeminiWorker install-cli                   Symlink ~/.local/bin/gemini-worker + install gemini-worker-shell-mcp
         GeminiWorker serve                         Ensure menu-bar app is running
         GeminiWorker --check | --version | --help
       """)

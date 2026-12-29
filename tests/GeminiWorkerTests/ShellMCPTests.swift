@@ -1297,4 +1297,66 @@ final class ShellMCPTests: XCTestCase {
       )
     )
   }
+
+  // UX polish: host_exec schema matches `/bin/zsh -f -o NO_EQUALS -c`; wrapper escapes spaces/quotes & refuses symlink parent
+  func testHostExecDescriptionAndShellMCPWrapperEscapingAndSymlinkGuard() throws {
+    let hostExec = try XCTUnwrap(
+      ShellMCPServer.toolDefinitions.first { ($0["name"] as? String) == "host_exec" }
+    )
+    let toolDesc = try XCTUnwrap(hostExec["description"] as? String)
+    XCTAssertTrue(toolDesc.contains("/bin/zsh -f -o NO_EQUALS -c"), toolDesc)
+    XCTAssertFalse(toolDesc.contains("/bin/zsh -lc"), toolDesc)
+
+    let schema = try XCTUnwrap(hostExec["inputSchema"] as? [String: Any])
+    let props = try XCTUnwrap(schema["properties"] as? [String: [String: Any]])
+    let cmdDesc = try XCTUnwrap(props["command"]?["description"] as? String)
+    XCTAssertTrue(cmdDesc.contains("/bin/zsh -f -o NO_EQUALS -c"), cmdDesc)
+    XCTAssertFalse(cmdDesc.contains("/bin/zsh -lc"), cmdDesc)
+
+    // Executable path containing BOTH spaces and single quotes
+    let weirdAppDir = tmpDir.appendingPathComponent("My Dir's App", isDirectory: true)
+    try FileManager.default.createDirectory(at: weirdAppDir, withIntermediateDirectories: true)
+    let stubExe = weirdAppDir.appendingPathComponent("GeminiWorker")
+    try "#!/bin/sh\nprintf 'ARGS:%s\\n' \"$*\"\n".write(
+      to: stubExe, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stubExe.path)
+
+    let fakeBin = tmpDir.appendingPathComponent("fake-bin", isDirectory: true)
+    let wrapperPath = try WorkerClient.installShellMCPWrapper(
+      targetDir: fakeBin, executablePath: stubExe.path)
+    XCTAssertTrue(wrapperPath.hasSuffix("/gemini-worker-shell-mcp"))
+
+    let attrs = try FileManager.default.attributesOfItem(atPath: wrapperPath)
+    XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o755)
+    let script = try String(contentsOfFile: wrapperPath, encoding: .utf8)
+    XCTAssertEqual(
+      script,
+      "#!/bin/sh\nexec '\(stubExe.path.replacingOccurrences(of: "'", with: "'\\''"))' shell-mcp \"$@\"\n"
+    )
+
+    // Executing wrapper forwards `shell-mcp` and extra args cleanly even with spaces + single quote
+    let runRes = ProcessGroupLauncher.runSync(
+      executable: wrapperPath,
+      arguments: ["--probe"],
+      environment: ["PATH": "/usr/bin:/bin"],
+      timeout: 5,
+      maxCaptureBytes: 4096
+    )
+    XCTAssertEqual(runRes.exitCode, 0)
+    let out = String(decoding: runRes.data, as: UTF8.self)
+    XCTAssertEqual(out, "ARGS:shell-mcp --probe\n")
+
+    // Symlinked target parent directory must be refused
+    let realBin = tmpDir.appendingPathComponent("real-bin", isDirectory: true)
+    try FileManager.default.createDirectory(at: realBin, withIntermediateDirectories: true)
+    let symlinkBin = tmpDir.appendingPathComponent("sym-bin")
+    try FileManager.default.createSymbolicLink(
+      atPath: symlinkBin.path, withDestinationPath: realBin.path)
+    XCTAssertThrowsError(
+      try WorkerClient.installShellMCPWrapper(targetDir: symlinkBin, executablePath: stubExe.path)
+    ) { err in
+      let msg = (err as? Problem)?.message ?? "\(err)"
+      XCTAssertTrue(msg.contains("[INSTALL_CLI_REFUSED]"), msg)
+    }
+  }
 }

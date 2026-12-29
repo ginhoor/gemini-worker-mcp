@@ -1465,6 +1465,72 @@ class ShellMCPIntegrationTests(unittest.TestCase):
         self.assertEqual(len(shell_checks), 1)
         self.assertNotIn(str(self.workspace), shell_checks[0]["detail"])
 
+    def test_install_cli_creates_space_free_shell_mcp_wrapper(self) -> None:
+        assert self._bin_path is not None
+        fake_home = Path(self.tmp.name) / "isolated_home"
+        fake_home.mkdir(mode=0o700)
+        env = self._env()
+        env["HOME"] = str(fake_home)
+
+        install_proc = subprocess.run(
+            [str(self._bin_path), "install-cli"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=True,
+        )
+        info = json.loads(install_proc.stdout)
+        cli_link = Path(info["installed"])
+        wrapper = Path(info["shell_mcp_wrapper"])
+        self.assertEqual(cli_link, fake_home / ".local/bin/gemini-worker")
+        self.assertEqual(wrapper, fake_home / ".local/bin/gemini-worker-shell-mcp")
+        self.assertTrue(cli_link.is_symlink())
+        self.assertTrue(wrapper.is_file())
+        self.assertEqual(wrapper.stat().st_mode & 0o777, 0o755)
+        self.assertNotIn(" ", wrapper.name)
+
+        # Spawn the generated wrapper directly and verify initialize + tools/list + aligned descriptions
+        proc = subprocess.Popen(
+            [str(wrapper)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        try:
+            init_resp = self._send_rpc(
+                proc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2025-11-25"},
+                },
+            )
+            self.assertEqual(init_resp["result"]["serverInfo"]["name"], "gemini_shell_mcp")
+
+            list_resp = self._send_rpc(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+            tools = list_resp["result"]["tools"]
+            host_exec = next(t for t in tools if t["name"] == "host_exec")
+            self.assertIn("/bin/zsh -f -o NO_EQUALS -c", host_exec["description"])
+            self.assertNotIn("/bin/zsh -lc", host_exec["description"])
+            cmd_desc = host_exec["inputSchema"]["properties"]["command"]["description"]
+            self.assertIn("/bin/zsh -f -o NO_EQUALS -c", cmd_desc)
+            self.assertNotIn("/bin/zsh -lc", cmd_desc)
+
+            assert proc.stdin is not None
+            proc.stdin.close()
+            self.assertEqual(proc.wait(timeout=2), 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None and not stream.closed:
+                    stream.close()
+
 
 if __name__ == "__main__":
     unittest.main()
