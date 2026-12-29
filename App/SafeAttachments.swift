@@ -112,7 +112,8 @@ enum SafeAttachmentReader {
   static func readRegularFileBounded(
     path rawPath: String,
     maxBytes: Int,
-    allowSecretPaths: Bool = false
+    allowSecretPaths: Bool = false,
+    allowEmpty: Bool = false
   ) throws -> (resolvedPath: String, data: Data) {
     let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty, !trimmed.contains("\0") else {
@@ -147,7 +148,7 @@ enum SafeAttachmentReader {
     guard (st.st_mode & S_IFMT) == S_IFREG else {
       throw Problem("[INVALID_ATTACHMENT] Path is not a regular file: \(rawPath)")
     }
-    if st.st_size <= 0 {
+    if st.st_size < 0 || (!allowEmpty && st.st_size == 0) {
       throw Problem("[INVALID_ATTACHMENT] File is empty: \(rawPath)")
     }
     if Int64(st.st_size) > Int64(maxBytes) {
@@ -155,7 +156,7 @@ enum SafeAttachmentReader {
     }
 
     var out = Data()
-    out.reserveCapacity(Int(st.st_size))
+    out.reserveCapacity(max(0, Int(st.st_size)))
     var buffer = [UInt8](repeating: 0, count: 64 * 1024)
     while true {
       let n = buffer.withUnsafeMutableBytes { ptr -> Int in
@@ -178,7 +179,7 @@ enum SafeAttachmentReader {
         throw Problem("[INVALID_ATTACHMENT] Failed reading file: \(rawPath)")
       }
     }
-    guard !out.isEmpty else {
+    if !allowEmpty && out.isEmpty {
       throw Problem("[INVALID_ATTACHMENT] File is empty: \(rawPath)")
     }
     return (standardized, out)

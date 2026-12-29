@@ -297,6 +297,62 @@ enum WorkerDoctor {
       )
     }
 
+    let shellMCPCfg = loadedPrefs?.shellMCP ?? ShellMCPConfig()
+    let shellRootsCount = shellMCPCfg.allowedRoots.count
+    var missingShellRootsCount = 0
+    for root in shellMCPCfg.allowedRoots {
+      guard let canonical = ShellMCPPolicy.canonicalizeRoot(root) else {
+        missingShellRootsCount += 1
+        continue
+      }
+      var isDir: ObjCBool = false
+      if !fm.fileExists(atPath: canonical, isDirectory: &isDir) || !isDir.boolValue {
+        missingShellRootsCount += 1
+      }
+    }
+    let rgAvailable = ["/opt/homebrew/bin/rg", "/usr/local/bin/rg", "/usr/bin/rg"].contains {
+      fm.isExecutableFile(atPath: $0)
+    }
+    let shellLogDir = client.dataDir.appendingPathComponent("shell-logs", isDirectory: true)
+    let shellLogDirExists = fm.fileExists(atPath: shellLogDir.path)
+    var shellLogDirMode: String? = nil
+    var shellLogDirSecure: Bool? = nil
+    if shellLogDirExists,
+      let attrs = try? fm.attributesOfItem(atPath: shellLogDir.path),
+      let perms = attrs[.posixPermissions] as? NSNumber
+    {
+      let mode = perms.intValue & 0o777
+      shellLogDirMode = String(format: "%04o", mode)
+      shellLogDirSecure = (mode == 0o700)
+    }
+    let shellCheckStatus: String
+    if !shellMCPCfg.enabled {
+      shellCheckStatus = "info"
+    } else if shellRootsCount == 0 || missingShellRootsCount > 0 || shellLogDirSecure == false {
+      shellCheckStatus = "warn"
+    } else {
+      shellCheckStatus = "ok"
+    }
+    addCheck(
+      "shell_mcp",
+      shellCheckStatus,
+      "enabled=\(shellMCPCfg.enabled), allowed_roots_count=\(shellRootsCount), missing_roots=\(missingShellRootsCount), rg_available=\(rgAvailable), log_dir_exists=\(shellLogDirExists)"
+        + (shellLogDirMode.map { ", log_dir_mode=\($0)" } ?? "")
+    )
+    var shellMCPInfo: [String: Any] = [
+      "enabled": shellMCPCfg.enabled,
+      "allowed_roots_count": shellRootsCount,
+      "missing_allowed_roots_count": missingShellRootsCount,
+      "rg_available": rgAvailable,
+      "log_dir_exists": shellLogDirExists,
+    ]
+    if let shellLogDirMode {
+      shellMCPInfo["log_dir_mode"] = shellLogDirMode
+    }
+    if let shellLogDirSecure {
+      shellMCPInfo["log_dir_secure"] = shellLogDirSecure
+    }
+
     addCheck(
       "gemini_hygiene",
       "info",
@@ -331,6 +387,7 @@ enum WorkerDoctor {
       "gemini_app": geminiInfo,
       "cli_symlink": cliInfo,
       "google_flow": googleFlowInfo,
+      "shell_mcp": shellMCPInfo,
       "security_guardrails": [
         "double_esc_kill_switch": doubleEscEnabled,
         "physical_confirm_gate": physicalGateEnabled,

@@ -117,6 +117,223 @@ func extractMarkedLocalScripts(fromMarkdown markdown: String) -> [MarkedLocalScr
     return scripts
 }
 
+struct ProcessGroupResult {
+    let exitCode: Int32
+    let data: Data
+    let timedOut: Bool
+    let cancelled: Bool
+    let truncated: Bool
+    let captureCapped: Bool
+    let totalBytes: Int
+    let launchError: String?
+    let elapsedMs: Int
+}
+
+enum ProcessGroupLauncher {
+    /// Spawns `executable` in an isolated process group (`POSIX_SPAWN_SETPGROUP`), captures stdout+stderr
+    /// up to `maxCaptureBytes` while continuing to drain the pipe so the child never blocks, and kills
+    /// the entire process group (`SIGTERM` -> `SIGKILL`) on timeout or cancellation.
+    static func runSync(
+        executable: String,
+        arguments: [String],
+        cwd: String? = nil,
+        environment: [String: String],
+        timeout: TimeInterval,
+        maxCaptureBytes: Int,
+        killGraceSeconds: TimeInterval = 1.5,
+        pollForCancel: Bool = false,
+        isCancelled: () -> Bool = { false }
+    ) -> ProcessGroupResult {
+        let startNanos = DispatchTime.now().uptimeNanoseconds
+        func elapsedMs() -> Int {
+            let now = DispatchTime.now().uptimeNanoseconds
+            return Int((now >= startNanos ? (now - startNanos) : 0) / 1_000_000)
+        }
+
+        var pipeFDs: [Int32] = [-1, -1]
+        guard pipe(&pipeFDs) == 0 else {
+            return ProcessGroupResult(
+                exitCode: -1,
+                data: Data(),
+                timedOut: false,
+                cancelled: false,
+                truncated: false,
+                captureCapped: false,
+                totalBytes: 0,
+                launchError: L("无法创建管道。", "Failed to create pipe."),
+                elapsedMs: elapsedMs()
+            )
+        }
+        let readFD = pipeFDs[0]
+        let writeFD = pipeFDs[1]
+        _ = fcntl(readFD, F_SETFD, FD_CLOEXEC)
+        _ = fcntl(writeFD, F_SETFD, FD_CLOEXEC)
+
+        let argvStrings = [executable] + arguments
+        let envStrings = environment.map { "\($0.key)=\($0.value)" }
+        var argv: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) } + [nil]
+        var envp: [UnsafeMutablePointer<CChar>?] = envStrings.map { strdup($0) } + [nil]
+        defer {
+            for ptr in argv { free(ptr) }
+            for ptr in envp { free(ptr) }
+        }
+
+        var actions: posix_spawn_file_actions_t?
+        posix_spawn_file_actions_init(&actions)
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        posix_spawn_file_actions_adddup2(&actions, writeFD, STDOUT_FILENO)
+        posix_spawn_file_actions_adddup2(&actions, writeFD, STDERR_FILENO)
+        posix_spawn_file_actions_addclose(&actions, readFD)
+        posix_spawn_file_actions_addclose(&actions, writeFD)
+        if let cwd, !cwd.isEmpty {
+            if #available(macOS 26.0, *) {
+                posix_spawn_file_actions_addchdir(&actions, cwd)
+            } else {
+                posix_spawn_file_actions_addchdir_np(&actions, cwd)
+            }
+        }
+
+        var attr: posix_spawnattr_t?
+        posix_spawnattr_init(&attr)
+        defer { posix_spawnattr_destroy(&attr) }
+        // Place child in its own process group (pgid == child pid) so timeout/cancel kills the whole subtree.
+        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP))
+        posix_spawnattr_setpgroup(&attr, 0)
+
+        var pid: pid_t = 0
+        let spawnStatus = posix_spawn(&pid, executable, &actions, &attr, &argv, &envp)
+        close(writeFD)
+        guard spawnStatus == 0, pid > 0 else {
+            close(readFD)
+            let errMsg = String(cString: strerror(spawnStatus))
+            return ProcessGroupResult(
+                exitCode: -1,
+                data: Data(),
+                timedOut: false,
+                cancelled: false,
+                truncated: false,
+                captureCapped: false,
+                totalBytes: 0,
+                launchError: L("无法启动 \(executable)：\(errMsg)", "Failed to launch \(executable): \(errMsg)"),
+                elapsedMs: elapsedMs()
+            )
+        }
+
+        // Read bounded output in chunks and keep draining after cap so runaway stdout never blocks or OOMs.
+        let safeCap = max(0, maxCaptureBytes)
+        var collected = Data()
+        var captureCapped = false
+        var totalBytes = 0
+        let reader = DispatchGroup()
+        reader.enter()
+        DispatchQueue.global(qos: .utility).async {
+            defer {
+                close(readFD)
+                reader.leave()
+            }
+            var buffer = [UInt8](repeating: 0, count: 16 * 1024)
+            while true {
+                let n = Darwin.read(readFD, &buffer, buffer.count)
+                if n > 0 {
+                    totalBytes += n
+                    if collected.count < safeCap {
+                        let take = min(n, safeCap - collected.count)
+                        collected.append(contentsOf: buffer[0..<take])
+                        if take < n { captureCapped = true }
+                    } else {
+                        captureCapped = true
+                    }
+                } else if n == 0 {
+                    break
+                } else if errno != EINTR {
+                    break
+                }
+            }
+        }
+
+        let reapLock = NSLock()
+        var reaped = false
+        var rawStatus: Int32 = 0
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            while true {
+                let waited = waitpid(pid, &rawStatus, 0)
+                if waited == pid || (waited < 0 && errno != EINTR) {
+                    break
+                }
+            }
+            reapLock.lock()
+            reaped = true
+            reapLock.unlock()
+            done.signal()
+        }
+
+        func signalGroup(_ sig: Int32) {
+            reapLock.lock()
+            let alreadyReaped = reaped
+            reapLock.unlock()
+            guard !alreadyReaped else { return }
+            _ = kill(-pid, sig)
+            _ = kill(pid, sig)
+        }
+
+        let effectiveTimeout = max(0.2, timeout)
+        let deadline = DispatchTime.now() + effectiveTimeout
+        var timedOut = false
+        var cancelled = false
+
+        if pollForCancel {
+            while true {
+                if isCancelled() {
+                    cancelled = true
+                    break
+                }
+                let now = DispatchTime.now()
+                if now >= deadline {
+                    timedOut = true
+                    break
+                }
+                let remaining = Double(deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000_000.0
+                let slice = min(0.05, max(0.005, remaining))
+                if done.wait(timeout: .now() + slice) == .success {
+                    break
+                }
+            }
+        } else {
+            timedOut = done.wait(timeout: deadline) == .timedOut
+        }
+
+        if timedOut || cancelled {
+            signalGroup(SIGTERM)
+            if done.wait(timeout: .now() + max(0.1, killGraceSeconds)) == .timedOut {
+                signalGroup(SIGKILL)
+                _ = done.wait(timeout: .now() + 2.0)
+            }
+        }
+        _ = reader.wait(timeout: .now() + 2.0)
+
+        let exitCode: Int32
+        if timedOut || cancelled {
+            exitCode = -1
+        } else if (rawStatus & 0x7f) == 0 {
+            exitCode = (rawStatus >> 8) & 0xff
+        } else {
+            exitCode = 128 + (rawStatus & 0x7f)
+        }
+        return ProcessGroupResult(
+            exitCode: exitCode,
+            data: collected,
+            timedOut: timedOut,
+            cancelled: cancelled,
+            truncated: captureCapped,
+            captureCapped: captureCapped,
+            totalBytes: totalBytes,
+            launchError: nil,
+            elapsedMs: elapsedMs()
+        )
+    }
+}
+
 enum LocalScriptRunner {
     static var logFile: URL {
         WorkerPaths.data.appendingPathComponent("last-run.log")
@@ -133,15 +350,6 @@ enum LocalScriptRunner {
     }
 
     private static func executeSync(_ command: String, timeout: TimeInterval) -> LocalScriptResult {
-        var pipeFDs: [Int32] = [-1, -1]
-        guard pipe(&pipeFDs) == 0 else {
-            return LocalScriptResult(exitCode: -1, output: L("无法创建管道。", "Failed to create pipe."), timedOut: false)
-        }
-        let readFD = pipeFDs[0]
-        let writeFD = pipeFDs[1]
-        _ = fcntl(readFD, F_SETFD, FD_CLOEXEC)
-        _ = fcntl(writeFD, F_SETFD, FD_CLOEXEC)
-
         var env = ProcessInfo.processInfo.environment
         let extraPaths = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         if let existing = env["PATH"], !existing.isEmpty {
@@ -150,111 +358,24 @@ enum LocalScriptRunner {
             env["PATH"] = extraPaths
         }
 
-        let argvStrings = ["/bin/zsh", "-lc", command]
-        let envStrings = env.map { "\($0.key)=\($0.value)" }
-        var argv: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) } + [nil]
-        var envp: [UnsafeMutablePointer<CChar>?] = envStrings.map { strdup($0) } + [nil]
-        defer {
-            for ptr in argv { free(ptr) }
-            for ptr in envp { free(ptr) }
+        let res = ProcessGroupLauncher.runSync(
+            executable: "/bin/zsh",
+            arguments: ["-lc", command],
+            cwd: nil,
+            environment: env,
+            timeout: timeout,
+            maxCaptureBytes: 16_384,
+            killGraceSeconds: 2.0
+        )
+        if let err = res.launchError {
+            return LocalScriptResult(exitCode: -1, output: err, timedOut: false)
         }
-
-        var actions: posix_spawn_file_actions_t?
-        posix_spawn_file_actions_init(&actions)
-        defer { posix_spawn_file_actions_destroy(&actions) }
-        posix_spawn_file_actions_adddup2(&actions, writeFD, STDOUT_FILENO)
-        posix_spawn_file_actions_adddup2(&actions, writeFD, STDERR_FILENO)
-        posix_spawn_file_actions_addclose(&actions, readFD)
-        posix_spawn_file_actions_addclose(&actions, writeFD)
-
-        var attr: posix_spawnattr_t?
-        posix_spawnattr_init(&attr)
-        defer { posix_spawnattr_destroy(&attr) }
-        // Place child in its own process group (pgid == child pid) so timeout kills the whole subtree.
-        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP))
-        posix_spawnattr_setpgroup(&attr, 0)
-
-        var pid: pid_t = 0
-        let spawnStatus = posix_spawn(&pid, "/bin/zsh", &actions, &attr, &argv, &envp)
-        close(writeFD)
-        guard spawnStatus == 0, pid > 0 else {
-            close(readFD)
-            let errMsg = String(cString: strerror(spawnStatus))
-            return LocalScriptResult(
-                exitCode: -1,
-                output: L("无法启动 /bin/zsh：\(errMsg)", "Failed to launch /bin/zsh: \(errMsg)"),
-                timedOut: false
-            )
-        }
-
-        // Read bounded output in chunks so runaway stdout cannot exhaust memory.
-        let maxCaptureBytes = 16_384
-        var collected = Data()
-        var truncated = false
-        let reader = DispatchGroup()
-        reader.enter()
-        DispatchQueue.global(qos: .utility).async {
-            defer {
-                close(readFD)
-                reader.leave()
-            }
-            var buffer = [UInt8](repeating: 0, count: 4096)
-            while true {
-                let n = Darwin.read(readFD, &buffer, buffer.count)
-                if n > 0 {
-                    if collected.count < maxCaptureBytes {
-                        let take = min(n, maxCaptureBytes - collected.count)
-                        collected.append(contentsOf: buffer[0..<take])
-                        if take < n { truncated = true }
-                    } else {
-                        truncated = true
-                    }
-                } else if n == 0 {
-                    break
-                } else if errno != EINTR {
-                    break
-                }
-            }
-        }
-
-        var rawStatus: Int32 = 0
-        let done = DispatchSemaphore(value: 0)
-        DispatchQueue.global(qos: .userInitiated).async {
-            while true {
-                let waited = waitpid(pid, &rawStatus, 0)
-                if waited == pid || (waited < 0 && errno != EINTR) {
-                    break
-                }
-            }
-            done.signal()
-        }
-
-        let timedOut = done.wait(timeout: .now() + max(0.2, timeout)) == .timedOut
-        if timedOut {
-            _ = kill(-pid, SIGTERM)
-            _ = kill(pid, SIGTERM)
-            if done.wait(timeout: .now() + 2.0) == .timedOut {
-                _ = kill(-pid, SIGKILL)
-                _ = kill(pid, SIGKILL)
-                _ = done.wait(timeout: .now() + 2.0)
-            }
-        }
-        _ = reader.wait(timeout: .now() + 2.0)
-
-        var text = String(decoding: collected, as: UTF8.self)
+        var text = String(decoding: res.data, as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        if truncated {
+        if res.truncated {
             text += "\n... (output truncated)"
         }
-        let exitCode: Int32
-        if timedOut {
-            exitCode = -1
-        } else if (rawStatus & 0x7f) == 0 {
-            exitCode = (rawStatus >> 8) & 0xff
-        } else {
-            exitCode = 128 + (rawStatus & 0x7f)
-        }
-        return LocalScriptResult(exitCode: exitCode, output: text, timedOut: timedOut)
+        return LocalScriptResult(exitCode: res.exitCode, output: text, timedOut: res.timedOut)
     }
 
     private static func saveLog(command: String, result: LocalScriptResult) {

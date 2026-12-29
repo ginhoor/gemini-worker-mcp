@@ -24,6 +24,7 @@ public func runGeminiWorkerMain() -> Never {
       Usage:
         GeminiWorker [--settings]                  Run menu-bar app (inside Gemini Worker.app)
         GeminiWorker mcp                           Start stdio MCP server (gemini_worker + SEP-1865 panel)
+        GeminiWorker shell-mcp                     Start opt-in local shell-mcp stdio server (off by default)
         GeminiWorker mcp-http <init|token|revoke|serve|serve-ts|funnel>
                                                    Optional opt-in hardened remote HTTP MCP (off by default)
         GeminiWorker health                        Check worker health, queue and usage
@@ -122,4 +123,13 @@ private func runLightweightSelfCheck() throws {
   try require(
     resources.contains { ($0["uri"] as? String) == MCPAppUI.panelURI },
     "expected_mcp_app_panel_resource")
+
+  let shellServer = ShellMCPServer(configURL: cfg, dataDir: dir)
+  let shellListResp = shellServer.handleRequest(id: 3, method: "tools/list", params: [:])
+  let shellTools = (shellListResp["result"] as? [String: Any])?["tools"] as? [[String: Any]] ?? []
+  let shellToolNames = Set(shellTools.compactMap { $0["name"] as? String })
+  try require(
+    shellTools.count == 5
+      && shellToolNames == ["host_exec", "read_log", "read_files", "edit_file", "rg_search"],
+    "expected_5_shell_mcp_tools")
 }

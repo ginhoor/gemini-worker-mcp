@@ -418,13 +418,24 @@ struct WorkerClient {
     -> String
   {
     guard let project, !project.isEmpty else { return prompt }
+    let loadedSettings = try? loadSettings()
     let encodedProjectData = try JSONSerialization.data(
       withJSONObject: [project], options: [.withoutEscapingSlashes])
     let encodedArray = String(decoding: encodedProjectData, as: UTF8.self)
     // Strip surrounding "[" and "]" to obtain the JSON-quoted string literal.
     let quotedProject = String(encodedArray.dropFirst().dropLast())
     let resolvedLang = detectPromptLanguage(
-      prompt, configured: language ?? configuredLanguage(from: try? loadSettings()))
+      prompt, configured: language ?? configuredLanguage(from: loadedSettings))
+    let shellMCPCfg = ShellMCPConfig.fromJSONDictionary(loadedSettings?["shell_mcp"] as? [String: Any])
+    let routingHint: String
+    if shellMCPCfg.enabled && shellMCPCfg.injectRoutingHint {
+      routingHint =
+        resolvedLang == .zh
+        ? "如已挂载 shell-mcp，可按需使用其受限工具完成本地读写、搜索与命令执行。"
+        : "If shell-mcp is mounted, you may use its allowlisted tools for local file reads, edits, search, and commands."
+    } else {
+      routingHint = ""
+    }
     let context: String
     if resolvedLang == .zh {
       context =
@@ -432,6 +443,7 @@ struct WorkerClient {
         + "以此为工作起点，按项目目录解析相对路径，先遵循适用的 AGENTS.md。"
         + "关联目录是服务用户主目录或指定父目录，项目目录不缩小关联范围。"
         + "按本次派单范围访问相关项目，访问其他项目时遵循其适用规则。"
+        + (routingHint.isEmpty ? "" : routingHint)
         + "如需额外系统权限，或遇到路径/分支/范围需要确认，请勿弹出交互式提问卡片，直接以纯文本说明现状与可选方案并交回派单方。\n\n"
     } else {
       context =
@@ -439,6 +451,7 @@ struct WorkerClient {
         + "Use this as your working starting point, resolve relative paths from it, and follow any applicable AGENTS.md first. "
         + "The attached folder is the user's home or specified parent directory and is not narrowed by the project directory. "
         + "Access related projects as needed for this task while following their rules. "
+        + (routingHint.isEmpty ? "" : routingHint + " ")
         + "If additional macOS permissions are required or path/branch/scope choices need confirmation, do not open an interactive question card; reply in plain text with the status and options for the caller.\n\n"
     }
     guard context.count + prompt.count <= 24000 else {
@@ -2672,6 +2685,9 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
   switch cmd {
   case "mcp":
     MCPServer(client: client).run()
+    return 0
+  case "shell-mcp":
+    ShellMCPServer(configURL: client.configURL, dataDir: client.dataDir).run()
     return 0
   case "serve":
     try client.ensureLaunched()

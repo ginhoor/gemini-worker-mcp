@@ -53,6 +53,7 @@ struct Preferences: Equatable {
   var fixedHome = false
   var folders = [String: String]()
   var mcpGenerateImageEnabled = true
+  var shellMCP = ShellMCPConfig()
 
   var availableTaskModels: [String] {
     var out = Self.models
@@ -161,6 +162,7 @@ struct Preferences: Equatable {
     let language = AppLanguage.parse(json["language"] as? String)
     let mcpTools = json["mcp_tools"] as? [String: Any]
     let mcpGenerateImageEnabled = mcpTools?["generate_image"] as? Bool ?? true
+    let shellMCP = ShellMCPConfig.fromJSONDictionary(json["shell_mcp"] as? [String: Any])
     try require(
       Self.maxRunningRange.contains(limit)
         && (restartMB == 0 || Self.autoRestartGeminiRange.contains(restartMB))
@@ -195,7 +197,8 @@ struct Preferences: Equatable {
       customModels: customModels,
       fixedHome: t["fixed_home"] as? Bool ?? false,
       folders: json["folders"] as? [String: String] ?? [:],
-      mcpGenerateImageEnabled: mcpGenerateImageEnabled
+      mcpGenerateImageEnabled: mcpGenerateImageEnabled,
+      shellMCP: shellMCP
     )
   }
 
@@ -243,6 +246,7 @@ struct Preferences: Equatable {
         "Google Flow 单次扣点上限需在 \(Self.googleFlowMaxCreditsRange.lowerBound)–\(Self.googleFlowMaxCreditsRange.upperBound) 之间。",
         "Google Flow max credits per job must be between \(Self.googleFlowMaxCreditsRange.lowerBound) and \(Self.googleFlowMaxCreditsRange.upperBound).",
         lang: language))
+    try shellMCP.validate()
     guard try Self.load(file) == original else {
       throw Problem(
         L("配置已由其他程序更改，请重新打开设置。", "Settings were modified externally. Please reopen Settings.", lang: language)
@@ -286,6 +290,7 @@ struct Preferences: Equatable {
     var mcpTools = (json["mcp_tools"] as? [String: Any]) ?? [:]
     mcpTools["generate_image"] = mcpGenerateImageEnabled
     json["mcp_tools"] = mcpTools
+    json["shell_mcp"] = shellMCP.toJSONDictionary()
     let data = try JSONSerialization.data(
       withJSONObject: json, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
     guard try Data(contentsOf: file) == old else {
@@ -362,6 +367,9 @@ struct SettingsView: View {
   @State private var isPruningNow = false
   @State private var updateStatusNotice = ""
   @State private var integrationNotice = ""
+  @State private var shellMCPEnvKey = ""
+  @State private var shellMCPEnvValue = ""
+  @State private var shellMCPNotice = ""
 
   private func t(_ zh: String, _ en: String) -> String {
     L(zh, en, lang: config.language)
@@ -1158,6 +1166,48 @@ struct SettingsView: View {
     integrationNotice = t("已复制：\(label)", "Copied: \(label)")
   }
 
+  private func pickShellMCPRoot() {
+    let panel = NSOpenPanel()
+    panel.canChooseDirectories = true
+    panel.canChooseFiles = false
+    panel.allowsMultipleSelection = false
+    if panel.runModal() == .OK, let url = panel.url {
+      let resolved = url.standardizedFileURL.resolvingSymlinksInPath().path
+      if resolved == "/" {
+        shellMCPNotice = t(
+          "不能将磁盘根目录 / 加入 allowed_roots。",
+          "Filesystem root '/' cannot be added to allowed_roots."
+        )
+        return
+      }
+      if !config.shellMCP.allowedRoots.contains(resolved) {
+        config.shellMCP.allowedRoots.append(resolved)
+      }
+      shellMCPNotice = ""
+    }
+  }
+
+  private func addShellMCPEnvDefault() {
+    let key = shellMCPEnvKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    let value = shellMCPEnvValue
+    do {
+      try ShellMCPPolicy.validateEnvKey(key)
+      guard !value.contains("\0") else {
+        throw Problem(
+          t("环境变量值不能包含 NUL 字符。", "Environment value cannot contain NUL bytes.")
+        )
+      }
+      config.shellMCP.envDefaults[key] = value
+      shellMCPEnvKey = ""
+      shellMCPEnvValue = ""
+      shellMCPNotice = ""
+    } catch let e as Problem {
+      shellMCPNotice = e.message
+    } catch {
+      shellMCPNotice = error.localizedDescription
+    }
+  }
+
   var integrations: some View {
     let exe = mcpExecutablePath
     let codexCmd = "codex mcp add gemini_worker -- \"\(exe)\" mcp"
@@ -1251,6 +1301,114 @@ struct SettingsView: View {
           Text(integrationNotice)
             .font(.callout)
             .foregroundStyle(.secondary)
+        }
+      }
+      Section(t("本机 Shell MCP（实验性，默认关闭）", "Local Shell MCP (Experimental, Off by Default)")) {
+        Toggle(
+          t("启用 GeminiWorker shell-mcp 服务", "Enable GeminiWorker shell-mcp server"),
+          isOn: $config.shellMCP.enabled
+        )
+        if config.shellMCP.enabled {
+          VStack(alignment: .leading, spacing: 6) {
+            HStack {
+              Text(t("允许的工作目录 (allowed_roots)", "Allowed Directories (allowed_roots)"))
+                .font(.subheadline.weight(.medium))
+              Spacer()
+              Button(t("添加目录", "Add Folder")) {
+                pickShellMCPRoot()
+              }
+            }
+            if config.shellMCP.allowedRoots.isEmpty {
+              Text(
+                t(
+                  "未配置目录时处于 fail-closed 状态，所有工具调用都会被拒绝。",
+                  "Fail-closed while empty: all tool calls are rejected until a directory is added."
+                )
+              )
+              .font(.caption)
+              .foregroundStyle(.secondary)
+            } else {
+              ForEach(config.shellMCP.allowedRoots, id: \.self) { root in
+                HStack(spacing: 8) {
+                  Text(root)
+                    .font(.caption.monospaced())
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                  Spacer()
+                  Button {
+                    config.shellMCP.allowedRoots.removeAll { $0 == root }
+                  } label: {
+                    Image(systemName: "minus.circle")
+                  }
+                  .buttonStyle(.borderless)
+                  .accessibilityLabel(t("移除目录", "Remove directory"))
+                }
+              }
+            }
+          }
+          VStack(alignment: .leading, spacing: 6) {
+            Text(t("默认环境变量 (env_defaults)", "Default Environment (env_defaults)"))
+              .font(.subheadline.weight(.medium))
+            ForEach(config.shellMCP.envDefaults.keys.sorted(), id: \.self) { key in
+              HStack(spacing: 8) {
+                Text("\(key)=\(config.shellMCP.envDefaults[key] ?? "")")
+                  .font(.caption.monospaced())
+                  .lineLimit(1)
+                  .truncationMode(.middle)
+                Spacer()
+                Button {
+                  config.shellMCP.envDefaults.removeValue(forKey: key)
+                } label: {
+                  Image(systemName: "minus.circle")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(t("移除环境变量", "Remove environment variable"))
+              }
+            }
+            HStack(spacing: 6) {
+              TextField(t("变量名", "KEY"), text: $shellMCPEnvKey)
+                .textFieldStyle(.roundedBorder)
+                .frame(maxWidth: 150)
+              TextField(t("变量值", "value"), text: $shellMCPEnvValue)
+                .textFieldStyle(.roundedBorder)
+              Button(t("添加", "Add")) {
+                addShellMCPEnvDefault()
+              }
+            }
+          }
+          Toggle(
+            t(
+              "派单提示中附带 shell-mcp 协作说明",
+              "Include shell-mcp routing hint in project task prompts"
+            ),
+            isOn: $config.shellMCP.injectRoutingHint
+          )
+        }
+        LabeledContent(t("启动命令", "Command")) {
+          HStack(spacing: 8) {
+            Text("\"\(exe)\" shell-mcp")
+              .foregroundStyle(.secondary)
+              .lineLimit(1)
+              .truncationMode(.middle)
+            Button(t("复制 JSON", "Copy JSON")) {
+              let shellJSON = """
+                {
+                  "mcpServers": {
+                    "gemini_shell_mcp": {
+                      "command": "\(exe)",
+                      "args": ["shell-mcp"]
+                    }
+                  }
+                }
+                """
+              copyToPasteboard(shellJSON, label: t("Shell MCP JSON 配置", "Shell MCP JSON"))
+            }
+          }
+        }
+        if !shellMCPNotice.isEmpty {
+          Text(shellMCPNotice)
+            .font(.caption)
+            .foregroundStyle(.orange)
         }
       }
       Text(
