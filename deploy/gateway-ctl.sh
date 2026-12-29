@@ -7,8 +7,8 @@ set -euo pipefail
 # Security invariants:
 #   - Loopback-only binding (127.0.0.1 or ::1); rejects 0.0.0.0 / non-loopback hosts.
 #   - Tailnet-only `tailscale serve` ONLY; hard-refuses `tailscale funnel` or any public exposure.
-#   - Graceful SIGTERM drain with PID verification (never uses killall or broad pkill,
-#     never touches /Applications/Gemini Worker.app or queue.sqlite).
+#   - Graceful SIGTERM drain with PID verification & startup-failure rollback (never uses killall
+#     or broad pkill, never touches /Applications/Gemini Worker.app or queue.sqlite).
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -44,6 +44,14 @@ Commands:
 EOF
 }
 
+require_opt_val() {
+  local flag="$1" argc="$2"
+  if [ "$argc" -lt 2 ]; then
+    echo "ERROR: missing value for option '$flag'." >&2
+    return 2
+  fi
+}
+
 validate_loopback_host() {
   local host="$1"
   case "$host" in
@@ -55,6 +63,14 @@ validate_loopback_host() {
   esac
 }
 
+format_url_host() {
+  local host="$1"
+  case "$host" in
+    *:*) printf '[%s]' "$host" ;;
+    *) printf '%s' "$host" ;;
+  esac
+}
+
 validate_port() {
   local port="$1"
   if ! [[ "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
@@ -63,16 +79,35 @@ validate_port() {
   fi
 }
 
+validate_positive_int() {
+  local name="$1" val="$2"
+  if ! [[ "$val" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: invalid $name '$val' (must be a positive integer)." >&2
+    return 2
+  fi
+}
+
 reject_funnel_args() {
-  local arg lower
+  local arg lower prev_tailscale=0
   for arg in "$@"; do
     lower="$(printf '%s' "$arg" | tr '[:upper:]' '[:lower:]')"
+    if [ "$prev_tailscale" -eq 1 ]; then
+      prev_tailscale=0
+      if [ "$lower" = "funnel" ]; then
+        echo "ERROR: Tailscale Funnel / public internet exposure is strictly forbidden. Use tailnet-only 'tailscale-serve'." >&2
+        return 1
+      fi
+      continue
+    fi
     case "$lower" in
-      funnel|--funnel|--funnel=*|*funnel*)
+      funnel|--funnel|--funnel=*|-funnel|-funnel=*|--tailscale=funnel|-tailscale=funnel)
         echo "ERROR: Tailscale Funnel / public internet exposure is strictly forbidden. Use tailnet-only 'tailscale-serve'." >&2
         return 1
         ;;
-      --allow-remote-bind|--allow-remote-bind=*)
+      --tailscale|-tailscale)
+        prev_tailscale=1
+        ;;
+      --allow-remote-bind|--allow-remote-bind=*|-allow-remote-bind|-allow-remote-bind=*)
         echo "ERROR: --allow-remote-bind is strictly forbidden. Gateway binds loopback only." >&2
         return 1
         ;;
@@ -99,7 +134,7 @@ cmd_build() {
   local out="$DEFAULT_BIN_PATH"
   while [ $# -gt 0 ]; do
     case "$1" in
-      --out) out="$2"; shift 2 ;;
+      --out) require_opt_val "$1" $#; out="$2"; shift 2 ;;
       *) echo "ERROR: unknown build option '$1'" >&2; return 2 ;;
     esac
   done
@@ -117,10 +152,10 @@ cmd_render_plist() {
   local out="" bin_path="$DEFAULT_BIN_PATH" data_dir="$DEFAULT_DATA_DIR" log_dir="$DEFAULT_LOG_DIR"
   while [ $# -gt 0 ]; do
     case "$1" in
-      --out) out="$2"; shift 2 ;;
-      --bin) bin_path="$2"; shift 2 ;;
-      --data-dir) data_dir="$2"; shift 2 ;;
-      --log-dir) log_dir="$2"; shift 2 ;;
+      --out) require_opt_val "$1" $#; out="$2"; shift 2 ;;
+      --bin) require_opt_val "$1" $#; bin_path="$2"; shift 2 ;;
+      --data-dir) require_opt_val "$1" $#; data_dir="$2"; shift 2 ;;
+      --log-dir) require_opt_val "$1" $#; log_dir="$2"; shift 2 ;;
       *) echo "ERROR: unknown render-plist option '$1'" >&2; return 2 ;;
     esac
   done
@@ -132,8 +167,12 @@ cmd_render_plist() {
   local work_dir
   work_dir="$(dirname "$bin_path")"
   mkdir -p "$(dirname "$out")"
+  mkdir -p "$log_dir"
+  chmod 700 "$log_dir"
   python3 - "$tmpl" "$out" "$HOME" "$bin_path" "$data_dir" "$log_dir" "$work_dir" <<'PY'
-import sys, pathlib
+import pathlib, sys
+from xml.sax.saxutils import escape
+
 tmpl, out, home, bin_path, data_dir, log_dir, work_dir = sys.argv[1:]
 text = pathlib.Path(tmpl).read_text(encoding="utf-8")
 for k, v in [
@@ -143,11 +182,11 @@ for k, v in [
     ("__LOG_DIR__", log_dir),
     ("__WORK_DIR__", work_dir),
 ]:
-    text = text.replace(k, v)
+    text = text.replace(k, escape(v))
 pathlib.Path(out).write_text(text, encoding="utf-8")
 PY
   chmod 600 "$out"
-  echo "Rendered plist to $out (not loaded; review and load explicitly via launchctl bootstrap)."
+  echo "Rendered plist to $out (ensured log dir $log_dir; plist not loaded — review before launchctl bootstrap)."
 }
 
 is_gateway_pid_alive() {
@@ -162,22 +201,42 @@ is_gateway_pid_alive() {
   esac
 }
 
+stop_verified_pid() {
+  local pid="$1" timeout_sec="$2"
+  if ! is_gateway_pid_alive "$pid"; then
+    return 0
+  fi
+  kill -TERM "$pid" 2>/dev/null || true
+  local elapsed=0
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$elapsed" -ge "$timeout_sec" ]; then
+      echo "Graceful drain exceeded ${timeout_sec}s; sending SIGKILL to pid=$pid." >&2
+      kill -KILL "$pid" 2>/dev/null || true
+      break
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+}
+
 cmd_start() {
   local bin_path="$DEFAULT_BIN_PATH" host="$DEFAULT_HOST" port="$DEFAULT_PORT"
   local data_dir="$DEFAULT_DATA_DIR" pid_file="" trust_proxy=0
   while [ $# -gt 0 ]; do
     case "$1" in
-      --bin) bin_path="$2"; shift 2 ;;
-      --host) host="$2"; shift 2 ;;
-      --port) port="$2"; shift 2 ;;
-      --data-dir) data_dir="$2"; shift 2 ;;
-      --pid-file) pid_file="$2"; shift 2 ;;
+      --bin) require_opt_val "$1" $#; bin_path="$2"; shift 2 ;;
+      --host) require_opt_val "$1" $#; host="$2"; shift 2 ;;
+      --port) require_opt_val "$1" $#; port="$2"; shift 2 ;;
+      --data-dir) require_opt_val "$1" $#; data_dir="$2"; shift 2 ;;
+      --pid-file) require_opt_val "$1" $#; pid_file="$2"; shift 2 ;;
       --trust-proxy) trust_proxy=1; shift ;;
       *) echo "ERROR: unknown start option '$1'" >&2; return 2 ;;
     esac
   done
   validate_loopback_host "$host"
   validate_port "$port"
+  local url_host
+  url_host="$(format_url_host "$host")"
   if [ -z "$pid_file" ]; then
     pid_file="$data_dir/gateway.pid"
   fi
@@ -216,13 +275,17 @@ cmd_start() {
       echo "ERROR: gateway exited early. Check $err_log." >&2
       return 1
     fi
-    if curl -sf "http://${host}:${port}/healthz" >/dev/null 2>&1; then
-      echo "Started gemini-worker-gateway (pid=$new_pid, addr=${host}:${port})."
+    if curl -gsf "http://${url_host}:${port}/healthz" >/dev/null 2>&1; then
+      echo "Started gemini-worker-gateway (pid=$new_pid, addr=${url_host}:${port})."
       return 0
     fi
     sleep 0.2
   done
-  echo "WARNING: started pid=$new_pid but /healthz did not respond within 2s." >&2
+
+  # Roll back on health-probe timeout to guarantee zero orphan processes.
+  echo "ERROR: /healthz did not respond within 2s; rolling back pid=$new_pid." >&2
+  stop_verified_pid "$new_pid" 5
+  rm -f "$pid_file"
   return 1
 }
 
@@ -230,11 +293,12 @@ cmd_stop() {
   local pid_file="$DEFAULT_PID_FILE" timeout_sec=15
   while [ $# -gt 0 ]; do
     case "$1" in
-      --pid-file) pid_file="$2"; shift 2 ;;
-      --timeout) timeout_sec="$2"; shift 2 ;;
+      --pid-file) require_opt_val "$1" $#; pid_file="$2"; shift 2 ;;
+      --timeout) require_opt_val "$1" $#; timeout_sec="$2"; shift 2 ;;
       *) echo "ERROR: unknown stop option '$1'" >&2; return 2 ;;
     esac
   done
+  validate_positive_int "--timeout" "$timeout_sec"
   if [ ! -f "$pid_file" ]; then
     echo "Gateway is not running (no pid file at $pid_file)."
     return 0
@@ -247,17 +311,7 @@ cmd_stop() {
     return 0
   fi
 
-  kill -TERM "$pid" 2>/dev/null || true
-  local elapsed=0
-  while kill -0 "$pid" 2>/dev/null; do
-    if [ "$elapsed" -ge "$timeout_sec" ]; then
-      echo "Graceful drain exceeded ${timeout_sec}s; sending SIGKILL to pid=$pid." >&2
-      kill -KILL "$pid" 2>/dev/null || true
-      break
-    fi
-    sleep 1
-    elapsed=$((elapsed + 1))
-  done
+  stop_verified_pid "$pid" "$timeout_sec"
   rm -f "$pid_file"
   echo "Stopped gemini-worker-gateway (pid=$pid)."
 }
@@ -266,14 +320,16 @@ cmd_status() {
   local pid_file="$DEFAULT_PID_FILE" host="$DEFAULT_HOST" port="$DEFAULT_PORT"
   while [ $# -gt 0 ]; do
     case "$1" in
-      --pid-file) pid_file="$2"; shift 2 ;;
-      --host) host="$2"; shift 2 ;;
-      --port) port="$2"; shift 2 ;;
+      --pid-file) require_opt_val "$1" $#; pid_file="$2"; shift 2 ;;
+      --host) require_opt_val "$1" $#; host="$2"; shift 2 ;;
+      --port) require_opt_val "$1" $#; port="$2"; shift 2 ;;
       *) echo "ERROR: unknown status option '$1'" >&2; return 2 ;;
     esac
   done
   validate_loopback_host "$host"
   validate_port "$port"
+  local url_host
+  url_host="$(format_url_host "$host")"
   local pid="none"
   if [ -f "$pid_file" ]; then
     local cand
@@ -283,10 +339,10 @@ cmd_status() {
     fi
   fi
   local health="unreachable"
-  if curl -sf "http://${host}:${port}/healthz" >/dev/null 2>&1; then
+  if curl -gsf "http://${url_host}:${port}/healthz" >/dev/null 2>&1; then
     health="ok"
   fi
-  echo "pid=$pid addr=${host}:${port} healthz=$health"
+  echo "pid=$pid addr=${url_host}:${port} healthz=$health"
   [ "$health" = "ok" ]
 }
 
@@ -300,8 +356,8 @@ cmd_tailscale_serve() {
   local port="$DEFAULT_PORT" https_port="443"
   while [ $# -gt 0 ]; do
     case "$1" in
-      --port) port="$2"; shift 2 ;;
-      --https-port) https_port="$2"; shift 2 ;;
+      --port) require_opt_val "$1" $#; port="$2"; shift 2 ;;
+      --https-port) require_opt_val "$1" $#; https_port="$2"; shift 2 ;;
       *) echo "ERROR: unknown tailscale-serve option '$1'" >&2; return 2 ;;
     esac
   done
