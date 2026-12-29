@@ -99,6 +99,10 @@ func errGatewayTimeout(jobID, msg string) *apiError {
 	return &apiError{Status: http.StatusGatewayTimeout, Type: "timeout_error", Code: "gateway_timeout", Message: msg, JobID: jobID}
 }
 
+func errRequestTimeout(msg string) *apiError {
+	return &apiError{Status: http.StatusRequestTimeout, Type: "timeout_error", Code: "request_timeout", Message: msg}
+}
+
 func errBadGateway(code, jobID, msg string) *apiError {
 	return &apiError{Status: http.StatusBadGateway, Type: "upstream_error", Code: code, Message: msg, JobID: jobID}
 }
@@ -215,8 +219,20 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return firstErr
 }
 
-// Close releases resources when the Server was used directly via ServeHTTP (without Start).
+// Close releases HTTP server/listener, staging GC, and SQLite resources immediately.
 func (s *Server) Close() error {
+	var firstErr error
+	if s.httpServer != nil {
+		if err := s.httpServer.Close(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			firstErr = err
+		}
+	}
+	if s.listener != nil {
+		if err := s.listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) && firstErr == nil {
+			firstErr = err
+		}
+		s.listener = nil
+	}
 	if s.gcCancel != nil {
 		s.gcCancel()
 		if s.gcDone != nil {
@@ -224,9 +240,11 @@ func (s *Server) Close() error {
 		}
 	}
 	if s.queueStore != nil {
-		return s.queueStore.Close()
+		if err := s.queueStore.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
-	return nil
+	return firstErr
 }
 
 func (s *Server) BoundAddr() string              { return s.boundAddr }
@@ -275,16 +293,19 @@ func (s *Server) pollInterval() time.Duration {
 func (s *Server) runStagingGC(ctx context.Context) {
 	defer close(s.gcDone)
 	sweep := func() {
-		media.SweepStaleStaging(ctx, s.opts.DataDir, func(c context.Context, jobID string) (bool, error) {
+		media.SweepStaleStaging(ctx, s.opts.DataDir, func(c context.Context, jobID string) (media.StagingJobStatus, error) {
 			state, exists, err := s.queueStore.GetJobState(c, jobID)
 			if err != nil {
-				return true, err // Fail safe on DB error: do not prematurely delete staging.
+				return media.StagingJobBusy, err // Fail safe on DB error: do not prematurely delete staging.
 			}
 			if !exists {
-				return false, nil
+				return media.StagingJobMissing, nil
 			}
-			return queue.IsBusyState(state), nil
-		}, 24*time.Hour)
+			if queue.IsBusyState(state) {
+				return media.StagingJobBusy, nil
+			}
+			return media.StagingJobTerminal, nil
+		}, 24*time.Hour, media.DefaultOrphanStagingGrace)
 	}
 	sweep()
 	ticker := time.NewTicker(2 * time.Minute)
@@ -356,12 +377,26 @@ func (s *Server) readJSONBody(w http.ResponseWriter, r *http.Request, maxBytes i
 	if r.ContentLength > maxBytes {
 		return nil, errPayloadTooLarge(maxBytes)
 	}
+	// Enforce a per-request body read deadline to prevent slow-POST goroutines from holding
+	// shortGate/longGate slots indefinitely, while clearing it immediately afterward so
+	// long-lived SSE / polling / streaming responses are unaffected.
+	if s.opts.BodyReadTimeout > 0 {
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(s.opts.BodyReadTimeout))
+		defer func() {
+			_ = rc.SetReadDeadline(time.Time{})
+		}()
+	}
 	limited := http.MaxBytesReader(w, r.Body, maxBytes)
 	raw, err := io.ReadAll(limited)
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			return nil, errPayloadTooLarge(maxBytes)
+		}
+		var netErr net.Error
+		if errors.As(err, &netErr) && netErr.Timeout() {
+			return nil, errRequestTimeout("Timed out reading HTTP request body.")
 		}
 		return nil, errBadRequest("invalid_json", "", "Failed to read request body.")
 	}

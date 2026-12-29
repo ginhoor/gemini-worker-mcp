@@ -175,15 +175,35 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request, key keystor
 	})
 }
 
-func (s *Server) verifyUpstreamReadyAndQuotaForSubmission() *apiError {
+func (s *Server) verifyUpstreamReadyAndQuotaForSubmission(isMedia bool, provider string) *apiError {
 	if s.queueStore.IsPaused() {
 		return errServiceUnavailable("worker_paused", "Gemini Worker dispatch is currently paused.")
 	}
-	if snap := s.queueStore.RunnerSnapshot(); snap != nil {
+	snap := s.queueStore.RunnerSnapshot()
+	if snap != nil {
+		if ws, _ := snap["state"].(string); ws == "paused" {
+			return errServiceUnavailable("worker_paused", "Gemini Worker dispatch is currently paused.")
+		}
+	}
+
+	flowCircuitOpen := false
+	if snap != nil {
+		flowCircuitOpen, _ = snap["flow_circuit_open"].(bool)
+	}
+	normProvider := strings.ToLower(strings.TrimSpace(provider))
+	if isMedia && normProvider == "" {
+		normProvider = "auto"
+	}
+
+	// Align with Swift DesktopQueue (App/Queue.swift:543-550):
+	// Google Flow executes media jobs independently of Gemini.app UI readiness and Gemini.app quota
+	// whenever provider == "flow" or (provider == "auto" && !flowCircuitOpen).
+	if isMedia && (normProvider == "flow" || (normProvider == "auto" && !flowCircuitOpen)) {
+		return nil
+	}
+
+	if snap != nil {
 		if ws, _ := snap["state"].(string); ws != "" {
-			if ws == "paused" {
-				return errServiceUnavailable("worker_paused", "Gemini Worker dispatch is currently paused.")
-			}
 			_, isNormal := queue.NormalRunnerStates[ws]
 			_, isWait := queue.ComposerWaitStates[ws]
 			if !isNormal && !isWait {

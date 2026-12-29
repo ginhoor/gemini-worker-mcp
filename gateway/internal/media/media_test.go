@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/queue"
 )
 
@@ -135,19 +137,62 @@ func TestStagingSandboxPermissionsAndCleanup(t *testing.T) {
 		t.Fatalf("expected staging dir removed on cleanup, stat err=%v", err)
 	}
 
-	// Verify SweepStaleStaging cleans up terminal jobs automatically.
-	paths2, _, err := StageReferenceImages(dir, jobID, []DecodedImage{img})
+	// Verify SweepStaleStaging TOCTOU grace-period semantics:
+	//   1) Missing from DB & freshly staged (< orphanGrace) -> MUST NOT be deleted.
+	//   2) Missing from DB & older than orphanGrace -> deleted as orphan.
+	//   3) Present in DB & terminal -> immediately deleted even if freshly staged.
+	//   4) Present in DB & busy -> kept intact.
+	freshMissingID := "11111111111111111111111111111111"
+	oldOrphanID := "22222222222222222222222222222222"
+	terminalID := "33333333333333333333333333333333"
+	busyID := "44444444444444444444444444444444"
+
+	freshPaths, _, err := StageReferenceImages(dir, freshMissingID, []DecodedImage{img})
 	if err != nil {
-		t.Fatalf("re-stage: %v", err)
+		t.Fatalf("stage freshMissing: %v", err)
 	}
-	removed := SweepStaleStaging(context.Background(), dir, func(context.Context, string) (bool, error) {
-		return false, nil
-	}, time.Hour)
-	if removed != 1 {
-		t.Fatalf("expected sweep to remove 1 dir, got %d", removed)
+	oldPaths, _, err := StageReferenceImages(dir, oldOrphanID, []DecodedImage{img})
+	if err != nil {
+		t.Fatalf("stage oldOrphan: %v", err)
 	}
-	if _, err := os.Stat(paths2[0]); !os.IsNotExist(err) {
-		t.Fatalf("expected swept staging file removed")
+	oldTime := time.Now().Add(-2 * time.Minute)
+	if err := os.Chtimes(filepath.Dir(oldPaths[0]), oldTime, oldTime); err != nil {
+		t.Fatalf("chtimes oldOrphan: %v", err)
+	}
+	termPaths, _, err := StageReferenceImages(dir, terminalID, []DecodedImage{img})
+	if err != nil {
+		t.Fatalf("stage terminal: %v", err)
+	}
+	busyPaths, _, err := StageReferenceImages(dir, busyID, []DecodedImage{img})
+	if err != nil {
+		t.Fatalf("stage busy: %v", err)
+	}
+
+	removed := SweepStaleStaging(context.Background(), dir, func(_ context.Context, id string) (StagingJobStatus, error) {
+		switch id {
+		case terminalID:
+			return StagingJobTerminal, nil
+		case busyID:
+			return StagingJobBusy, nil
+		default:
+			return StagingJobMissing, nil
+		}
+	}, time.Hour, 60*time.Second)
+
+	if removed != 2 {
+		t.Fatalf("expected sweep to remove 2 dirs (oldOrphan + terminal), got %d", removed)
+	}
+	if _, err := os.Stat(freshPaths[0]); err != nil {
+		t.Fatalf("TOCTOU regression: freshly staged un-inserted dir was deleted: %v", err)
+	}
+	if _, err := os.Stat(busyPaths[0]); err != nil {
+		t.Fatalf("busy job staging dir was unexpectedly deleted: %v", err)
+	}
+	if _, err := os.Stat(oldPaths[0]); !os.IsNotExist(err) {
+		t.Fatalf("expected orphan dir past grace period to be removed")
+	}
+	if _, err := os.Stat(termPaths[0]); !os.IsNotExist(err) {
+		t.Fatalf("expected terminal job dir to be removed immediately")
 	}
 }
 
@@ -307,5 +352,79 @@ func TestMediaWhitelistTraversalSymlinkAndRange206Streaming(t *testing.T) {
 	_ = pAsset.Close()
 	if rec4.Code != http.StatusOK || rec4.Header().Get("Content-Type") != "image/png" {
 		t.Fatalf("expected 200 image/png for preview, got %d %q", rec4.Code, rec4.Header().Get("Content-Type"))
+	}
+}
+
+func TestOpenWhitelistedAssetBlocksSymlinkDirectoriesAndFIFO(t *testing.T) {
+	t.Parallel()
+
+	verifier := NewVerifier()
+	pngBytes := makeValidPNG(16)
+	sum := sha256.Sum256(pngBytes)
+	digest := hex.EncodeToString(sum[:])
+	fname := digest + ".png"
+	manBytes, _ := json.Marshal(queue.ImageManifest{
+		Entries: []queue.ImageManifestEntry{{Digest: digest, Width: 10, Height: 10, Size: len(pngBytes)}},
+	})
+	manStr := string(manBytes)
+	jobID := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+	// 1. Symlinked job directory (<dataDir>/images/<jobID> -> outside) MUST fail Openat O_NOFOLLOW.
+	dir1 := t.TempDir()
+	outsideDir := filepath.Join(dir1, "outside")
+	if err := os.MkdirAll(outsideDir, 0o700); err != nil {
+		t.Fatalf("mkdir outside: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(outsideDir, fname), pngBytes, 0o600); err != nil {
+		t.Fatalf("write outside png: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir1, "images"), 0o700); err != nil {
+		t.Fatalf("mkdir images: %v", err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(dir1, "images", jobID)); err != nil {
+		t.Fatalf("symlink job dir: %v", err)
+	}
+	if _, err := OpenWhitelistedAsset(dir1, jobID, fname, &manStr, nil, verifier); !errors.Is(err, ErrMediaNotFound) {
+		t.Fatalf("expected ErrMediaNotFound for symlinked job directory, got %v", err)
+	}
+
+	// 2. Symlinked kind directory (<dataDir>/images -> outside) MUST fail Openat O_NOFOLLOW.
+	dir2 := t.TempDir()
+	outsideKind := filepath.Join(dir2, "outside-kind")
+	if err := os.MkdirAll(filepath.Join(outsideKind, jobID), 0o700); err != nil {
+		t.Fatalf("mkdir outsideKind: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(outsideKind, jobID, fname), pngBytes, 0o600); err != nil {
+		t.Fatalf("write outsideKind png: %v", err)
+	}
+	if err := os.Symlink(outsideKind, filepath.Join(dir2, "images")); err != nil {
+		t.Fatalf("symlink images dir: %v", err)
+	}
+	if _, err := OpenWhitelistedAsset(dir2, jobID, fname, &manStr, nil, verifier); !errors.Is(err, ErrMediaNotFound) {
+		t.Fatalf("expected ErrMediaNotFound for symlinked images directory, got %v", err)
+	}
+
+	// 3. Named FIFO placed at whitelisted filename MUST return immediately (O_NONBLOCK) with ErrMediaNotFound.
+	dir3 := t.TempDir()
+	fifoDir := filepath.Join(dir3, "images", jobID)
+	if err := os.MkdirAll(fifoDir, 0o700); err != nil {
+		t.Fatalf("mkdir fifoDir: %v", err)
+	}
+	fifoPath := filepath.Join(fifoDir, fname)
+	if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := OpenWhitelistedAsset(dir3, jobID, fname, &manStr, nil, verifier)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrMediaNotFound) {
+			t.Fatalf("expected ErrMediaNotFound for FIFO file, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("OpenWhitelistedAsset blocked on FIFO (missing O_NONBLOCK!)")
 	}
 }

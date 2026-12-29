@@ -196,27 +196,33 @@ func OpenWhitelistedAsset(
 		return nil, ErrMediaNotFound
 	}
 
-	// Ensure intermediate directories under dataDir are real directories (not symlinks).
+	// Open directories step-by-step via Openat with O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC
+	// and open leaf file with O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC to eliminate TOCTOU symlink swaps
+	// and FIFO/special-file blocking.
 	baseDir := dataDir
 	if resolved, err := filepath.EvalSymlinks(dataDir); err == nil && resolved != "" {
 		baseDir = resolved
 	}
-	kindDir := filepath.Join(baseDir, subDir)
-	if err := requireRealDirectory(kindDir); err != nil {
+	baseFD, err := unix.Open(baseDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
 		return nil, ErrMediaNotFound
 	}
-	jobDir := filepath.Join(kindDir, jobID)
-	if err := requireRealDirectory(jobDir); err != nil {
-		return nil, ErrMediaNotFound
-	}
+	defer unix.Close(baseFD)
 
-	targetPath := filepath.Join(jobDir, filename)
-	if filepath.Dir(targetPath) != jobDir {
+	kindFD, err := unix.Openat(baseFD, subDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
 		return nil, ErrMediaNotFound
 	}
+	defer unix.Close(kindFD)
 
-	// Open with O_NOFOLLOW to prevent leaf symlink escape atomically.
-	fd, err := unix.Open(targetPath, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	jobFD, err := unix.Openat(kindFD, jobID, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, ErrMediaNotFound
+	}
+	defer unix.Close(jobFD)
+
+	targetPath := filepath.Join(baseDir, subDir, jobID, filename)
+	fd, err := unix.Openat(jobFD, filename, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, ErrMediaNotFound
 	}
@@ -231,6 +237,10 @@ func OpenWhitelistedAsset(
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() {
 		return nil, ErrMediaNotFound
+	}
+	// Clear O_NONBLOCK now that fd is verified to be a regular file.
+	if flags, fErr := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0); fErr == nil {
+		_, _ = unix.FcntlInt(uintptr(fd), unix.F_SETFL, flags&^unix.O_NONBLOCK)
 	}
 	size := info.Size()
 	if size <= 0 || size > maxSize {
@@ -282,17 +292,6 @@ func OpenWhitelistedAsset(
 		ModTime:     info.ModTime(),
 		SHA256:      strings.ToLower(digest),
 	}, nil
-}
-
-func requireRealDirectory(path string) error {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return err
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return ErrMediaNotFound
-	}
-	return nil
 }
 
 // ServeAsset streams a verified media file with native HTTP Range 206 support via http.ServeContent,

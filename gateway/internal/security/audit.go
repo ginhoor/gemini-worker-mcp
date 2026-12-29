@@ -63,7 +63,7 @@ func (a *AuditLogger) Log(format string, args ...any) {
 
 	if st, err := os.Stat(a.logPath); err == nil {
 		if st.Size()+int64(len(entry)) > a.maxBytes && st.Size() > 0 {
-			_ = os.Remove(a.backupPath)
+			// Rely on POSIX rename(2) to atomically replace any existing backup file.
 			if err := os.Rename(a.logPath, a.backupPath); err == nil {
 				_ = os.Chmod(a.backupPath, 0o600)
 			}

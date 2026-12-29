@@ -17,6 +17,7 @@ const (
 	DefaultMaxJSONBodyBytes  = 1 * 1024 * 1024
 	DefaultMaxMediaBodyBytes = 24 * 1024 * 1024
 	DefaultReadHeaderTimeout = 15 * time.Second
+	DefaultBodyReadTimeout   = 30 * time.Second
 	DefaultWaitTimeout       = 300 * time.Second
 	MaxWaitTimeout           = 900 * time.Second
 	DefaultKeepaliveInterval = 12 * time.Second
@@ -39,6 +40,7 @@ type Options struct {
 	MaxJSONBodyBytes  int64
 	MaxMediaBodyBytes int64
 	ReadHeaderTimeout time.Duration
+	BodyReadTimeout   time.Duration
 	WaitTimeout       time.Duration
 	KeepaliveInterval time.Duration
 	MaxShortRequests  int
@@ -62,6 +64,7 @@ func DefaultOptions() Options {
 		MaxJSONBodyBytes:  DefaultMaxJSONBodyBytes,
 		MaxMediaBodyBytes: DefaultMaxMediaBodyBytes,
 		ReadHeaderTimeout: DefaultReadHeaderTimeout,
+		BodyReadTimeout:   DefaultBodyReadTimeout,
 		WaitTimeout:       DefaultWaitTimeout,
 		KeepaliveInterval: DefaultKeepaliveInterval,
 		MaxShortRequests:  DefaultMaxShortRequests,
@@ -114,14 +117,17 @@ func expandHome(p string) string {
 }
 
 // ValidateRawCLIArgs rejects prohibited remote-bind or public-exposure flags before flag parsing.
+// Handles both double-dash (--flag) and Go single-dash (-flag) syntax.
 func ValidateRawCLIArgs(args []string) error {
 	for i := 0; i < len(args); i++ {
 		raw := strings.TrimSpace(args[i])
 		lower := strings.ToLower(raw)
-		if lower == "--allow-remote-bind" || strings.HasPrefix(lower, "--allow-remote-bind=") {
+		if lower == "--allow-remote-bind" || strings.HasPrefix(lower, "--allow-remote-bind=") ||
+			lower == "-allow-remote-bind" || strings.HasPrefix(lower, "-allow-remote-bind=") {
 			return errors.New("refusing '--allow-remote-bind': gateway strictly enforces loopback-only binding (127.0.0.1 or ::1)")
 		}
-		if lower == "--funnel" || strings.HasPrefix(lower, "--funnel=") {
+		if lower == "--funnel" || strings.HasPrefix(lower, "--funnel=") ||
+			lower == "-funnel" || strings.HasPrefix(lower, "-funnel=") {
 			return errors.New("refusing '--funnel': public internet exposure via Tailscale Funnel is strictly forbidden; use tailnet-only 'tailscale serve'")
 		}
 		if strings.HasPrefix(lower, "--tailscale=") {
@@ -129,7 +135,12 @@ func ValidateRawCLIArgs(args []string) error {
 			if err := ValidateTailscaleMode(val); err != nil {
 				return err
 			}
-		} else if lower == "--tailscale" {
+		} else if strings.HasPrefix(lower, "-tailscale=") {
+			val := strings.TrimSpace(strings.TrimPrefix(lower, "-tailscale="))
+			if err := ValidateTailscaleMode(val); err != nil {
+				return err
+			}
+		} else if lower == "--tailscale" || lower == "-tailscale" {
 			if i+1 >= len(args) {
 				return errors.New("missing value for '--tailscale' (allowed: off, serve; 'funnel' is strictly forbidden)")
 			}
@@ -195,6 +206,9 @@ func (o *Options) ValidateAndNormalize() error {
 	}
 	if o.ReadHeaderTimeout <= 0 {
 		o.ReadHeaderTimeout = DefaultReadHeaderTimeout
+	}
+	if o.BodyReadTimeout <= 0 {
+		o.BodyReadTimeout = DefaultBodyReadTimeout
 	}
 	if o.WaitTimeout <= 0 {
 		o.WaitTimeout = DefaultWaitTimeout

@@ -93,10 +93,17 @@ func ExtractPeerIP(remoteAddr string) string {
 	return NormalizeIP(trimmed)
 }
 
+// InvalidProxyClientIP is a non-IP sentinel returned when --trust-proxy is active behind a loopback
+// peer and the rightmost X-Forwarded-For token cannot be parsed as a valid IP, guaranteeing
+// fail-closed rejection by CIDR allowlists rather than falling back to 127.0.0.1.
+const InvalidProxyClientIP = "invalid-xff"
+
 // ResolveClientIP returns the effective client IP.
 //   - When trustProxy is false, all X-Forwarded-For / X-Real-IP headers are completely ignored.
 //   - When trustProxy is true AND the TCP peer is loopback (127.0.0.1 or ::1), all X-Forwarded-For
 //     header values are merged in order and the rightmost valid IP is returned (defeating left-side spoofing).
+//   - If X-Forwarded-For is present under trustProxy behind a loopback peer but the rightmost token is
+//     malformed, returns InvalidProxyClientIP so CIDR enforcement fails closed.
 //   - X-Real-IP is always ignored.
 func ResolveClientIP(remoteAddr string, xffHeaders []string, trustProxy bool) string {
 	peerIP := ExtractPeerIP(remoteAddr)
@@ -117,7 +124,8 @@ func ResolveClientIP(remoteAddr string, xffHeaders []string, trustProxy bool) st
 	}
 
 	// Only inspect the rightmost token appended by the trusted loopback reverse proxy.
-	// If the rightmost token is malformed, fail safe to peerIP rather than trusting client-controlled left tokens.
+	// If the rightmost token is malformed, fail closed via InvalidProxyClientIP rather than
+	// trusting client-controlled left tokens or inheriting loopback 127.0.0.1.
 	rightmost := tokens[len(tokens)-1]
 	if addr, ok := ParseIP(rightmost); ok {
 		return addr.String()
@@ -128,5 +136,5 @@ func ResolveClientIP(remoteAddr string, xffHeaders []string, trustProxy bool) st
 			return addr.String()
 		}
 	}
-	return peerIP
+	return InvalidProxyClientIP
 }

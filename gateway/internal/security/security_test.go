@@ -36,10 +36,13 @@ func TestResolveClientIPAndXFFAntiSpoofing(t *testing.T) {
 		t.Fatalf("expected IPv6 rightmost XFF, got %q", got)
 	}
 
-	// Malformed rightmost token fails safe to loopback peer IP (never trusts spoofed left token).
+	// Malformed rightmost token under trustProxy fails closed with non-IP sentinel (never falls back to 127.0.0.1).
 	got = ResolveClientIP("127.0.0.1:54321", []string{"100.64.12.34, not-an-ip"}, true)
-	if got != "127.0.0.1" {
-		t.Fatalf("expected fail-safe fallback to peerIP on malformed rightmost XFF, got %q", got)
+	if got != InvalidProxyClientIP {
+		t.Fatalf("expected fail-closed sentinel %q on malformed rightmost XFF, got %q", InvalidProxyClientIP, got)
+	}
+	if IPMatchesCIDR(got, "127.0.0.1/32") || IPMatchesCIDR(got, "100.64.0.0/10") || IPMatchesCIDR(got, "::1/128") {
+		t.Fatalf("expected sentinel %q to fail all CIDR allowlists", got)
 	}
 }
 

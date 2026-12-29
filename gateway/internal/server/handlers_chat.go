@@ -48,7 +48,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request, k
 	}
 
 	if enqueued.Row.ID == "" {
-		if apiErr := s.verifyUpstreamReadyAndQuotaForSubmission(); apiErr != nil {
+		if apiErr := s.verifyUpstreamReadyAndQuotaForSubmission(false, ""); apiErr != nil {
 			s.writeAPIError(w, apiErr)
 			return
 		}

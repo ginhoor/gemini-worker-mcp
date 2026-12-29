@@ -56,12 +56,19 @@ func TestValidateTailscaleAndRawCLIArgsRejectFunnel(t *testing.T) {
 		{"--tailscale", "funnel"},
 		{"--tailscale=funnel"},
 		{"--tailscale", "FUNNEL"},
+		{"-tailscale", "funnel"},
+		{"-tailscale=funnel"},
 		{"--funnel"},
 		{"--funnel=true"},
+		{"-funnel"},
+		{"-funnel=true"},
 		{"--allow-remote-bind"},
 		{"--allow-remote-bind=true"},
+		{"-allow-remote-bind"},
+		{"-allow-remote-bind=true"},
 		{"--tailscale", "public"},
 		{"--tailscale"},
+		{"-tailscale"},
 	}
 	for _, args := range badArgSets {
 		if err := ValidateRawCLIArgs(args); err == nil {

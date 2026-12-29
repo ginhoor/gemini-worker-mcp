@@ -552,7 +552,8 @@ func (s *Server) enqueueWithOptionalStaging(
 		}
 	}
 
-	if apiErr := s.verifyUpstreamReadyAndQuotaForSubmission(); apiErr != nil {
+	provider, _ := reqPayload["mediaProvider"].(string)
+	if apiErr := s.verifyUpstreamReadyAndQuotaForSubmission(isMedia, provider); apiErr != nil {
 		return queue.EnqueueResult{}, apiErr
 	}
 

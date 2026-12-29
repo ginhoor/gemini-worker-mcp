@@ -599,6 +599,14 @@ func (s *Server) handleVideosGenerations(w http.ResponseWriter, r *http.Request,
 		timeoutSec = tVal
 	}
 
+	// Require start_frame whenever end_frame is supplied (end-frame-only animation is invalid).
+	if rawEnd, hasEnd := body["end_frame"]; hasEnd && rawEnd != nil {
+		if rawStart, hasStart := body["start_frame"]; !hasStart || rawStart == nil {
+			s.writeAPIError(w, errBadRequest("invalid_parameter", "end_frame", "Parameter 'end_frame' requires 'start_frame' to also be provided."))
+			return
+		}
+	}
+
 	// Collect inline base64 start_frame / end_frame / reference_images with strict magic & size validation.
 	var refRaw []struct {
 		Raw            string

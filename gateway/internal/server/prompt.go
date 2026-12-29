@@ -464,6 +464,7 @@ func parseChatCompletionRequest(body map[string]any, headers http.Header, dataDi
 		systemBlocks      []string
 		turns             []turnItem
 		canonicalMessages []map[string]any
+		msgImageCounts    []int
 		inlineImagesRaw   []struct {
 			Raw            string
 			AllowRawBase64 bool
@@ -500,15 +501,8 @@ func parseChatCompletionRequest(body map[string]any, headers http.Header, dataDi
 		}
 		trimmed := strings.TrimSpace(contentText)
 		canonicalEntry := map[string]any{"role": role, "content": trimmed}
-		if len(msgImgs) > 0 {
-			hashes := make([]string, 0, len(msgImgs))
-			for _, im := range msgImgs {
-				h := sha256.Sum256([]byte(im.Raw))
-				hashes = append(hashes, hex.EncodeToString(h[:]))
-			}
-			canonicalEntry["image_hashes"] = hashes
-		}
 		canonicalMessages = append(canonicalMessages, canonicalEntry)
+		msgImageCounts = append(msgImageCounts, len(msgImgs))
 
 		if role == "system" || role == "developer" {
 			if trimmed != "" {
@@ -525,6 +519,21 @@ func parseChatCompletionRequest(body map[string]any, headers http.Header, dataDi
 		decodedRefs, err = media.DecodeInlineImageBatch(inlineImagesRaw)
 		if err != nil {
 			return nil, mapInlineImageError(err, "messages")
+		}
+		// Hash decoded image bytes (consistent with /v1/jobs and /v1/{images,videos}/generations)
+		// so harmless base64 formatting/whitespace differences do not trigger false 409 conflicts.
+		offset := 0
+		for i, count := range msgImageCounts {
+			if count == 0 {
+				continue
+			}
+			hashes := make([]string, 0, count)
+			for j := 0; j < count; j++ {
+				h := sha256.Sum256(decodedRefs[offset+j].Bytes)
+				hashes = append(hashes, hex.EncodeToString(h[:]))
+			}
+			offset += count
+			canonicalMessages[i]["image_hashes"] = hashes
 		}
 	}
 

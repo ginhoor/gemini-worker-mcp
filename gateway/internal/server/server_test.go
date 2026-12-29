@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -216,6 +217,17 @@ func TestSecurityAuthCIDRXFFFail2BanAndCorruptFailClosed(t *testing.T) {
 	envProxy.srv.ServeHTTP(recP2, req2)
 	if recP2.Code != http.StatusOK {
 		t.Fatalf("expected rightmost XFF 100.64.10.2 allowed by CIDR (200), got %d body=%s", recP2.Code, recP2.Body.String())
+	}
+
+	// Malformed rightmost XFF token under --trust-proxy fails closed (403 ip_not_allowed, never falls back to 127.0.0.1).
+	reqBadXFF := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	reqBadXFF.RemoteAddr = "127.0.0.1:44446"
+	reqBadXFF.Header.Set("Authorization", "Bearer "+envProxy.keyA.APIKey)
+	reqBadXFF.Header.Set("X-Forwarded-For", "127.0.0.1, malformed-token")
+	recBadXFF := httptest.NewRecorder()
+	envProxy.srv.ServeHTTP(recBadXFF, reqBadXFF)
+	if recBadXFF.Code != http.StatusForbidden {
+		t.Fatalf("expected malformed rightmost XFF under --trust-proxy rejected with 403, got %d body=%s", recBadXFF.Code, recBadXFF.Body.String())
 	}
 
 	// 4. Fail2Ban triggers after 5 bad auth attempts.
@@ -864,5 +876,224 @@ func TestModeAModeBSyncImagesHealthUsageAndAuditRedaction(t *testing.T) {
 	auditText := string(auditBytes)
 	if strings.Contains(auditText, env.keyA.APIKey) || strings.Contains(auditText, "gw_sk_") || strings.Contains(auditText, "iVBOR") {
 		t.Fatalf("audit log leaked secrets or base64 payload")
+	}
+}
+
+func TestSlowPostBodyReadTimeoutReleasesShortGate(t *testing.T) {
+	t.Parallel()
+
+	env := newTestEnv(t, func(o *config.Options) {
+		o.BodyReadTimeout = 150 * time.Millisecond
+		o.MaxShortRequests = 1
+	})
+	if err := env.srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = env.srv.Shutdown(ctx)
+	})
+
+	// Open a raw TCP connection that sends headers for POST /v1/jobs (shortGate) with Content-Length=500
+	// and trickles only 8 bytes before stalling.
+	conn, err := net.DialTimeout("tcp", env.srv.BoundAddr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+
+	rawReq := "POST /v1/jobs HTTP/1.1\r\n" +
+		"Host: " + env.srv.BoundAddr() + "\r\n" +
+		"Authorization: Bearer " + env.keyA.APIKey + "\r\n" +
+		"Content-Type: application/json\r\n" +
+		"Content-Length: 500\r\n" +
+		"Connection: close\r\n\r\n" +
+		`{"kind":`
+	if _, err := conn.Write([]byte(rawReq)); err != nil {
+		t.Fatalf("write partial request: %v", err)
+	}
+
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	respRaw, _ := io.ReadAll(conn)
+	respStr := string(respRaw)
+	if !strings.Contains(respStr, "408 Request Timeout") || !strings.Contains(respStr, "request_timeout") {
+		t.Fatalf("expected 408 request_timeout on slow POST body, got: %q", respStr)
+	}
+
+	// Verify shortGate (capacity 1) was released cleanly by executing a normal GET /v1/models.
+	req, _ := http.NewRequest(http.MethodGet, "http://"+env.srv.BoundAddr()+"/v1/models", nil)
+	req.Header.Set("Authorization", "Bearer "+env.keyA.APIKey)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("follow-up GET /v1/models after slow POST failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK after slow POST slot release, got %d", resp.StatusCode)
+	}
+}
+
+func TestFlowMediaPreflightBypassAndGeminiGateMatrix(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t, nil)
+
+	writeReady := func(state string, quotaExhausted, flowCircuitOpen bool) {
+		b, _ := json.Marshal(map[string]any{
+			"state":             state,
+			"quota_exhausted":   quotaExhausted,
+			"flow_circuit_open": flowCircuitOpen,
+		})
+		if err := os.WriteFile(filepath.Join(env.dataDir, "ready.json"), b, 0o600); err != nil {
+			t.Fatalf("write ready.json: %v", err)
+		}
+	}
+	writeExhaustedUsage := func() {
+		b, _ := json.Marshal(map[string]any{
+			"fetched_at":        float64(time.Now().Unix()),
+			"fetched_at_iso":    time.Now().UTC().Format(time.RFC3339),
+			"credits_remaining": 0,
+			"items": []map[string]any{
+				{"label": "5h", "window": "5h", "percent_used": 100, "percent_remaining": 0},
+			},
+		})
+		if err := os.WriteFile(filepath.Join(env.dataDir, "usage.json"), b, 0o600); err != nil {
+			t.Fatalf("write usage.json: %v", err)
+		}
+	}
+
+	writeExhaustedUsage()
+
+	// Case 1: Gemini UI blocked + quota exhausted, but Flow circuit is CLOSED (healthy).
+	writeReady("dialog_or_minimized", true, false)
+
+	// Chat must be blocked (503 gemini_ui_blocked).
+	rChat := env.doReq(http.MethodPost, "/v1/jobs", env.keyA.APIKey, map[string]any{"kind": "ask", "prompt": "hi"}, nil, "")
+	if rChat.Code != http.StatusServiceUnavailable {
+		t.Fatalf("chat should be blocked when Gemini UI blocked, got %d body=%s", rChat.Code, rChat.Body.String())
+	}
+	// Media provider=gemini must be blocked (503 gemini_ui_blocked).
+	rImgGem := env.doReq(http.MethodPost, "/v1/images/generations", env.keyA.APIKey, map[string]any{"prompt": "cat", "provider": "gemini", "async": true}, nil, "")
+	if rImgGem.Code != http.StatusServiceUnavailable {
+		t.Fatalf("provider=gemini should be blocked when Gemini UI blocked, got %d body=%s", rImgGem.Code, rImgGem.Body.String())
+	}
+	// Media provider=flow bypasses Gemini UI/quota check -> 202!
+	rImgFlow := env.doReq(http.MethodPost, "/v1/images/generations", env.keyA.APIKey, map[string]any{"prompt": "cat", "provider": "flow", "async": true}, nil, "")
+	if rImgFlow.Code != http.StatusAccepted {
+		t.Fatalf("provider=flow should bypass Gemini UI/quota block, got %d body=%s", rImgFlow.Code, rImgFlow.Body.String())
+	}
+	// Media provider=auto with flow_circuit_open=false bypasses Gemini UI/quota check -> 202!
+	rVidAuto := env.doReq(http.MethodPost, "/v1/videos/generations", env.keyA.APIKey, map[string]any{"prompt": "waves", "provider": "auto"}, nil, "")
+	if rVidAuto.Code != http.StatusAccepted {
+		t.Fatalf("provider=auto with flow_circuit_open=false should bypass Gemini block, got %d body=%s", rVidAuto.Code, rVidAuto.Body.String())
+	}
+
+	// Case 2: Flow circuit is OPEN -> provider=auto falls back to Gemini App, so Gemini UI block MUST reject it (503),
+	// while explicit provider=flow still bypasses Gemini UI check (202).
+	writeReady("dialog_or_minimized", true, true)
+	rImgAutoOpen := env.doReq(http.MethodPost, "/v1/images/generations", env.keyA.APIKey, map[string]any{"prompt": "dog", "provider": "auto", "async": true}, nil, "")
+	if rImgAutoOpen.Code != http.StatusServiceUnavailable {
+		t.Fatalf("provider=auto with flow_circuit_open=true must enforce Gemini UI gate, got %d body=%s", rImgAutoOpen.Code, rImgAutoOpen.Body.String())
+	}
+	rVidFlowOpen := env.doReq(http.MethodPost, "/v1/videos/generations", env.keyA.APIKey, map[string]any{"prompt": "sky", "provider": "flow"}, nil, "")
+	if rVidFlowOpen.Code != http.StatusAccepted {
+		t.Fatalf("provider=flow should still bypass Gemini UI gate, got %d body=%s", rVidFlowOpen.Code, rVidFlowOpen.Body.String())
+	}
+
+	// Case 3: Gemini UI ready, Gemini quota exhausted via usage.json, flow_circuit_open=true -> auto returns 429!
+	writeReady("ready", false, true)
+	rAutoQuota := env.doReq(http.MethodPost, "/v1/images/generations", env.keyA.APIKey, map[string]any{"prompt": "tree", "provider": "auto", "async": true}, nil, "")
+	if rAutoQuota.Code != http.StatusTooManyRequests {
+		t.Fatalf("provider=auto with flow_circuit_open=true must enforce Gemini quota gate (429), got %d body=%s", rAutoQuota.Code, rAutoQuota.Body.String())
+	}
+
+	// Case 4: Paused file ALWAYS blocks ALL submissions including provider=flow (503 worker_paused).
+	if err := os.WriteFile(filepath.Join(env.dataDir, "paused"), nil, 0o600); err != nil {
+		t.Fatalf("write paused: %v", err)
+	}
+	rPausedFlow := env.doReq(http.MethodPost, "/v1/images/generations", env.keyA.APIKey, map[string]any{"prompt": "paused", "provider": "flow", "async": true}, nil, "")
+	if rPausedFlow.Code != http.StatusServiceUnavailable {
+		t.Fatalf("paused state must block provider=flow with 503, got %d body=%s", rPausedFlow.Code, rPausedFlow.Body.String())
+	}
+}
+
+func TestP2ConsistencyFixesEndFrameChatHashAndServerClose(t *testing.T) {
+	t.Parallel()
+	env := newTestEnv(t, nil)
+
+	// 1. Video end_frame without start_frame -> 400 invalid_request_error.
+	rEndOnly := env.doReq(http.MethodPost, "/v1/videos/generations", env.keyA.APIKey, map[string]any{
+		"prompt":    "transition",
+		"end_frame": samplePNGDataURI(),
+	}, nil, "")
+	if rEndOnly.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for end_frame without start_frame, got %d body=%s", rEndOnly.Code, rEndOnly.Body.String())
+	}
+	errObj := decodeJSON(t, rEndOnly)["error"].(map[string]any)
+	if errObj["type"] != "invalid_request_error" || errObj["param"] != "end_frame" {
+		t.Fatalf("unexpected error envelope for end_frame-only: %+v", errObj)
+	}
+
+	// 2. Chat canonical idempotency hashes decoded image bytes (whitespace differences in base64 replay cleanly).
+	rawPNG := []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 'I', 'H', 'D', 'R'}
+	b64Compact := base64.StdEncoding.EncodeToString(rawPNG)
+	b64Wrapped := b64Compact[:8] + "\n" + b64Compact[8:16] + " " + b64Compact[16:]
+
+	bodyCompact := map[string]any{
+		"model":                  "gemini-fast",
+		"x_wait_timeout_seconds": 0.12,
+		"messages": []any{
+			map[string]any{
+				"role": "user",
+				"content": []any{
+					map[string]any{"type": "text", "text": "describe image"},
+					map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64," + b64Compact}},
+				},
+			},
+		},
+	}
+	bodyWrapped := map[string]any{
+		"model":                  "gemini-fast",
+		"x_wait_timeout_seconds": 0.12,
+		"messages": []any{
+			map[string]any{
+				"role": "user",
+				"content": []any{
+					map[string]any{"type": "text", "text": "describe image"},
+					map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64," + b64Wrapped}},
+				},
+			},
+		},
+	}
+	r1 := env.doReq(http.MethodPost, "/v1/chat/completions", env.keyA.APIKey, bodyCompact, map[string]string{"Idempotency-Key": "img-b64-ws"}, "")
+	if r1.Code != http.StatusGatewayTimeout {
+		t.Fatalf("expected 504 on first timed-out sync chat, got %d body=%s", r1.Code, r1.Body.String())
+	}
+	jid1 := r1.Header().Get("X-Gemini-Job-Id")
+	// Finish job1, then replay with whitespace-wrapped base64 -> must replay 200 OK instead of 409 conflict!
+	_ = env.srv.QueueStore().UpdateJobForTest(context.Background(), jid1, "done", strPtr("same image"), nil, strPtr("hydrogen"), strPtr("conv-b64-1"), nil, nil, false)
+	r2 := env.doReq(http.MethodPost, "/v1/chat/completions", env.keyA.APIKey, bodyWrapped, map[string]string{"Idempotency-Key": "img-b64-ws"}, "")
+	if r2.Code != http.StatusOK || r2.Header().Get("X-Idempotent-Replayed") != "true" || r2.Header().Get("X-Gemini-Job-Id") != jid1 {
+		t.Fatalf("expected wrapped base64 to replay same job (200), got %d hdr=%q jid=%q body=%s", r2.Code, r2.Header().Get("X-Idempotent-Replayed"), r2.Header().Get("X-Gemini-Job-Id"), r2.Body.String())
+	}
+
+	// 3. Server.Close() closes listener/httpServer cleanly when called after Start().
+	opts := config.DefaultOptions()
+	opts.DataDir = t.TempDir()
+	opts.Port = 0
+	s2, err := New(opts)
+	if err != nil {
+		t.Fatalf("New s2: %v", err)
+	}
+	if err := s2.Start(); err != nil {
+		t.Fatalf("Start s2: %v", err)
+	}
+	addr := s2.BoundAddr()
+	if err := s2.Close(); err != nil {
+		t.Fatalf("Close s2: %v", err)
+	}
+	if c, dialErr := net.DialTimeout("tcp", addr, 300*time.Millisecond); dialErr == nil {
+		_ = c.Close()
+		t.Fatalf("expected Server.Close() to close listening socket %s", addr)
 	}
 }

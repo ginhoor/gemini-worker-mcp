@@ -250,15 +250,37 @@ func CleanupJobStaging(dataDir, jobID string) {
 	_ = os.RemoveAll(filepath.Join(resolved, StagingDirName, jobID))
 }
 
-// SweepStaleStaging removes staging subdirectories whose jobs are terminal/missing or exceed maxAge.
+// StagingJobStatus classifies a staged job_id lookup in queue.sqlite for TOCTOU-safe GC.
+type StagingJobStatus int
+
+const (
+	StagingJobBusy StagingJobStatus = iota
+	StagingJobTerminal
+	StagingJobMissing
+)
+
+// DefaultOrphanStagingGrace is the minimum age a staging directory whose job_id is absent from
+// queue.sqlite must reach before GC treats it as an orphan (strictly > SQLite busy_timeout=8s).
+const DefaultOrphanStagingGrace = 60 * time.Second
+
+// SweepStaleStaging removes staging subdirectories safely without racing in-flight job insertion:
+//   - Non-directories or invalid job_id directory names are removed immediately.
+//   - Directories older than maxAge (default 24h) are removed unconditionally.
+//   - Jobs present in DB in a terminal state (StagingJobTerminal) are removed immediately.
+//   - Directories absent from DB (StagingJobMissing) are removed ONLY once their ModTime exceeds
+//     orphanGrace (default 60s), preventing TOCTOU deletion between staging write and DB commit.
 func SweepStaleStaging(
 	ctx context.Context,
 	dataDir string,
-	isBusyFn func(ctx context.Context, jobID string) (busy bool, err error),
+	lookupFn func(ctx context.Context, jobID string) (StagingJobStatus, error),
 	maxAge time.Duration,
+	orphanGrace time.Duration,
 ) int {
 	if maxAge <= 0 {
 		maxAge = 24 * time.Hour
+	}
+	if orphanGrace <= 0 {
+		orphanGrace = DefaultOrphanStagingGrace
 	}
 	resolved, err := filepath.EvalSymlinks(dataDir)
 	if err != nil {
@@ -279,17 +301,28 @@ func SweepStaleStaging(
 			removed++
 			continue
 		}
-		info, err := entry.Info()
-		if err == nil && now.Sub(info.ModTime()) > maxAge {
+		info, infoErr := entry.Info()
+		if infoErr == nil && now.Sub(info.ModTime()) > maxAge {
 			_ = os.RemoveAll(full)
 			removed++
 			continue
 		}
-		if isBusyFn != nil {
-			busy, err := isBusyFn(ctx, name)
-			if err == nil && !busy {
+		if lookupFn != nil {
+			status, err := lookupFn(ctx, name)
+			if err != nil {
+				continue // Fail safe on DB error.
+			}
+			switch status {
+			case StagingJobTerminal:
 				_ = os.RemoveAll(full)
 				removed++
+			case StagingJobMissing:
+				if infoErr == nil && now.Sub(info.ModTime()) >= orphanGrace {
+					_ = os.RemoveAll(full)
+					removed++
+				}
+			case StagingJobBusy:
+				// Keep active job staging intact.
 			}
 		}
 	}
