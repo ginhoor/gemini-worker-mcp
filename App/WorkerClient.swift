@@ -2753,11 +2753,26 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
       }
       i += 1
     }
-    try printResult(try ClientIntegration.installPlugin(target: target, uninstall: uninstall))
+    try printResult(
+      try ClientIntegration.installPlugin(
+        target: target, uninstall: uninstall, dataDir: client.dataDir))
     return 0
   case "relay-hook":
+    var harnessOverride: RelayHarness? = nil
+    var i = 0
+    while i < rest.count {
+      let a = rest[i]
+      switch a {
+      case "--harness":
+        harnessOverride = try RelayHarness.parse(try nextValue(&i, a))
+      default:
+        throw Problem("Unknown option: \(a)")
+      }
+      i += 1
+    }
     let input = FileHandle.standardInput.readDataToEndOfFile()
-    let output = RelayHook.process(stdinData: input, dataDir: client.dataDir)
+    let output = RelayHook.process(
+      stdinData: input, dataDir: client.dataDir, harnessOverride: harnessOverride)
     print(try formatWorkerJSON(output, pretty: false))
     return 0
   case "relay-state":

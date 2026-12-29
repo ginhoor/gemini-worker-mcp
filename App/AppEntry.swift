@@ -48,10 +48,11 @@ public func runGeminiWorkerMain() -> Never {
         GeminiWorker prune [--days N] [--keep N] [--dry-run] [--vacuum]
         GeminiWorker connect <agy|codex|claude|cursor|opencode|openclaw|pi|dsh|status> [--write|--remove]
                                                    Print, verify, or atomically write/remove client MCP config
-        GeminiWorker install-plugin [--target antigravity|claude|all] [--uninstall]
-                                                   Install quota-saving flash_lite/haiku relay plugin
+        GeminiWorker install-plugin [--target antigravity|claude|codex|dsh|all] [--uninstall]
+                                                   Install quota-saving relay plugin (Antigravity, Claude Code, Codex, DSH)
         GeminiWorker relay-state <get|set|off|list> [--session KEY] [...]
-        GeminiWorker relay-hook                    Native PreInvocation / UserPromptSubmit hook
+        GeminiWorker relay-hook [--harness antigravity|claude|codex|dsh]
+                                                   Native PreInvocation / UserPromptSubmit / DSH relay hook
         GeminiWorker sync-skills [--target DIR]    Copy bundled SKILL.md to local agent skill dirs
         GeminiWorker install-cli                   Symlink ~/.local/bin/gemini-worker
         GeminiWorker serve                         Ensure menu-bar app is running
