@@ -273,7 +273,9 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
             self._run_cli("submit", "--mode", "task", "--project", str(sub_b), "--prompt", "work b").stdout
         )
 
-        self.assertEqual(j1["folder"], str(Path.home().resolve()))
+        import pwd
+        real_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+        self.assertEqual(j1["folder"], str(real_home))
         self.assertEqual(j1["project"], str(sub_a.resolve()))
         self.assertEqual(j2["wait_reason"], "project_overlap")
         self.assertEqual(j2["blocked_by_job_id"], j1["job_id"])
@@ -1255,6 +1257,9 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
         rm = json.loads(self._run_cli("connect", "openclaw", "--remove", extra_env=home_env).stdout)
         self.assertTrue(rm["removed"])
         self.assertTrue(rm["verified"])
+
+
+from test_api_gateway import APIGatewayIntegrationTest  # noqa: E402,F401
 
 
 if __name__ == "__main__":

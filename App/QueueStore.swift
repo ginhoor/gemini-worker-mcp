@@ -95,6 +95,7 @@ struct JobRow {
   let dedup: String?
   let actualModel: String?
   let incomplete: Bool
+  var ownerKeyID: String = "local"
 }
 
 struct QueuePruneReport {
@@ -158,7 +159,8 @@ final class QueueStore {
       CREATE TABLE IF NOT EXISTS jobs (
         id TEXT PRIMARY KEY, created REAL, changed REAL, state TEXT, request TEXT,
         conversation TEXT, answer TEXT, error TEXT, parent TEXT UNIQUE, restored INTEGER,
-        dedup TEXT UNIQUE, image_manifest TEXT, video_manifest TEXT, actual_model TEXT, incomplete INTEGER)
+        dedup TEXT UNIQUE, image_manifest TEXT, video_manifest TEXT, actual_model TEXT, incomplete INTEGER,
+        owner_key_id TEXT NOT NULL DEFAULT 'local')
       """)
     // Older CLI/daemon processes may still share this queue during a rolling upgrade.
     let jobColumns = Set(
@@ -168,6 +170,7 @@ final class QueueStore {
       ("video_manifest", "TEXT"),
       ("actual_model", "TEXT"),
       ("incomplete", "INTEGER"),
+      ("owner_key_id", "TEXT NOT NULL DEFAULT 'local'"),
     ] where !jobColumns.contains(col) {
       do { try exec("ALTER TABLE jobs ADD COLUMN \(col) \(typeName)") }
       catch {
@@ -176,8 +179,10 @@ final class QueueStore {
         }
       }
     }
+    _ = try? exec("UPDATE jobs SET owner_key_id='local' WHERE owner_key_id IS NULL OR owner_key_id=''")
     try exec("CREATE INDEX IF NOT EXISTS worker_state ON jobs(state)")
     try exec("CREATE INDEX IF NOT EXISTS worker_state_changed ON jobs(state, changed)")
+    try exec("CREATE INDEX IF NOT EXISTS idx_jobs_owner_created ON jobs(owner_key_id, created DESC)")
     try exec(
       """
       CREATE TABLE IF NOT EXISTS recovery (
@@ -319,7 +324,9 @@ final class QueueStore {
   }
 
   func parseJob(_ raw: [String: Any]) -> JobRow {
-    JobRow(
+    let rawOwner = (raw["owner_key_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let owner = (rawOwner?.isEmpty == false) ? rawOwner! : "local"
+    return JobRow(
       id: raw["id"] as? String ?? "",
       created: Self.doubleValue(raw["created"]),
       changed: Self.doubleValue(raw["changed"]),
@@ -334,7 +341,8 @@ final class QueueStore {
       restored: Self.intValue(raw["restored"]) != 0,
       dedup: raw["dedup"] as? String,
       actualModel: raw["actual_model"] as? String,
-      incomplete: Self.intValue(raw["incomplete"]) != 0
+      incomplete: Self.intValue(raw["incomplete"]) != 0,
+      ownerKeyID: owner
     )
   }
 
@@ -343,6 +351,78 @@ final class QueueStore {
       throw Problem("Unknown job_id")
     }
     return parseJob(raw)
+  }
+
+  func getOwnedJob(_ id: String, ownerKeyID: String) throws -> JobRow? {
+    guard
+      let raw = try query(
+        "SELECT * FROM jobs WHERE id=? AND owner_key_id=?",
+        [.text(id), .text(ownerKeyID)]
+      ).first
+    else {
+      return nil
+    }
+    return parseJob(raw)
+  }
+
+  func listOwnedJobs(ownerKeyID: String, state: String? = nil, limit: Int = 20) throws -> [JobRow] {
+    let clamped = max(1, min(limit, 100))
+    if let state, !state.isEmpty {
+      return try query(
+        "SELECT * FROM jobs WHERE owner_key_id=? AND state=? ORDER BY COALESCE(changed, created, 0) DESC, rowid DESC LIMIT ?",
+        [.text(ownerKeyID), .text(state), .int64(Int64(clamped))]
+      ).map(parseJob)
+    }
+    return try query(
+      "SELECT * FROM jobs WHERE owner_key_id=? ORDER BY COALESCE(changed, created, 0) DESC, rowid DESC LIMIT ?",
+      [.text(ownerKeyID), .int64(Int64(clamped))]
+    ).map(parseJob)
+  }
+
+  func countActiveOwnedJobs(ownerKeyID: String) throws -> Int {
+    Self.intValue(
+      try query(
+        "SELECT COUNT(*) AS c FROM jobs WHERE owner_key_id=? AND state IN ('queued','starting','sending','running')",
+        [.text(ownerKeyID)]
+      ).first?["c"]
+    )
+  }
+
+  func countDailyOwnedJobs(ownerKeyID: String, sinceUTCStart: Double, mediaOnly: Bool = false) throws -> Int {
+    if mediaOnly {
+      let rows = try query(
+        "SELECT request FROM jobs WHERE owner_key_id=? AND created>=?",
+        [.text(ownerKeyID), .double(sinceUTCStart)]
+      )
+      var count = 0
+      for r in rows {
+        if let req = Self.decodeRequest(r["request"] as? String),
+          req.expectImage == true || req.expectVideo == true
+        {
+          count += 1
+        }
+      }
+      return count
+    }
+    return Self.intValue(
+      try query(
+        "SELECT COUNT(*) AS c FROM jobs WHERE owner_key_id=? AND created>=?",
+        [.text(ownerKeyID), .double(sinceUTCStart)]
+      ).first?["c"]
+    )
+  }
+
+  func queuePositionForOwnedJob(_ id: String, ownerKeyID: String) throws -> (forKey: Int, globalDepth: Int) {
+    let globalDepth = Self.intValue(
+      try query("SELECT COUNT(*) AS c FROM jobs WHERE state='queued'").first?["c"]
+    )
+    let forKey = Self.intValue(
+      try query(
+        "SELECT COUNT(*) AS c FROM jobs WHERE owner_key_id=? AND state='queued' AND rowid <= COALESCE((SELECT rowid FROM jobs WHERE id=? AND owner_key_id=?), 0)",
+        [.text(ownerKeyID), .text(id), .text(ownerKeyID)]
+      ).first?["c"]
+    )
+    return (max(1, forKey), max(1, globalDepth))
   }
 
   private static func decodeRequest(_ raw: String?) -> Request? {

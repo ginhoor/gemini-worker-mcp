@@ -30,6 +30,11 @@ enum SecretRedactor {
         true
       ),
       (
+        "worker_api_key",
+        #"\bgw_sk_[A-Za-z0-9_-]{12,}\b"#,
+        true
+      ),
+      (
         "aws_access_key",
         #"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"#,
         false
@@ -74,7 +79,7 @@ enum SecretRedactor {
     return out
   }
 
-  /// Detect highest-severity credentials (PEM private keys and Gemini Worker's own remote MCP keys/tokens)
+  /// Detect highest-severity credentials (PEM private keys and Gemini Worker's own remote MCP / API Gateway keys)
   /// that must never be accidentally pasted into an outbound Gemini prompt.
   static func detectBlockedOutboundSecret(in text: String) -> String? {
     guard !text.isEmpty else { return nil }
@@ -85,6 +90,50 @@ enum SecretRedactor {
       }
     }
     return nil
+  }
+}
+
+enum PromptDirectiveGuard {
+  private static let forbiddenDirectiveRegex: NSRegularExpression? = try? NSRegularExpression(
+    pattern: #"#\s*gemini-(?:worker|ax)\s*:\s*(?:run|end)\b"#,
+    options: [.caseInsensitive]
+  )
+
+  /// Detect local script execution protocol markers (`# gemini-worker:run`, `# gemini-ax:run`, etc.)
+  /// that external HTTP API Gateway callers are strictly forbidden from injecting into prompts.
+  static func detectForbiddenDirective(in text: String) -> String? {
+    guard !text.isEmpty, let rx = forbiddenDirectiveRegex else { return nil }
+    let range = NSRange(text.startIndex..<text.endIndex, in: text)
+    guard let match = rx.firstMatch(in: text, options: [], range: range),
+      let swiftRange = Range(match.range, in: text)
+    else {
+      return nil
+    }
+    return String(text[swiftRange])
+      .replacingOccurrences(of: "\r", with: " ")
+      .replacingOccurrences(of: "\n", with: " ")
+      .trimmingCharacters(in: .whitespaces)
+  }
+}
+
+enum GatewayRedactor {
+  private static let hostPathRegex: NSRegularExpression? = try? NSRegularExpression(
+    pattern: #"(?:~\/|\/(?:Users|private|var|tmp|Applications|Volumes|etc|opt|Library)\/)[^\s"'`<>()\[\]{}]*"#,
+    options: []
+  )
+
+  /// Scrub both secrets and host filesystem paths before emitting text over the HTTP API Gateway.
+  static func sanitizeText(_ text: String) -> String {
+    guard !text.isEmpty else { return text }
+    var out = SecretRedactor.redactForLogs(text)
+    if let rx = hostPathRegex {
+      let range = NSRange(out.startIndex..<out.endIndex, in: out)
+      if rx.firstMatch(in: out, options: [], range: range) != nil {
+        out = rx.stringByReplacingMatches(
+          in: out, options: [], range: range, withTemplate: "[REDACTED:path]")
+      }
+    }
+    return out
   }
 }
 
