@@ -1,7 +1,15 @@
 import Darwin
 import Foundation
 
-// MARK: - Phase 1 Opt-In Loopback-Only OpenAI & Async Jobs HTTP API Gateway
+// MARK: - Legacy Phase 1 Opt-In Loopback-Only OpenAI & Async Jobs HTTP API Gateway
+//
+// DEPRECATED (P2 Milestone 1): Superseded by the pure-Go gateway module under `gateway/`
+// (`gemini-worker-gateway`), which provides native HTTP Range 206 media streaming, multimodal
+// image/video endpoints, dual-pool SQLite WAL zero-write-lock reads, and graceful SIGTERM drain.
+//
+// Retained temporarily as an explicit opt-in CLI fallback only (`GeminiWorker api-gateway`).
+// Default-off invariant: `Gemini Worker.app` and `GeminiWorker mcp` open zero HTTP ports so
+// 127.0.0.1:18489 never conflicts with `gemini-worker-gateway`. Planned for removal after P2 soak.
 
 struct APIGatewayOptions {
   var host: String = "127.0.0.1"

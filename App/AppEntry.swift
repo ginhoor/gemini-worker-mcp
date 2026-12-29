@@ -27,7 +27,7 @@ public func runGeminiWorkerMain() -> Never {
         GeminiWorker mcp-http <init|token|revoke|serve|serve-ts|funnel>
                                                    Optional opt-in hardened remote HTTP MCP (off by default)
         GeminiWorker api-gateway [serve] [--host 127.0.0.1|::1] [--port 18489]
-                                                   Optional opt-in loopback-only OpenAI & Jobs HTTP API (off by default)
+                                                   [Deprecated Phase 1 fallback; use gateway/ for P2] Loopback-only HTTP API (off by default)
         GeminiWorker api-key <create|list|revoke>  Issue, list, or revoke digested HTTP API keys
         GeminiWorker health                        Check worker health, queue and usage
         GeminiWorker doctor [--ax]                 Run diagnostics (optional redacted AX tree)
