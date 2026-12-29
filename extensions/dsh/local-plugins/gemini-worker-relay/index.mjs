@@ -46,10 +46,6 @@ export function apply(ctx, config = {}) {
       name: 'gemini-worker-off',
       description:
         '关闭当前 DSH 会话的 Gemini Worker 省额中继转发。Disable Gemini Worker subagent relay for this DSH session.',
-      input: {
-        hint: '',
-        attachments: false,
-      },
       handler: (invocation) => executeRelayOffCommand(invocation, options),
     });
   });

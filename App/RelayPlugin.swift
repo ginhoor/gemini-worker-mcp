@@ -184,6 +184,64 @@ enum RelayHook {
     "$gemini-worker",
   ]
 
+  private static let codexInlineSkillTokens = [
+    "$gemini-worker-relay",
+    "$gemini-worker-off",
+  ]
+
+  private static func isASCIIWordOrHyphen(_ ch: Character) -> Bool {
+    guard ch.unicodeScalars.count == 1, let scalar = ch.unicodeScalars.first else { return false }
+    let v = scalar.value
+    return (v >= 0x30 && v <= 0x39)
+      || (v >= 0x41 && v <= 0x5A)
+      || (v >= 0x61 && v <= 0x7A)
+      || v == 0x5F  // _
+      || v == 0x2D  // -
+  }
+
+  private static func matchesCommandPrefix(_ lowered: String, prefix: String) -> Bool {
+    guard lowered.hasPrefix(prefix) else { return false }
+    if lowered.count == prefix.count { return true }
+    let nextChar = lowered[lowered.index(lowered.startIndex, offsetBy: prefix.count)]
+    return nextChar.unicodeScalars.allSatisfy { CharacterSet.whitespacesAndNewlines.contains($0) }
+  }
+
+  private static func containsStandaloneToken(_ lowered: String, token: String) -> Bool {
+    var searchStart = lowered.startIndex
+    while let range = lowered.range(of: token, range: searchStart..<lowered.endIndex) {
+      let validBefore: Bool
+      if range.lowerBound == lowered.startIndex {
+        validBefore = true
+      } else {
+        let prev = lowered[lowered.index(before: range.lowerBound)]
+        validBefore = !isASCIIWordOrHyphen(prev) && prev != "/" && prev != "$"
+      }
+      let validAfter: Bool
+      if range.upperBound == lowered.endIndex {
+        validAfter = true
+      } else {
+        let next = lowered[range.upperBound]
+        validAfter = !isASCIIWordOrHyphen(next)
+      }
+      if validBefore && validAfter {
+        return true
+      }
+      searchStart = range.upperBound
+    }
+    return false
+  }
+
+  private static func isRelayTrigger(_ rawInput: String, harness: RelayHarness) -> Bool {
+    let lowered = rawInput.lowercased()
+    if triggerPrefixes.contains(where: { matchesCommandPrefix(lowered, prefix: $0) }) {
+      return true
+    }
+    if harness == .codex {
+      return codexInlineSkillTokens.contains(where: { containsStandaloneToken(lowered, token: $0) })
+    }
+    return false
+  }
+
   private static func detectHarness(payload: [String: Any], override: RelayHarness?) -> RelayHarness {
     if let override { return override }
     if let explicit = payload["harness"] as? String,
@@ -201,6 +259,7 @@ enum RelayHook {
       if payload["turn_id"] != nil
         || payload["workspace_roots"] != nil
         || payload["agent_type"] != nil
+        || payload["agent_id"] != nil
         || payload["codex_session_id"] != nil
       {
         return .codex
@@ -240,7 +299,8 @@ enum RelayHook {
     switch harness {
     case .claude, .codex:
       // Never inject relay directives into subagent turns.
-      if !nonEmptyString(payload["agent_type"]).isEmpty
+      if !nonEmptyString(payload["agent_id"]).isEmpty
+        || !nonEmptyString(payload["agent_type"]).isEmpty
         || !nonEmptyString(payload["parent_thread_id"]).isEmpty
         || !nonEmptyString(payload["parent_session_id"]).isEmpty
         || !nonEmptyString(payload["parent_tool_use_id"]).isEmpty
@@ -284,10 +344,7 @@ enum RelayHook {
 
     guard !rawConvID.isEmpty, !lastUserInput.isEmpty else { return [:] }
     let sessionKey = RelayStore.normalizeSessionKey(rawConvID)
-    let lowered = lastUserInput.lowercased()
-    let isTrigger = triggerPrefixes.contains { prefix in
-      lowered == prefix || lowered.hasPrefix(prefix + " ") || lowered.hasPrefix(prefix + "-")
-    }
+    let isTrigger = isRelayTrigger(lastUserInput, harness: harness)
 
     let binding = RelayStore.load(sessionKey: sessionKey, in: dataDir)
     let relayActive = binding?.relay_enabled == true
@@ -1043,8 +1100,53 @@ enum ClientIntegration {
         break
       }
     }
-    out.removeSubrange(removeStart..<removeEnd)
+    if removeStart > out.startIndex && removeEnd < out.endIndex {
+      out.replaceSubrange(removeStart..<removeEnd, with: "\n\n")
+    } else {
+      out.removeSubrange(removeStart..<removeEnd)
+    }
     return out.isEmpty ? "" : (out.hasSuffix("\n") ? out : out + "\n")
+  }
+
+  private static func shellDoubleQuoted(_ raw: String) -> String {
+    var escaped = raw
+    escaped = escaped.replacingOccurrences(of: "\\", with: "\\\\")
+    escaped = escaped.replacingOccurrences(of: "\"", with: "\\\"")
+    escaped = escaped.replacingOccurrences(of: "$", with: "\\$")
+    escaped = escaped.replacingOccurrences(of: "`", with: "\\`")
+    return "\"\(escaped)\""
+  }
+
+  private static func hasNonCommentYAMLContent(_ text: String) -> Bool {
+    let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+    for line in normalized.components(separatedBy: "\n") {
+      let trimmed = line.trimmingCharacters(in: .whitespaces)
+      if !trimmed.isEmpty && !trimmed.hasPrefix("#") {
+        return true
+      }
+    }
+    return false
+  }
+
+  private static func stripStandaloneEmptyYAMLArrayIfOnlyContent(_ text: String) -> String {
+    let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+    var lines = normalized.components(separatedBy: "\n")
+    var contentIndices: [Int] = []
+    for (idx, line) in lines.enumerated() {
+      let trimmed = line.trimmingCharacters(in: .whitespaces)
+      if !trimmed.isEmpty && !trimmed.hasPrefix("#") {
+        contentIndices.append(idx)
+      }
+    }
+    if contentIndices.count == 1 {
+      let idx = contentIndices[0]
+      let trimmed = lines[idx].trimmingCharacters(in: .whitespaces)
+      if trimmed.range(of: #"^\[\s*\](?:\s*#.*)?$"#, options: .regularExpression) != nil {
+        lines.remove(at: idx)
+        return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+      }
+    }
+    return normalized.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
   private static func stripManagedTOMLBlock(from text: String) -> String {
@@ -1098,7 +1200,8 @@ enum ClientIntegration {
     target rawTarget: String = "all",
     uninstall: Bool = false,
     homeDir: URL = resolvedHomeDirectory(),
-    executablePath: String = resolvedExecutablePath()
+    executablePath: String = resolvedExecutablePath(),
+    dataDir: URL = WorkerPaths.resolvedClientData()
   ) throws -> [String: Any] {
     let target = rawTarget.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     guard ["antigravity", "agy", "claude", "claude-code", "codex", "dsh", "all"].contains(target)
@@ -1106,51 +1209,53 @@ enum ClientIntegration {
       throw Problem(
         "Unknown plugin target '\(rawTarget)'. Choose antigravity, claude, codex, dsh, or all.")
     }
-    var results: [String: Any] = [:]
+    return try withConnectLock(in: dataDir) {
+      var results: [String: Any] = [:]
 
-    if target == "antigravity" || target == "agy" || target == "all" {
-      let dest = homeDir.appendingPathComponent(
-        ".gemini/config/plugins/gemini-worker", isDirectory: true)
-      let fm = FileManager.default
-      if uninstall {
-        let existed = fm.fileExists(atPath: dest.path)
-        if existed { try fm.removeItem(at: dest) }
-        results["antigravity"] = ["uninstalled": existed, "path": dest.path]
-      } else {
-        guard let src = bundledAntigravityPluginSource() else {
-          throw Problem("Bundled extensions/antigravity plugin not found.")
+      if target == "antigravity" || target == "agy" || target == "all" {
+        let dest = homeDir.appendingPathComponent(
+          ".gemini/config/plugins/gemini-worker", isDirectory: true)
+        let fm = FileManager.default
+        if uninstall {
+          let existed = fm.fileExists(atPath: dest.path)
+          if existed { try fm.removeItem(at: dest) }
+          results["antigravity"] = ["uninstalled": existed, "path": dest.path]
+        } else {
+          guard let src = bundledAntigravityPluginSource() else {
+            throw Problem("Bundled extensions/antigravity plugin not found.")
+          }
+          try fm.createDirectory(
+            at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+          if fm.fileExists(atPath: dest.path) {
+            try fm.removeItem(at: dest)
+          }
+          try fm.copyItem(at: src, to: dest)
+          let hookScript = dest.appendingPathComponent("scripts/relay-hook.sh")
+          if fm.fileExists(atPath: hookScript.path) {
+            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hookScript.path)
+          }
+          WorkerClient.removeStandaloneAntigravitySkillIfPresent(homeDir: homeDir)
+          results["antigravity"] = ["installed": true, "path": dest.path]
         }
-        try fm.createDirectory(
-          at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if fm.fileExists(atPath: dest.path) {
-          try fm.removeItem(at: dest)
-        }
-        try fm.copyItem(at: src, to: dest)
-        let hookScript = dest.appendingPathComponent("scripts/relay-hook.sh")
-        if fm.fileExists(atPath: hookScript.path) {
-          try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hookScript.path)
-        }
-        WorkerClient.removeStandaloneAntigravitySkillIfPresent(homeDir: homeDir)
-        results["antigravity"] = ["installed": true, "path": dest.path]
       }
-    }
 
-    if target == "claude" || target == "claude-code" || target == "all" {
-      results["claude"] = try installClaudeRelay(
-        uninstall: uninstall, homeDir: homeDir, executablePath: executablePath)
-    }
+      if target == "claude" || target == "claude-code" || target == "all" {
+        results["claude"] = try installClaudeRelay(
+          uninstall: uninstall, homeDir: homeDir, executablePath: executablePath)
+      }
 
-    if target == "codex" || target == "all" {
-      results["codex"] = try installCodexRelay(
-        uninstall: uninstall, homeDir: homeDir, executablePath: executablePath)
-    }
+      if target == "codex" || target == "all" {
+        results["codex"] = try installCodexRelay(
+          uninstall: uninstall, homeDir: homeDir, executablePath: executablePath)
+      }
 
-    if target == "dsh" || target == "all" {
-      results["dsh"] = try installDSHRelay(
-        uninstall: uninstall, homeDir: homeDir, executablePath: executablePath)
-    }
+      if target == "dsh" || target == "all" {
+        results["dsh"] = try installDSHRelay(
+          uninstall: uninstall, homeDir: homeDir, executablePath: executablePath)
+      }
 
-    return results
+      return results
+    }
   }
 
   private static func installCodexRelay(
@@ -1169,7 +1274,7 @@ enum ClientIntegration {
     let offSkillDir = skillsDir.appendingPathComponent("gemini-worker-off", isDirectory: true)
     let relaySkillFile = relaySkillDir.appendingPathComponent("SKILL.md")
     let offSkillFile = offSkillDir.appendingPathComponent("SKILL.md")
-    let hookCommand = "\"\(executablePath)\" relay-hook --harness codex"
+    let hookCommand = "\(shellDoubleQuoted(executablePath)) relay-hook --harness codex"
 
     if uninstall {
       var removed: [String] = []
@@ -1318,7 +1423,14 @@ enum ClientIntegration {
     if remove {
       guard existed, stripped != existing else { return false }
       _ = try backupFile0600(patchURL)
-      try Data(stripped.utf8).write(to: patchURL, options: .atomic)
+      let finalContent: String
+      if hasNonCommentYAMLContent(stripped) {
+        finalContent = stripped
+      } else {
+        let trimmedComments = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+        finalContent = trimmedComments.isEmpty ? "[]\n" : "\(trimmedComments)\n[]\n"
+      }
+      try Data(finalContent.utf8).write(to: patchURL, options: .atomic)
       try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: patchURL.path)
       return true
     }
@@ -1340,10 +1452,7 @@ enum ClientIntegration {
     try fm.createDirectory(
       at: patchURL.deletingLastPathComponent(), withIntermediateDirectories: true)
 
-    var base = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
-    if base == "[]" {
-      base = ""
-    }
+    let base = stripStandaloneEmptyYAMLArrayIfOnlyContent(stripped)
     var updated = base
     if !updated.isEmpty { updated += "\n\n" }
     updated += block + "\n"
@@ -1366,7 +1475,7 @@ enum ClientIntegration {
     let agentFile = agentsDir.appendingPathComponent("gemini-worker-relay.md")
     let relayCmdFile = cmdsDir.appendingPathComponent("gemini-worker-relay.md")
     let offCmdFile = cmdsDir.appendingPathComponent("gemini-worker-off.md")
-    let hookCommand = "\"\(executablePath)\" relay-hook"
+    let hookCommand = "\(shellDoubleQuoted(executablePath)) relay-hook"
 
     if uninstall {
       var removed: [String] = []
@@ -1471,10 +1580,11 @@ enum ClientIntegration {
         guard let cmd = item["command"] as? String else { return false }
         return isOurHookCommand(cmd)
       }
-      if inner.count != before {
+      let removedFromGroup = inner.count != before
+      if removedFromGroup {
         removedAny = true
       }
-      if !inner.isEmpty {
+      if !(removedFromGroup && inner.isEmpty) {
         entry["hooks"] = inner
         cleanedGroups.append(entry)
       }

@@ -993,7 +993,7 @@ final class GeminiWorkerTests: XCTestCase {
       RelayHook.process(stdinData: codexInactive, dataDir: dataDir, harnessOverride: .codex).isEmpty)
 
     let codexDollarTrigger = Data(
-      #"{"hook_event_name":"UserPromptSubmit","session_id":"codex-s1","turn_id":"t-1","prompt":"$gemini-worker-relay task"}"#.utf8
+      #"{"hook_event_name":"UserPromptSubmit","session_id":"codex-s1","turn_id":"t-1","prompt":"$gemini-worker-relay\ntask"}"#.utf8
     )
     let triggerOut = RelayHook.process(stdinData: codexDollarTrigger, dataDir: dataDir)
     let triggerSpec = triggerOut["hookSpecificOutput"] as? [String: Any]
@@ -1001,6 +1001,32 @@ final class GeminiWorkerTests: XCTestCase {
     let triggerCtx = triggerSpec?["additionalContext"] as? String ?? ""
     XCTAssertTrue(triggerCtx.contains("harness=codex"))
     XCTAssertTrue(triggerCtx.contains("host_session_key='codex-s1'"))
+
+    // P1-3: Codex mid-sentence $skill mention triggers context; non-relay hyphenated words must NOT trigger.
+    let codexMidSentence = Data(
+      #"{"hook_event_name":"UserPromptSubmit","session_id":"codex-s1","turn_id":"t-1","prompt":"请用 $gemini-worker-relay 开启省额"}"#.utf8
+    )
+    let midOut = RelayHook.process(stdinData: codexMidSentence, dataDir: dataDir)
+    XCTAssertTrue(
+      ((midOut["hookSpecificOutput"] as? [String: Any])?["additionalContext"] as? String ?? "")
+        .contains("host_session_key='codex-s1'"))
+
+    for falsePositive in [
+      "$gemini-worker-mcp check status",
+      "/gemini-worker-status",
+      "请不要误判 $gemini-worker-mcp",
+      "不要误判 $gemini-worker-relay-extra",
+    ] {
+      let fpPayload = try JSONSerialization.data(withJSONObject: [
+        "hook_event_name": "UserPromptSubmit",
+        "session_id": "codex-s1",
+        "turn_id": "t-1",
+        "prompt": falsePositive,
+      ])
+      XCTAssertTrue(
+        RelayHook.process(stdinData: fpPayload, dataDir: dataDir, harnessOverride: .codex).isEmpty,
+        "False positive trigger for: \(falsePositive)")
+    }
 
     // Enable Codex relay (first turn: no subagent_id yet -> spawn_agent with fork_turns='none').
     _ = try RelayStore.update(
@@ -1024,7 +1050,12 @@ final class GeminiWorkerTests: XCTestCase {
     XCTAssertTrue(codexReuseCtx.contains("followup_task(target='/root/gemini-worker-relay'"))
     XCTAssertTrue(codexReuseCtx.contains("last_job_id=job-c1"))
 
-    // Subagent recursion guard for Codex (agent_type / parent_thread_id / is_subagent).
+    // Subagent recursion guard for Codex (agent_id / agent_type / parent_thread_id / is_subagent).
+    let codexSubByID = Data(
+      #"{"hook_event_name":"UserPromptSubmit","session_id":"codex-s1","agent_id":"sub-agent-42","prompt":"run watch"}"#.utf8
+    )
+    XCTAssertTrue(
+      RelayHook.process(stdinData: codexSubByID, dataDir: dataDir).isEmpty)
     let codexSubByRole = Data(
       #"{"hook_event_name":"UserPromptSubmit","session_id":"codex-s1","agent_type":"gemini-worker-relay","prompt":"run watch"}"#.utf8
     )
@@ -1077,7 +1108,8 @@ final class GeminiWorkerTests: XCTestCase {
                 "statusMessage": "Existing user hook",
               ]
             ]
-          ]
+          ],
+          ["hooks": []],
         ],
       ]
     ]
@@ -1086,7 +1118,8 @@ final class GeminiWorkerTests: XCTestCase {
     try existingHooksData.write(to: codexHooksURL)
 
     let codexInstalled = try ClientIntegration.installPlugin(
-      target: "codex", uninstall: false, homeDir: fakeHome, executablePath: "/tmp/TestGeminiWorker")
+      target: "codex", uninstall: false, homeDir: fakeHome, executablePath: "/tmp/TestGeminiWorker",
+      dataDir: dataDir)
     XCTAssertEqual((codexInstalled["codex"] as? [String: Any])?["installed"] as? Bool, true)
     let codexAgentPath = codexDir.appendingPathComponent("agents/gemini-worker-relay.toml").path
     let codexRelaySkillPath = codexDir.appendingPathComponent("skills/gemini-worker-relay/SKILL.md").path
@@ -1096,22 +1129,24 @@ final class GeminiWorkerTests: XCTestCase {
     XCTAssertTrue(fm.fileExists(atPath: codexOffSkillPath))
     XCTAssertTrue(try String(contentsOfFile: codexAgentPath, encoding: .utf8).contains("/tmp/TestGeminiWorker"))
 
-    // Repeat install must be idempotent (no duplicate hook entries).
+    // Repeat install must be idempotent (no duplicate hook entries; preexisting empty hooks group preserved).
     _ = try ClientIntegration.installPlugin(
-      target: "codex", uninstall: false, homeDir: fakeHome, executablePath: "/tmp/TestGeminiWorker")
+      target: "codex", uninstall: false, homeDir: fakeHome, executablePath: "/tmp/TestGeminiWorker",
+      dataDir: dataDir)
     let mergedHooksObj =
       try JSONSerialization.jsonObject(with: Data(contentsOf: codexHooksURL)) as? [String: Any]
     let mergedHooks = mergedHooksObj?["hooks"] as? [String: Any]
     let upsGroups = mergedHooks?["UserPromptSubmit"] as? [[String: Any]] ?? []
-    XCTAssertEqual(upsGroups.count, 2, "Expected 1 preserved user hook + 1 relay hook")
+    XCTAssertEqual(upsGroups.count, 3, "Expected 1 preserved user hook + 1 preexisting empty group + 1 relay hook")
     XCTAssertNotNil(mergedHooks?["SessionStart"])
     let upsCommands = upsGroups.compactMap { ($0["hooks"] as? [[String: Any]])?.first?["command"] as? String }
     XCTAssertTrue(upsCommands.contains("/bin/sh /example/existing-hook.sh"))
     XCTAssertTrue(upsCommands.contains("\"/tmp/TestGeminiWorker\" relay-hook --harness codex"))
 
-    // Uninstall removes only Gemini Worker's files & hook while preserving existing hooks.
+    // Uninstall removes only Gemini Worker's files & hook while preserving existing hooks (including empty group).
     let codexUninstalled = try ClientIntegration.installPlugin(
-      target: "codex", uninstall: true, homeDir: fakeHome, executablePath: "/tmp/TestGeminiWorker")
+      target: "codex", uninstall: true, homeDir: fakeHome, executablePath: "/tmp/TestGeminiWorker",
+      dataDir: dataDir)
     XCTAssertEqual((codexUninstalled["codex"] as? [String: Any])?["uninstalled"] as? Bool, true)
     XCTAssertFalse(fm.fileExists(atPath: codexAgentPath))
     XCTAssertFalse(fm.fileExists(atPath: codexRelaySkillPath))
@@ -1120,12 +1155,29 @@ final class GeminiWorkerTests: XCTestCase {
       try JSONSerialization.jsonObject(with: Data(contentsOf: codexHooksURL)) as? [String: Any]
     let postUpsGroups =
       ((postUninstallObj?["hooks"] as? [String: Any])?["UserPromptSubmit"] as? [[String: Any]]) ?? []
-    XCTAssertEqual(postUpsGroups.count, 1)
+    XCTAssertEqual(postUpsGroups.count, 2)
     XCTAssertEqual(
       (postUpsGroups.first?["hooks"] as? [[String: Any]])?.first?["command"] as? String,
       "/bin/sh /example/existing-hook.sh")
 
-    // 4. DSH install-plugin: non-destructive merge into cordis.patch.yml, idempotency, [] handling, and clean uninstall.
+    // P2-3: Special shell chars in executablePath are escaped safely in hooks.json and removed cleanly.
+    let specialExe = #"/tmp/dir$1/"quoted"/GeminiWorker"#
+    _ = try ClientIntegration.installPlugin(
+      target: "codex", uninstall: false, homeDir: fakeHome, executablePath: specialExe,
+      dataDir: dataDir)
+    let specialHooksObj =
+      try JSONSerialization.jsonObject(with: Data(contentsOf: codexHooksURL)) as? [String: Any]
+    let specialUps =
+      ((specialHooksObj?["hooks"] as? [String: Any])?["UserPromptSubmit"] as? [[String: Any]]) ?? []
+    let specialCmds = specialUps.compactMap { ($0["hooks"] as? [[String: Any]])?.first?["command"] as? String }
+    XCTAssertTrue(
+      specialCmds.contains(#""/tmp/dir\$1/\"quoted\"/GeminiWorker" relay-hook --harness codex"#))
+    _ = try ClientIntegration.installPlugin(
+      target: "codex", uninstall: true, homeDir: fakeHome, executablePath: specialExe,
+      dataDir: dataDir)
+
+    // 4. DSH install-plugin: non-destructive merge into cordis.patch.yml, idempotency, middle-block separation,
+    // comment+[] handling, and valid-YAML `[]` uninstall fallback.
     let dshDir = fakeHome.appendingPathComponent(".dsh", isDirectory: true)
     try fm.createDirectory(at: dshDir, withIntermediateDirectories: true)
     let dshPatchURL = dshDir.appendingPathComponent("cordis.patch.yml")
@@ -1137,7 +1189,8 @@ final class GeminiWorkerTests: XCTestCase {
     try Data((existingPatch + "\n").utf8).write(to: dshPatchURL)
 
     let dshInstalled = try ClientIntegration.installPlugin(
-      target: "dsh", uninstall: false, homeDir: fakeHome, executablePath: "/tmp/TestGeminiWorker")
+      target: "dsh", uninstall: false, homeDir: fakeHome, executablePath: "/tmp/TestGeminiWorker",
+      dataDir: dataDir)
     XCTAssertEqual((dshInstalled["dsh"] as? [String: Any])?["installed"] as? Bool, true)
     let dshPluginIndex = dshDir.appendingPathComponent("local-plugins/gemini-worker-relay/index.mjs").path
     let dshPluginCore = dshDir.appendingPathComponent("local-plugins/gemini-worker-relay/relay-core.mjs").path
@@ -1150,7 +1203,8 @@ final class GeminiWorkerTests: XCTestCase {
 
     // Repeat install must be idempotent (single marker block).
     _ = try ClientIntegration.installPlugin(
-      target: "dsh", uninstall: false, homeDir: fakeHome, executablePath: "/tmp/TestGeminiWorker")
+      target: "dsh", uninstall: false, homeDir: fakeHome, executablePath: "/tmp/TestGeminiWorker",
+      dataDir: dataDir)
     let mergedPatch = try String(contentsOf: dshPatchURL, encoding: .utf8)
     XCTAssertTrue(mergedPatch.contains("existing-user-plugin"))
     XCTAssertTrue(mergedPatch.contains("id: gemini-worker-relay"))
@@ -1158,42 +1212,80 @@ final class GeminiWorkerTests: XCTestCase {
     XCTAssertEqual(
       mergedPatch.components(separatedBy: ClientIntegration.dshRelayStartMarker).count - 1, 1)
 
-    // Clean uninstall preserves existing-user-plugin and removes only our files & marker block.
+    // P1-1: Managed block sandwiched between two user entries must NEVER glue adjacent lines on reinstall or uninstall.
+    let sandwichedPatch = mergedPatch + "\n- insert:\n  - id: trailing-user-plugin\n    name: ./local-plugins/trailing/index.mjs\n"
+    try Data(sandwichedPatch.utf8).write(to: dshPatchURL)
+    _ = try ClientIntegration.installPlugin(
+      target: "dsh", uninstall: false, homeDir: fakeHome, executablePath: "/tmp/TestGeminiWorker",
+      dataDir: dataDir)
+    let reinstalledSandwich = try String(contentsOf: dshPatchURL, encoding: .utf8)
+    XCTAssertFalse(reinstalledSandwich.contains("index.mjs- insert:"))
+    XCTAssertTrue(reinstalledSandwich.contains("index.mjs\n\n- insert:\n  - id: trailing-user-plugin"))
+
     let dshUninstalled = try ClientIntegration.installPlugin(
-      target: "dsh", uninstall: true, homeDir: fakeHome, executablePath: "/tmp/TestGeminiWorker")
+      target: "dsh", uninstall: true, homeDir: fakeHome, executablePath: "/tmp/TestGeminiWorker",
+      dataDir: dataDir)
     XCTAssertEqual((dshUninstalled["dsh"] as? [String: Any])?["uninstalled"] as? Bool, true)
     XCTAssertFalse(fm.fileExists(atPath: dshPluginIndex))
     XCTAssertFalse(fm.fileExists(atPath: dshRelaySkill))
     XCTAssertFalse(fm.fileExists(atPath: dshOffSkill))
     let restoredPatch = try String(contentsOf: dshPatchURL, encoding: .utf8)
     XCTAssertTrue(restoredPatch.contains("existing-user-plugin"))
+    XCTAssertTrue(restoredPatch.contains("trailing-user-plugin"))
+    XCTAssertFalse(restoredPatch.contains("index.mjs- insert:"))
     XCTAssertFalse(restoredPatch.contains("gemini-worker-relay"))
 
-    // Empty array `[]` cordis.patch.yml is replaced cleanly rather than producing invalid YAML.
-    try Data("[]\n".utf8).write(to: dshPatchURL)
-    _ = try ClientIntegration.installPlugin(
-      target: "dsh", uninstall: false, homeDir: fakeHome, executablePath: "/tmp/TestGeminiWorker")
-    let fromEmptyArray = try String(contentsOf: dshPatchURL, encoding: .utf8)
-    XCTAssertFalse(fromEmptyArray.hasPrefix("[]"))
-    XCTAssertTrue(fromEmptyArray.contains("- insert:"))
-    _ = try ClientIntegration.installPlugin(
-      target: "dsh", uninstall: true, homeDir: fakeHome, executablePath: "/tmp/TestGeminiWorker")
+    // P1-2 & P0-2: `[]`, `[ ]`, `# comment\n[]\n`, and `# header\n[ ] # note\n` install cleanly & uninstall back to valid top-level `[]\n`.
+    for (label, seed, expectComment) in [
+      ("bare", "[]\n", false),
+      ("spaced", "[ ]\n", false),
+      ("commented", "# User overrides\n[]\n", true),
+      ("inline-comment", "# User overrides\n[ ] # empty list\n", true),
+    ] {
+      try Data(seed.utf8).write(to: dshPatchURL)
+      _ = try ClientIntegration.installPlugin(
+        target: "dsh", uninstall: false, homeDir: fakeHome, executablePath: "/tmp/TestGeminiWorker",
+        dataDir: dataDir)
+      let afterInstall = try String(contentsOf: dshPatchURL, encoding: .utf8)
+      XCTAssertFalse(afterInstall.contains("[]"), "[\(label)] [] should be removed before inserting block")
+      XCTAssertFalse(afterInstall.contains("[ ]"), "[\(label)] [ ] should be removed before inserting block")
+      XCTAssertTrue(afterInstall.contains("- insert:"), "[\(label)] expected - insert block")
+      if expectComment {
+        XCTAssertTrue(afterInstall.contains("# User overrides"), "[\(label)] comment should be preserved")
+      }
+      _ = try ClientIntegration.installPlugin(
+        target: "dsh", uninstall: true, homeDir: fakeHome, executablePath: "/tmp/TestGeminiWorker",
+        dataDir: dataDir)
+      let afterUninstall = try String(contentsOf: dshPatchURL, encoding: .utf8)
+      XCTAssertTrue(
+        afterUninstall.hasSuffix("[]\n"),
+        "[\(label)] uninstall must emit valid top-level YAML empty array, got: \(afterUninstall)")
+      if expectComment {
+        XCTAssertTrue(afterUninstall.contains("# User overrides"), "[\(label)] comment should survive uninstall")
+      }
+    }
 
     // 5. --target all installs & uninstalls all 4 targets cleanly.
     let allHome = dir.appendingPathComponent("home-all", isDirectory: true)
     try fm.createDirectory(at: allHome, withIntermediateDirectories: true)
     let allIn = try ClientIntegration.installPlugin(
-      target: "all", uninstall: false, homeDir: allHome, executablePath: "/tmp/TestGeminiWorker")
+      target: "all", uninstall: false, homeDir: allHome, executablePath: "/tmp/TestGeminiWorker",
+      dataDir: dataDir)
     XCTAssertEqual((allIn["antigravity"] as? [String: Any])?["installed"] as? Bool, true)
     XCTAssertEqual((allIn["claude"] as? [String: Any])?["installed"] as? Bool, true)
     XCTAssertEqual((allIn["codex"] as? [String: Any])?["installed"] as? Bool, true)
     XCTAssertEqual((allIn["dsh"] as? [String: Any])?["installed"] as? Bool, true)
     let allOut = try ClientIntegration.installPlugin(
-      target: "all", uninstall: true, homeDir: allHome, executablePath: "/tmp/TestGeminiWorker")
+      target: "all", uninstall: true, homeDir: allHome, executablePath: "/tmp/TestGeminiWorker",
+      dataDir: dataDir)
     XCTAssertEqual((allOut["antigravity"] as? [String: Any])?["uninstalled"] as? Bool, true)
     XCTAssertEqual((allOut["claude"] as? [String: Any])?["uninstalled"] as? Bool, true)
     XCTAssertEqual((allOut["codex"] as? [String: Any])?["uninstalled"] as? Bool, true)
     XCTAssertEqual((allOut["dsh"] as? [String: Any])?["uninstalled"] as? Bool, true)
+    // Fresh DSH cordis.patch.yml after uninstall must remain valid YAML `[]\n`.
+    let freshUninstalledPatch = try String(
+      contentsOf: allHome.appendingPathComponent(".dsh/cordis.patch.yml"), encoding: .utf8)
+    XCTAssertEqual(freshUninstalledPatch, "[]\n")
   }
 
   // MARK: - Opt-In Hardened Remote HTTP MCP Server

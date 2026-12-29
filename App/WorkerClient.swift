@@ -2753,7 +2753,9 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
       }
       i += 1
     }
-    try printResult(try ClientIntegration.installPlugin(target: target, uninstall: uninstall))
+    try printResult(
+      try ClientIntegration.installPlugin(
+        target: target, uninstall: uninstall, dataDir: client.dataDir))
     return 0
   case "relay-hook":
     var harnessOverride: RelayHarness? = nil

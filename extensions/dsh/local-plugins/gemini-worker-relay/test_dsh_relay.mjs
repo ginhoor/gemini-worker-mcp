@@ -69,6 +69,26 @@ test('buildRelayRuntimeContext is O(1) silent when inactive or inside a subagent
       options: { subagentDepth: 1 },
     };
     assert.equal(buildRelayRuntimeContext({ agent: runtimeSubAgent }, { dataDir: dir }), '');
+
+    const originSubAgent = {
+      id: 'child-3',
+      session: { id: 'sess-dsh-1', header: { origin: 'subagent' } },
+    };
+    assert.equal(buildRelayRuntimeContext({ agent: originSubAgent }, { dataDir: dir }), '');
+
+    const parentSessionSubAgent = {
+      id: 'child-4',
+      session: { id: 'sess-dsh-1', header: { parentSession: 'root-sess' } },
+    };
+    assert.equal(buildRelayRuntimeContext({ agent: parentSessionSubAgent }, { dataDir: dir }), '');
+
+    // Defensive fail-open: throwing getter on agent must return '' without crashing turn assembly.
+    const throwingCtx = {
+      get agent() {
+        throw new Error('corrupt agent');
+      },
+    };
+    assert.equal(buildRelayRuntimeContext(throwingCtx, { dataDir: dir }), '');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -76,6 +96,12 @@ test('buildRelayRuntimeContext is O(1) silent when inactive or inside a subagent
 
 test('parseRelayCommandArgs handles task, chat, thinking, status, off, and validation errors', () => {
   assert.deepEqual(parseRelayCommandArgs(''), { action: 'set', mode: 'task' });
+  assert.deepEqual(parseRelayCommandArgs('chat high'), {
+    action: 'set',
+    mode: 'chat',
+    model: undefined,
+    thinking: 'high',
+  });
   assert.deepEqual(parseRelayCommandArgs('chat carbon high'), {
     action: 'set',
     mode: 'chat',
@@ -132,11 +158,22 @@ test('Cordis plugin apply wires systemPrompt.context (interpolate: false) and sl
 
   const cmdNames = registeredCommands.map((c) => c.name).sort();
   assert.deepEqual(cmdNames, ['gemini-worker-off', 'gemini-worker-relay']);
+  // Enforce real @deepseek-ai/dsh-commands normalizeDefinition contract:
+  // when `input` is present, `input.hint.trim()` MUST be non-empty.
+  for (const def of registeredCommands) {
+    if (def.input !== undefined) {
+      assert.equal(typeof def.input.hint, 'string');
+      assert.ok(def.input.hint.trim().length > 0, `command "${def.name}" input.hint must not be empty`);
+    }
+  }
+  const offDef = registeredCommands.find((c) => c.name === 'gemini-worker-off');
+  assert.equal(offDef.input, undefined);
 
-  // Verify command executors construct safe argv calls without shell interpolation.
+  // Verify command executors construct safe argv calls without shell interpolation
+  // and forward custom `dataDir` via `GEMINI_WORKER_DATA_DIR`.
   const calls = [];
-  const mockRunner = async (exe, args) => {
-    calls.push({ exe, args });
+  const mockRunner = async (exe, args, _signal, extraEnv) => {
+    calls.push({ exe, args, extraEnv });
     return JSON.stringify({
       session_key: 'sess-cmd',
       relay_enabled: args[1] === 'set',
@@ -149,6 +186,7 @@ test('Cordis plugin apply wires systemPrompt.context (interpolate: false) and sl
   const invocation = { agent: { session: { id: 'Sess-Cmd' } }, rawInput: 'chat hydrogen low' };
   const onRes = await executeRelayCommand(invocation.rawInput, invocation, {
     executablePath: '/mock/GeminiWorker',
+    dataDir: '/tmp/custom-gw-data',
     runWorker: mockRunner,
   });
   assert.equal(onRes.kind, 'success');
@@ -156,10 +194,12 @@ test('Cordis plugin apply wires systemPrompt.context (interpolate: false) and sl
   assert.deepEqual(calls[0], {
     exe: '/mock/GeminiWorker',
     args: ['relay-state', 'set', '--session', 'sess-cmd', '--enabled', 'true', '--mode', 'chat', '--model', 'hydrogen', '--thinking', 'low'],
+    extraEnv: { GEMINI_WORKER_DATA_DIR: '/tmp/custom-gw-data' },
   });
 
   const offRes = await executeRelayOffCommand(invocation, {
     executablePath: '/mock/GeminiWorker',
+    dataDir: '/tmp/custom-gw-data',
     runWorker: mockRunner,
   });
   assert.equal(offRes.kind, 'success');
@@ -167,5 +207,6 @@ test('Cordis plugin apply wires systemPrompt.context (interpolate: false) and sl
   assert.deepEqual(calls[1], {
     exe: '/mock/GeminiWorker',
     args: ['relay-state', 'off', '--session', 'sess-cmd'],
+    extraEnv: { GEMINI_WORKER_DATA_DIR: '/tmp/custom-gw-data' },
   });
 });

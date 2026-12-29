@@ -47,9 +47,19 @@ export function resolveSessionKeyFromAgent(agent) {
 }
 
 export function isSubagent(agent) {
-  const headerDepth = Number(agent?.session?.header?.delegationDepth ?? 0);
-  const optionDepth = Number(agent?.options?.subagentDepth ?? 0);
-  return Math.max(Number.isFinite(headerDepth) ? headerDepth : 0, Number.isFinite(optionDepth) ? optionDepth : 0) > 0;
+  if (!agent || typeof agent !== 'object') return false;
+  const header = agent.session?.header;
+  if (header?.origin === 'subagent' || Boolean(header?.parentSession)) {
+    return true;
+  }
+  const headerDepth = Number(header?.delegationDepth ?? 0);
+  const optionDepth = Number(agent.options?.subagentDepth ?? 0);
+  return (
+    Math.max(
+      Number.isFinite(headerDepth) ? headerDepth : 0,
+      Number.isFinite(optionDepth) ? optionDepth : 0,
+    ) > 0
+  );
 }
 
 /** O(1) synchronous read of `<dataDir>/relays/<sessionKey>.json`. Always fails open (`null`). */
@@ -89,21 +99,26 @@ export function formatActiveRelayDirective(binding, executablePath = DEFAULT_EXE
 
 /**
  * Dynamic `systemPrompt.context` callback for DSH.
- * Returns empty string (`""`) for subagents or inactive sessions so normal turns incur zero overhead.
+ * Returns empty string (`""`) for subagents, inactive sessions, or any runtime error so normal turns never fail.
  */
 export function buildRelayRuntimeContext(assemblyCtx, options = {}) {
-  const agent = assemblyCtx?.agent;
-  if (!agent || isSubagent(agent)) return '';
-  const sessionKey = resolveSessionKeyFromAgent(agent);
-  const dataDir = resolveDataDir(options);
-  const binding = loadRelayBinding(sessionKey, dataDir);
-  if (!binding || binding.relay_enabled !== true) return '';
-  return formatActiveRelayDirective(binding, resolveExecutablePath(options));
+  try {
+    const agent = assemblyCtx?.agent;
+    if (!agent || isSubagent(agent)) return '';
+    const sessionKey = resolveSessionKeyFromAgent(agent);
+    const dataDir = resolveDataDir(options);
+    const binding = loadRelayBinding(sessionKey, dataDir);
+    if (!binding || binding.relay_enabled !== true) return '';
+    return formatActiveRelayDirective(binding, resolveExecutablePath(options));
+  } catch {
+    return '';
+  }
 }
 
 /**
  * Parse `/gemini-worker-relay` input arguments:
- * - `` or `status` -> `{ action: 'status' }`
+ * - `` -> `{ action: 'set', mode: 'task' }`
+ * - `status` / `get` -> `{ action: 'status' }`
  * - `off` / `disable` -> `{ action: 'off' }`
  * - `[chat|task] [model] [thinking]` -> `{ action: 'set', mode, model?, thinking? }`
  */
@@ -144,12 +159,10 @@ export function parseRelayCommandArgs(rawInput) {
         return { action: 'error', message: `Invalid thinking level "${val}". Choose low, medium, or high.` };
       }
       thinking = val;
-    } else if (VALID_THINKING.has(lower) && mode === 'chat' && model !== undefined && thinking === undefined) {
+    } else if (VALID_THINKING.has(lower) && mode === 'chat' && thinking === undefined) {
       thinking = lower;
     } else if (model === undefined) {
       model = tok;
-    } else if (thinking === undefined && VALID_THINKING.has(lower)) {
-      thinking = lower;
     } else {
       return {
         action: 'error',
@@ -163,12 +176,16 @@ export function parseRelayCommandArgs(rawInput) {
   return { action: 'set', mode, model, thinking };
 }
 
-async function defaultRunWorker(executablePath, args, signal) {
-  const { stdout } = await execFileAsync(executablePath, args, {
+async function defaultRunWorker(executablePath, args, signal, extraEnv) {
+  const execOpts = {
     encoding: 'utf8',
     timeout: 10000,
     signal,
-  });
+  };
+  if (extraEnv && Object.keys(extraEnv).length > 0) {
+    execOpts.env = { ...process.env, ...extraEnv };
+  }
+  const { stdout } = await execFileAsync(executablePath, args, execOpts);
   return stdout;
 }
 
@@ -226,8 +243,11 @@ export async function executeRelayCommand(rawInput, invocation, options = {}) {
     heading = 'Gemini Worker Relay enabled';
   }
 
+  const explicitDataDir = typeof options.dataDir === 'string' ? options.dataDir.trim() : '';
+  const extraEnv = explicitDataDir ? { GEMINI_WORKER_DATA_DIR: explicitDataDir } : undefined;
+
   try {
-    const stdout = await runner(exe, args, invocation?.signal);
+    const stdout = await runner(exe, args, invocation?.signal, extraEnv);
     const state = JSON.parse(stdout);
     return { kind: 'success', text: formatStateSummary(state, heading) };
   } catch (err) {
