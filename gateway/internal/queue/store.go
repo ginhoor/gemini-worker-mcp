@@ -1,0 +1,1071 @@
+package queue
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+	_ "modernc.org/sqlite"
+)
+
+const (
+	QueueChangedNotificationName = "io.github.ginhoor.gemini-worker.queue-changed"
+	MaxPromptChars               = 24000
+	DefaultMaxRunning            = 5
+	MaxRunningLowerBound         = 1
+	MaxRunningUpperBound         = 15
+)
+
+var (
+	ErrJobNotFound           = errors.New("job_not_found")
+	ErrIdempotencyConflict   = errors.New("idempotency_key_conflict")
+	ErrParentNotReady        = errors.New("parent_job_not_ready")
+	ErrConversationBranched  = errors.New("conversation_already_branched")
+	ErrConcurrencyLimit      = errors.New("max_concurrent_jobs_exceeded")
+	ErrDailyJobQuota         = errors.New("daily_job_quota_exceeded")
+	ErrDailyMediaQuota       = errors.New("daily_media_quota_exceeded")
+	ErrJobNotCancellable     = errors.New("job_not_cancellable")
+	ErrContextLengthExceeded = errors.New("context_length_exceeded")
+)
+
+// UTCDayBounds describes the current UTC calendar day boundaries for daily quota enforcement.
+type UTCDayBounds struct {
+	DateString          string
+	StartTS             float64
+	SecondsUntilNextDay int
+}
+
+// ComputeUTCDayBounds returns the UTC day string, Unix start timestamp, and seconds remaining until next UTC midnight.
+func ComputeUTCDayBounds(now time.Time) UTCDayBounds {
+	u := now.UTC()
+	start := time.Date(u.Year(), u.Month(), u.Day(), 0, 0, 0, 0, time.UTC)
+	next := start.Add(24 * time.Hour)
+	rem := int(math.Ceil(next.Sub(u).Seconds()))
+	if rem < 1 {
+		rem = 1
+	}
+	return UTCDayBounds{
+		DateString:          start.Format("2006-01-02"),
+		StartTS:             float64(start.Unix()),
+		SecondsUntilNextDay: rem,
+	}
+}
+
+// NewJobID returns a 32-char lowercase hex job identifier matching Swift UUID().uuidString without dashes.
+func NewJobID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate job_id: %w", err)
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// Notifier posts cross-process queue-changed notifications (Darwin notify_post via notifyutil).
+type Notifier interface {
+	NotifyQueueChanged()
+}
+
+type darwinNotifier struct {
+	ch     chan struct{}
+	stopCh chan struct{}
+	once   sync.Once
+	bin    string
+}
+
+func newDarwinNotifier() *darwinNotifier {
+	bin, _ := exec.LookPath("notifyutil")
+	if bin == "" {
+		if _, err := os.Stat("/usr/bin/notifyutil"); err == nil {
+			bin = "/usr/bin/notifyutil"
+		}
+	}
+	n := &darwinNotifier{
+		ch:     make(chan struct{}, 1),
+		stopCh: make(chan struct{}),
+		bin:    bin,
+	}
+	if bin != "" {
+		go n.loop()
+	}
+	return n
+}
+
+func (n *darwinNotifier) NotifyQueueChanged() {
+	if n == nil || n.bin == "" {
+		return
+	}
+	select {
+	case n.ch <- struct{}{}:
+	default:
+	}
+}
+
+func (n *darwinNotifier) Close() {
+	if n == nil {
+		return
+	}
+	n.once.Do(func() {
+		close(n.stopCh)
+	})
+}
+
+func (n *darwinNotifier) loop() {
+	for {
+		select {
+		case <-n.stopCh:
+			return
+		case <-n.ch:
+			ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+			cmd := exec.CommandContext(ctx, n.bin, "-p", QueueChangedNotificationName)
+			_ = cmd.Run()
+			cancel()
+		}
+	}
+}
+
+// Store provides dual-pool SQLite WAL access to queue.sqlite:
+//   - readDB is opened read-only (mode=ro, PRAGMA query_only=ON) so reads NEVER acquire SQLite write locks.
+//   - writeDB uses MaxOpenConns(1) with BEGIN IMMEDIATE + busy_timeout(8000) for short atomic writes.
+type Store struct {
+	dataDir  string
+	dbPath   string
+	readDB   *sql.DB
+	writeDB  *sql.DB
+	notifier Notifier
+	ownedNot *darwinNotifier
+
+	mu    sync.RWMutex
+	nowFn func() time.Time
+}
+
+// sqliteURI encodes a filesystem path into a valid SQLite file: URI (safely supporting spaces, #, ?, %).
+func sqliteURI(fsPath, query string) string {
+	esc := strings.NewReplacer(
+		"%", "%25",
+		"?", "%3F",
+		"#", "%23",
+	).Replace(fsPath)
+	if query == "" {
+		return "file:" + esc
+	}
+	return "file:" + esc + "?" + query
+}
+
+// Open initializes a WAL-mode Store on <dataDir>/queue.sqlite without causing steady-state write locks
+// when schema v2 is already present.
+func Open(dataDir string) (*Store, error) {
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create data dir: %w", err)
+	}
+	dbPath := filepath.Join(dataDir, "queue.sqlite")
+
+	// Open writer pool (no unconditional DDL pragmas in DSN so steady-state open never takes a write lock).
+	writeDSN := sqliteURI(dbPath, "_pragma=busy_timeout(8000)&_pragma=synchronous(NORMAL)")
+	writeDB, err := sql.Open("sqlite", writeDSN)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite writer: %w", err)
+	}
+	writeDB.SetMaxOpenConns(1)
+	writeDB.SetMaxIdleConns(1)
+	writeDB.SetConnMaxLifetime(0)
+
+	if err := ensureSchemaV2(context.Background(), writeDB); err != nil {
+		_ = writeDB.Close()
+		return nil, err
+	}
+
+	// Open strictly read-only pool AFTER ensuring DB exists and is schema v2.
+	readDSN := sqliteURI(dbPath, "mode=ro&_pragma=busy_timeout(8000)&_pragma=query_only(ON)")
+	readDB, err := sql.Open("sqlite", readDSN)
+	if err != nil {
+		_ = writeDB.Close()
+		return nil, fmt.Errorf("open sqlite reader: %w", err)
+	}
+	readDB.SetMaxOpenConns(8)
+	readDB.SetMaxIdleConns(4)
+	readDB.SetConnMaxLifetime(0)
+
+	if err := readDB.Ping(); err != nil {
+		_ = readDB.Close()
+		_ = writeDB.Close()
+		return nil, fmt.Errorf("ping sqlite reader: %w", err)
+	}
+
+	dn := newDarwinNotifier()
+	return &Store{
+		dataDir:  dataDir,
+		dbPath:   dbPath,
+		readDB:   readDB,
+		writeDB:  writeDB,
+		notifier: dn,
+		ownedNot: dn,
+		nowFn:    time.Now,
+	}, nil
+}
+
+// Close closes both SQLite pools and background notifier goroutine.
+func (s *Store) Close() error {
+	if s.ownedNot != nil {
+		s.ownedNot.Close()
+	}
+	var firstErr error
+	if s.readDB != nil {
+		if err := s.readDB.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if s.writeDB != nil {
+		if err := s.writeDB.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// SetNotifier replaces the cross-process notifier (e.g., no-op mock in unit tests).
+func (s *Store) SetNotifier(n Notifier) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.notifier = n
+}
+
+// SetClock overrides the wall clock (used for deterministic UTC quota rollover tests).
+func (s *Store) SetClock(fn func() time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if fn == nil {
+		s.nowFn = time.Now
+		return
+	}
+	s.nowFn = fn
+}
+
+func (s *Store) now() time.Time {
+	s.mu.RLock()
+	fn := s.nowFn
+	s.mu.RUnlock()
+	return fn()
+}
+
+func (s *Store) notify() {
+	s.mu.RLock()
+	n := s.notifier
+	s.mu.RUnlock()
+	if n != nil {
+		n.NotifyQueueChanged()
+	}
+}
+
+func (s *Store) DataDir() string {
+	return s.dataDir
+}
+
+func ensureSchemaV2(ctx context.Context, db *sql.DB) error {
+	// Fast steady-state check: pure read queries -> ZERO DDL, ZERO UPDATE, ZERO user_version write when v2 is already live.
+	var userVersion int
+	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&userVersion); err != nil {
+		return fmt.Errorf("read PRAGMA user_version: %w", err)
+	}
+	cols, err := tableColumns(ctx, db, "jobs")
+	if err != nil {
+		return fmt.Errorf("inspect jobs table_info: %w", err)
+	}
+	needsMigration := userVersion < 2 || !cols["owner_key_id"]
+	if !needsMigration {
+		var mode string
+		if err := db.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode); err == nil {
+			if strings.ToLower(mode) != "wal" {
+				_, _ = db.ExecContext(ctx, "PRAGMA journal_mode=WAL")
+			}
+		}
+		return nil
+	}
+
+	var mode string
+	if err := db.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode); err != nil || strings.ToLower(mode) != "wal" {
+		if _, err := db.ExecContext(ctx, "PRAGMA journal_mode=WAL"); err != nil {
+			return fmt.Errorf("enable WAL mode: %w", err)
+		}
+	}
+
+	if _, err := db.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS jobs (
+			id TEXT PRIMARY KEY,
+			created REAL,
+			changed REAL,
+			state TEXT,
+			request TEXT,
+			conversation TEXT,
+			answer TEXT,
+			error TEXT,
+			parent TEXT UNIQUE,
+			restored INTEGER,
+			dedup TEXT UNIQUE,
+			image_manifest TEXT,
+			video_manifest TEXT,
+			actual_model TEXT,
+			incomplete INTEGER,
+			owner_key_id TEXT NOT NULL DEFAULT 'local'
+		)`); err != nil {
+		return fmt.Errorf("create jobs table: %w", err)
+	}
+
+	cols, err = tableColumns(ctx, db, "jobs")
+	if err != nil {
+		return err
+	}
+	alterCols := []struct {
+		name string
+		typ  string
+	}{
+		{"image_manifest", "TEXT"},
+		{"video_manifest", "TEXT"},
+		{"actual_model", "TEXT"},
+		{"incomplete", "INTEGER"},
+		{"owner_key_id", "TEXT NOT NULL DEFAULT 'local'"},
+	}
+	for _, c := range alterCols {
+		if !cols[c.name] {
+			if _, err := db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE jobs ADD COLUMN %s %s", c.name, c.typ)); err != nil {
+				checkCols, _ := tableColumns(ctx, db, "jobs")
+				if !checkCols[c.name] {
+					return fmt.Errorf("alter jobs add %s: %w", c.name, err)
+				}
+			}
+		}
+	}
+
+	_, _ = db.ExecContext(ctx, "UPDATE jobs SET owner_key_id='local' WHERE owner_key_id IS NULL OR owner_key_id=''")
+	for _, stmt := range []string{
+		"CREATE INDEX IF NOT EXISTS worker_state ON jobs(state)",
+		"CREATE INDEX IF NOT EXISTS worker_state_changed ON jobs(state, changed)",
+		"CREATE INDEX IF NOT EXISTS idx_jobs_owner_created ON jobs(owner_key_id, created DESC)",
+		"CREATE INDEX IF NOT EXISTS idx_jobs_conversation_owner ON jobs(conversation, owner_key_id)",
+		`CREATE TABLE IF NOT EXISTS recovery (
+			id TEXT PRIMARY KEY, requested REAL, error TEXT, allow_switch INTEGER
+		)`,
+		`CREATE TABLE IF NOT EXISTS maintenance (
+			id TEXT PRIMARY KEY, op TEXT, requested REAL, done REAL, result TEXT, error TEXT, payload TEXT
+		)`,
+	} {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("schema migration statement failed: %w", err)
+		}
+	}
+	_, _ = db.ExecContext(ctx, "ALTER TABLE recovery ADD COLUMN allow_switch INTEGER")
+	_, _ = db.ExecContext(ctx, "ALTER TABLE maintenance ADD COLUMN payload TEXT")
+	if _, err := db.ExecContext(ctx, "PRAGMA user_version = 2"); err != nil {
+		return fmt.Errorf("set user_version=2: %w", err)
+	}
+	return nil
+}
+
+func tableColumns(ctx context.Context, db *sql.DB, table string) (map[string]bool, error) {
+	rows, err := db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return nil, err
+		}
+		cols[name] = true
+	}
+	return cols, rows.Err()
+}
+
+// JournalMode returns the current SQLite journal_mode (read-only).
+func (s *Store) JournalMode(ctx context.Context) (string, error) {
+	var mode string
+	err := s.readDB.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode)
+	return strings.ToLower(mode), err
+}
+
+// UserVersion returns the current SQLite user_version (read-only).
+func (s *Store) UserVersion(ctx context.Context) (int, error) {
+	var v int
+	err := s.readDB.QueryRowContext(ctx, "PRAGMA user_version").Scan(&v)
+	return v, err
+}
+
+const jobSelectCols = `id, COALESCE(created, 0), COALESCE(changed, 0), COALESCE(state, ''), COALESCE(request, '{}'),
+	conversation, answer, image_manifest, video_manifest, error, parent, COALESCE(restored, 0),
+	dedup, actual_model, COALESCE(incomplete, 0), COALESCE(NULLIF(TRIM(owner_key_id), ''), 'local')`
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanJobRow(sc rowScanner) (JobRow, error) {
+	var row JobRow
+	var conv, ans, imgMan, vidMan, errStr, parent, dedup, actModel sql.NullString
+	var restored, incomplete int
+	if err := sc.Scan(
+		&row.ID,
+		&row.Created,
+		&row.Changed,
+		&row.State,
+		&row.Request,
+		&conv,
+		&ans,
+		&imgMan,
+		&vidMan,
+		&errStr,
+		&parent,
+		&restored,
+		&dedup,
+		&actModel,
+		&incomplete,
+		&row.OwnerKeyID,
+	); err != nil {
+		return JobRow{}, err
+	}
+	if conv.Valid {
+		v := conv.String
+		row.Conversation = &v
+	}
+	if ans.Valid {
+		v := ans.String
+		row.Answer = &v
+	}
+	if imgMan.Valid {
+		v := imgMan.String
+		row.ImageManifest = &v
+	}
+	if vidMan.Valid {
+		v := vidMan.String
+		row.VideoManifest = &v
+	}
+	if errStr.Valid {
+		v := errStr.String
+		row.Error = &v
+	}
+	if parent.Valid {
+		v := parent.String
+		row.Parent = &v
+	}
+	if dedup.Valid {
+		v := dedup.String
+		row.Dedup = &v
+	}
+	if actModel.Valid {
+		v := actModel.String
+		row.ActualModel = &v
+	}
+	row.Restored = restored != 0
+	row.Incomplete = incomplete != 0
+	return row, nil
+}
+
+// GetOwnedJob strictly fetches a job belonging to ownerKeyID via readDB (zero write lock).
+func (s *Store) GetOwnedJob(ctx context.Context, id, ownerKeyID string) (*JobRow, error) {
+	row, err := scanJobRow(s.readDB.QueryRowContext(
+		ctx,
+		"SELECT "+jobSelectCols+" FROM jobs WHERE id=? AND owner_key_id=?",
+		id, ownerKeyID,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &row, nil
+}
+
+// GetJobState returns the current state of any job ID (internal use only, e.g., staging cleanup GC).
+func (s *Store) GetJobState(ctx context.Context, id string) (state string, exists bool, err error) {
+	err = s.readDB.QueryRowContext(ctx, "SELECT COALESCE(state, '') FROM jobs WHERE id=?", id).Scan(&state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return state, true, nil
+}
+
+// ListOwnedJobs lists jobs owned by ownerKeyID ordered by newest first (read-only).
+func (s *Store) ListOwnedJobs(ctx context.Context, ownerKeyID, stateFilter string, limit int) ([]JobRow, error) {
+	if limit < 1 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if stateFilter != "" {
+		rows, err = s.readDB.QueryContext(
+			ctx,
+			"SELECT "+jobSelectCols+" FROM jobs WHERE owner_key_id=? AND state=? ORDER BY COALESCE(changed, created, 0) DESC, rowid DESC LIMIT ?",
+			ownerKeyID, stateFilter, limit,
+		)
+	} else {
+		rows, err = s.readDB.QueryContext(
+			ctx,
+			"SELECT "+jobSelectCols+" FROM jobs WHERE owner_key_id=? ORDER BY COALESCE(changed, created, 0) DESC, rowid DESC LIMIT ?",
+			ownerKeyID, limit,
+		)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]JobRow, 0, limit)
+	for rows.Next() {
+		r, err := scanJobRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// CountActiveOwnedJobs counts queued/starting/sending/running jobs for ownerKeyID (read-only).
+func (s *Store) CountActiveOwnedJobs(ctx context.Context, ownerKeyID string) (int, error) {
+	var c int
+	err := s.readDB.QueryRowContext(
+		ctx,
+		"SELECT COUNT(*) FROM jobs WHERE owner_key_id=? AND state IN ('queued','starting','sending','running')",
+		ownerKeyID,
+	).Scan(&c)
+	return c, err
+}
+
+// CountDailyOwnedJobs counts jobs created by ownerKeyID since UTC day start (read-only).
+func (s *Store) CountDailyOwnedJobs(ctx context.Context, ownerKeyID string, sinceUTCStart float64, mediaOnly bool) (int, error) {
+	return countDailyOwnedJobsQuery(ctx, s.readDB, ownerKeyID, sinceUTCStart, mediaOnly)
+}
+
+type querier interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func countDailyOwnedJobsQuery(ctx context.Context, q querier, ownerKeyID string, sinceUTCStart float64, mediaOnly bool) (int, error) {
+	if !mediaOnly {
+		var c int
+		err := q.QueryRowContext(
+			ctx,
+			"SELECT COUNT(*) FROM jobs WHERE owner_key_id=? AND created>=?",
+			ownerKeyID, sinceUTCStart,
+		).Scan(&c)
+		return c, err
+	}
+	rows, err := q.QueryContext(
+		ctx,
+		"SELECT request FROM jobs WHERE owner_key_id=? AND created>=?",
+		ownerKeyID, sinceUTCStart,
+	)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+
+	count := 0
+	for rows.Next() {
+		var reqText sql.NullString
+		if err := rows.Scan(&reqText); err != nil {
+			return 0, err
+		}
+		if reqText.Valid && isMediaRequestJSON(reqText.String) {
+			count++
+		}
+	}
+	return count, rows.Err()
+}
+
+func isMediaRequestJSON(raw string) bool {
+	var m struct {
+		ExpectImage bool `json:"expectImage"`
+		ExpectVideo bool `json:"expectVideo"`
+	}
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		return false
+	}
+	return m.ExpectImage || m.ExpectVideo
+}
+
+// QueuePositionForOwnedJob computes the caller's queued position and global queued depth (read-only).
+func (s *Store) QueuePositionForOwnedJob(ctx context.Context, id, ownerKeyID string) (forKey int, globalDepth int, err error) {
+	if err = s.readDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM jobs WHERE state='queued'").Scan(&globalDepth); err != nil {
+		return 0, 0, err
+	}
+	if err = s.readDB.QueryRowContext(
+		ctx,
+		"SELECT COUNT(*) FROM jobs WHERE owner_key_id=? AND state='queued' AND rowid <= COALESCE((SELECT rowid FROM jobs WHERE id=? AND owner_key_id=?), 0)",
+		ownerKeyID, id, ownerKeyID,
+	).Scan(&forKey); err != nil {
+		return 0, 0, err
+	}
+	if forKey < 1 {
+		forKey = 1
+	}
+	if globalDepth < 1 {
+		globalDepth = 1
+	}
+	return forKey, globalDepth, nil
+}
+
+// HealthCounts returns global active, global queued, and caller active counts (read-only).
+func (s *Store) HealthCounts(ctx context.Context, ownerKeyID string) (activeTotal, queuedTotal, myActive int, err error) {
+	if err = s.readDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM jobs WHERE state IN ('starting','sending','running')").Scan(&activeTotal); err != nil {
+		return
+	}
+	if err = s.readDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM jobs WHERE state='queued'").Scan(&queuedTotal); err != nil {
+		return
+	}
+	myActive, err = s.CountActiveOwnedJobs(ctx, ownerKeyID)
+	return
+}
+
+// LookupIdempotent performs a zero-write-lock fast-path check on readDB for an existing idempotent job.
+func (s *Store) LookupIdempotent(ctx context.Context, scopedDedup, ownerKeyID, expectedPayloadSHA256 string) (*JobRow, error) {
+	if scopedDedup == "" {
+		return nil, nil
+	}
+	row, err := scanJobRow(s.readDB.QueryRowContext(
+		ctx,
+		"SELECT "+jobSelectCols+" FROM jobs WHERE dedup=? AND owner_key_id=?",
+		scopedDedup, ownerKeyID,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	storedHash := ExtractStoredPayloadHash(row.Request)
+	if storedHash != expectedPayloadSHA256 {
+		return nil, ErrIdempotencyConflict
+	}
+	return &row, nil
+}
+
+// DecodeRequestMap decodes a job's request JSON into a map.
+func DecodeRequestMap(raw string) map[string]any {
+	var m map[string]any
+	if err := json.Unmarshal([]byte(raw), &m); err != nil || m == nil {
+		return map[string]any{}
+	}
+	return m
+}
+
+// ExtractStoredPayloadHash extracts gateway_payload_sha256 from a stored job request JSON.
+func ExtractStoredPayloadHash(raw string) string {
+	m := DecodeRequestMap(raw)
+	s, _ := m["gateway_payload_sha256"].(string)
+	return s
+}
+
+// EnqueueParams contains validated parameters for atomic tenant-scoped job insertion.
+type EnqueueParams struct {
+	JobID             string // Optional pre-generated 32-hex ID (required when staging attachments before insert).
+	OwnerKeyID        string
+	ScopedDedup       string
+	PayloadSHA256     string
+	ParentJobID       string
+	RequestPayload    map[string]any
+	IsMedia           bool
+	MaxConcurrentJobs int
+	DailyJobQuota     int
+	DailyMediaQuota   int
+}
+
+// EnqueueResult reports the enqueued or replayed job row.
+type EnqueueResult struct {
+	Row      JobRow
+	Replayed bool
+	UTCDay   UTCDayBounds
+}
+
+// EnqueueJob atomically enforces idempotency, parent ownership/single-branching, per-key concurrency,
+// daily job quota, and daily media quota inside a single BEGIN IMMEDIATE transaction.
+func (s *Store) EnqueueJob(ctx context.Context, params EnqueueParams) (EnqueueResult, error) {
+	now := s.now()
+	utc := ComputeUTCDayBounds(now)
+
+	// Fast read-only idempotency check (zero write lock on replay!).
+	if params.ScopedDedup != "" {
+		existing, err := s.LookupIdempotent(ctx, params.ScopedDedup, params.OwnerKeyID, params.PayloadSHA256)
+		if err != nil {
+			return EnqueueResult{UTCDay: utc}, err
+		}
+		if existing != nil {
+			return EnqueueResult{Row: *existing, Replayed: true, UTCDay: utc}, nil
+		}
+	}
+
+	conn, err := s.writeDB.Conn(ctx)
+	if err != nil {
+		return EnqueueResult{UTCDay: utc}, err
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return EnqueueResult{UTCDay: utc}, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
+
+	// Re-check idempotency inside write transaction to prevent concurrent race on same key.
+	if params.ScopedDedup != "" {
+		existing, err := scanJobRow(conn.QueryRowContext(
+			ctx,
+			"SELECT "+jobSelectCols+" FROM jobs WHERE dedup=? AND owner_key_id=?",
+			params.ScopedDedup, params.OwnerKeyID,
+		))
+		if err == nil {
+			if ExtractStoredPayloadHash(existing.Request) != params.PayloadSHA256 {
+				return EnqueueResult{UTCDay: utc}, ErrIdempotencyConflict
+			}
+			if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+				return EnqueueResult{UTCDay: utc}, err
+			}
+			committed = true
+			return EnqueueResult{Row: existing, Replayed: true, UTCDay: utc}, nil
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return EnqueueResult{UTCDay: utc}, err
+		}
+	}
+
+	finalReq := cloneMap(params.RequestPayload)
+	if params.ParentJobID != "" {
+		prior, err := scanJobRow(conn.QueryRowContext(
+			ctx,
+			"SELECT "+jobSelectCols+" FROM jobs WHERE id=? AND owner_key_id=?",
+			params.ParentJobID, params.OwnerKeyID,
+		))
+		if errors.Is(err, sql.ErrNoRows) {
+			return EnqueueResult{UTCDay: utc}, ErrJobNotFound
+		}
+		if err != nil {
+			return EnqueueResult{UTCDay: utc}, err
+		}
+		if prior.State != "done" || prior.Conversation == nil || strings.TrimSpace(*prior.Conversation) == "" || strings.HasPrefix(*prior.Conversation, "google-flow:") {
+			return EnqueueResult{UTCDay: utc}, ErrParentNotReady
+		}
+
+		var childID string
+		err = conn.QueryRowContext(ctx, "SELECT id FROM jobs WHERE parent=?", params.ParentJobID).Scan(&childID)
+		if err == nil {
+			return EnqueueResult{UTCDay: utc}, ErrConversationBranched
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return EnqueueResult{UTCDay: utc}, err
+		}
+
+		oldDict := DecodeRequestMap(prior.Request)
+		oldPrompt, _ := oldDict["prompt"].(string)
+		effectivePrompt, _ := finalReq["prompt"].(string)
+		if effectivePrompt == oldPrompt {
+			const marker = "\n\n[turn-followup]"
+			if len([]rune(effectivePrompt))+len([]rune(marker)) > MaxPromptChars {
+				return EnqueueResult{UTCDay: utc}, ErrContextLengthExceeded
+			}
+			effectivePrompt += marker
+		}
+
+		merged := cloneMap(oldDict)
+		for _, dropKey := range []string{
+			"imageOutputDirectory", "expectImage", "imageAspectRatio",
+			"videoOutputDirectory", "expectVideo", "videoDuration", "videoAspectRatio", "videoFormat",
+			"mediaRawPrompt", "mediaProvider", "flowAttempted", "flowFallbackReason",
+			"attachments", "project",
+		} {
+			delete(merged, dropKey)
+		}
+		merged["op"] = "submit"
+		merged["mode"] = "chat"
+		merged["folder"] = nil
+		merged["prompt"] = effectivePrompt
+		if t, ok := finalReq["timeout"]; ok {
+			merged["timeout"] = t
+		}
+		if atts, ok := finalReq["attachments"]; ok {
+			merged["attachments"] = atts
+		}
+		merged["conversation"] = *prior.Conversation
+		merged["previous"] = oldPrompt
+		if prevModel, ok := oldDict["gateway_requested_model"].(string); ok && prevModel != "" {
+			merged["gateway_requested_model"] = prevModel
+		} else if reqModel, ok := finalReq["gateway_requested_model"]; ok {
+			merged["gateway_requested_model"] = reqModel
+		}
+		merged["gateway_payload_sha256"] = params.PayloadSHA256
+		merged["gateway_kind"] = "ask"
+		finalReq = merged
+	}
+
+	// Enforce per-key active concurrency limit atomically.
+	if params.MaxConcurrentJobs > 0 {
+		var active int
+		if err := conn.QueryRowContext(
+			ctx,
+			"SELECT COUNT(*) FROM jobs WHERE owner_key_id=? AND state IN ('queued','starting','sending','running')",
+			params.OwnerKeyID,
+		).Scan(&active); err != nil {
+			return EnqueueResult{UTCDay: utc}, err
+		}
+		if active >= params.MaxConcurrentJobs {
+			return EnqueueResult{UTCDay: utc}, ErrConcurrencyLimit
+		}
+	}
+
+	// Enforce per-key daily total job quota atomically.
+	if params.DailyJobQuota > 0 {
+		usedToday, err := countDailyOwnedJobsQuery(ctx, conn, params.OwnerKeyID, utc.StartTS, false)
+		if err != nil {
+			return EnqueueResult{UTCDay: utc}, err
+		}
+		if usedToday >= params.DailyJobQuota {
+			return EnqueueResult{UTCDay: utc}, ErrDailyJobQuota
+		}
+	}
+
+	// Enforce per-key daily media generation quota atomically (explicit 0 blocks all media generation).
+	if params.IsMedia {
+		if params.DailyMediaQuota <= 0 {
+			return EnqueueResult{UTCDay: utc}, ErrDailyMediaQuota
+		}
+		mediaUsedToday, err := countDailyOwnedJobsQuery(ctx, conn, params.OwnerKeyID, utc.StartTS, true)
+		if err != nil {
+			return EnqueueResult{UTCDay: utc}, err
+		}
+		if mediaUsedToday >= params.DailyMediaQuota {
+			return EnqueueResult{UTCDay: utc}, ErrDailyMediaQuota
+		}
+	}
+
+	jobID := params.JobID
+	if jobID == "" {
+		jobID, err = NewJobID()
+		if err != nil {
+			return EnqueueResult{UTCDay: utc}, err
+		}
+	}
+
+	reqBytes, err := json.Marshal(finalReq)
+	if err != nil {
+		return EnqueueResult{UTCDay: utc}, fmt.Errorf("marshal job request: %w", err)
+	}
+	nowTS := float64(now.UnixNano()) / 1e9
+
+	var parentVal any
+	if params.ParentJobID != "" {
+		parentVal = params.ParentJobID
+	}
+	var dedupVal any
+	if params.ScopedDedup != "" {
+		dedupVal = params.ScopedDedup
+	}
+
+	if _, err := conn.ExecContext(
+		ctx,
+		"INSERT INTO jobs(id,created,changed,state,request,parent,dedup,owner_key_id) VALUES(?,?,?,'queued',?,?,?,?)",
+		jobID, nowTS, nowTS, string(reqBytes), parentVal, dedupVal, params.OwnerKeyID,
+	); err != nil {
+		return EnqueueResult{UTCDay: utc}, err
+	}
+
+	createdRow, err := scanJobRow(conn.QueryRowContext(ctx, "SELECT "+jobSelectCols+" FROM jobs WHERE id=?", jobID))
+	if err != nil {
+		return EnqueueResult{UTCDay: utc}, err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return EnqueueResult{UTCDay: utc}, err
+	}
+	committed = true
+	s.notify()
+	return EnqueueResult{Row: createdRow, Replayed: false, UTCDay: utc}, nil
+}
+
+// CancelOwnedJob cancels an owned queued job directly or writes <job_id>.cancel for an in-flight job.
+func (s *Store) CancelOwnedJob(ctx context.Context, jobID, ownerKeyID string) (row JobRow, signaledRunner bool, err error) {
+	conn, err := s.writeDB.Conn(ctx)
+	if err != nil {
+		return JobRow{}, false, err
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return JobRow{}, false, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
+
+	cur, err := scanJobRow(conn.QueryRowContext(
+		ctx,
+		"SELECT "+jobSelectCols+" FROM jobs WHERE id=? AND owner_key_id=?",
+		jobID, ownerKeyID,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return JobRow{}, false, ErrJobNotFound
+	}
+	if err != nil {
+		return JobRow{}, false, err
+	}
+
+	if cur.State == "done" || cur.State == "error" || cur.State == "unconfirmed" {
+		return cur, false, ErrJobNotCancellable
+	}
+
+	if cur.State == "queued" {
+		nowTS := float64(s.now().UnixNano()) / 1e9
+		if _, err := conn.ExecContext(
+			ctx,
+			"UPDATE jobs SET state='canceled', changed=?, parent=NULL WHERE id=? AND owner_key_id=? AND state='queued'",
+			nowTS, jobID, ownerKeyID,
+		); err != nil {
+			return JobRow{}, false, err
+		}
+	} else if IsBusyState(cur.State) {
+		_ = writeCancelMarker(s.dataDir, jobID)
+		signaledRunner = true
+	}
+
+	updated, err := scanJobRow(conn.QueryRowContext(
+		ctx,
+		"SELECT "+jobSelectCols+" FROM jobs WHERE id=? AND owner_key_id=?",
+		jobID, ownerKeyID,
+	))
+	if err != nil {
+		return JobRow{}, false, err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return JobRow{}, false, err
+	}
+	committed = true
+	s.notify()
+	return updated, signaledRunner, nil
+}
+
+// CancelOnDisconnect cancels a queued job immediately (or signals .cancel for a running job) when
+// an exclusive caller disconnects. Never interrupts starting/sending mid-AX keystrokes.
+func (s *Store) CancelOnDisconnect(ctx context.Context, jobID, ownerKeyID string) (action string) {
+	// Read-only pre-check avoids touching writeDB when already terminal or mid-send.
+	cur, err := s.GetOwnedJob(ctx, jobID, ownerKeyID)
+	if err != nil || cur == nil {
+		return ""
+	}
+	if cur.State == "queued" {
+		nowTS := float64(s.now().UnixNano()) / 1e9
+		res, err := s.writeDB.ExecContext(
+			ctx,
+			"UPDATE jobs SET state='canceled', error='client_disconnected', changed=?, parent=NULL WHERE id=? AND owner_key_id=? AND state='queued'",
+			nowTS, jobID, ownerKeyID,
+		)
+		if err == nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				s.notify()
+				return "canceled_queued"
+			}
+		}
+		return ""
+	}
+	if cur.State == "running" {
+		_ = writeCancelMarker(s.dataDir, jobID)
+		s.notify()
+		return "cancel_requested_running"
+	}
+	return ""
+}
+
+// HasCancelMarker checks if <dataDir>/<job_id>.cancel exists.
+func (s *Store) HasCancelMarker(jobID string) bool {
+	_, err := os.Stat(filepath.Join(s.dataDir, jobID+".cancel"))
+	return err == nil
+}
+
+func writeCancelMarker(dataDir, jobID string) error {
+	p := filepath.Join(dataDir, jobID+".cancel")
+	return os.WriteFile(p, nil, 0o600)
+}
+
+// IsPaused reports whether <dataDir>/paused exists.
+func (s *Store) IsPaused() bool {
+	_, err := os.Stat(filepath.Join(s.dataDir, "paused"))
+	return err == nil
+}
+
+// RunnerSnapshot loads <dataDir>/ready.json if present.
+func (s *Store) RunnerSnapshot() map[string]any {
+	return ReadJSONFileMap(filepath.Join(s.dataDir, "ready.json"))
+}
+
+// IsRunnerOnline probes <dataDir>/runner.lock with a non-blocking flock without creating missing files.
+func (s *Store) IsRunnerOnline() bool {
+	lockPath := filepath.Join(s.dataDir, "runner.lock")
+	if _, err := os.Stat(lockPath); err != nil {
+		return false
+	}
+	fd, err := unix.Open(lockPath, unix.O_RDWR|unix.O_CLOEXEC, 0o600)
+	if err != nil {
+		return false
+	}
+	defer unix.Close(fd)
+	err = unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB)
+	if err == nil {
+		_ = unix.Flock(fd, unix.LOCK_UN)
+		return false
+	}
+	return errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)
+}
+
+// FinishJobForTest updates a job state/answer/manifests directly (exported only for integration tests).
+func (s *Store) UpdateJobForTest(ctx context.Context, id, state string, answer, errStr, actualModel, conversation, imageManifest, videoManifest *string, incomplete bool) error {
+	nowTS := float64(s.now().UnixNano()) / 1e9
+	inc := 0
+	if incomplete {
+		inc = 1
+	}
+	_, err := s.writeDB.ExecContext(
+		ctx,
+		`UPDATE jobs
+		 SET state=?, changed=?, answer=COALESCE(?, answer), error=?, actual_model=COALESCE(?, actual_model),
+		     conversation=COALESCE(?, conversation), image_manifest=COALESCE(?, image_manifest),
+		     video_manifest=COALESCE(?, video_manifest), incomplete=?
+		 WHERE id=?`,
+		state, nowTS, answer, errStr, actualModel, conversation, imageManifest, videoManifest, inc, id,
+	)
+	return err
+}
+
+func cloneMap(src map[string]any) map[string]any {
+	dst := make(map[string]any, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}

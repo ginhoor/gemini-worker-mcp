@@ -3668,6 +3668,8 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
       "port": Int(server.boundPort),
       "loopback_only": true,
       "trust_proxy": opts.trustProxy,
+      "deprecated": true,
+      "replacement": "gateway/ (gemini-worker-gateway)",
     ]
     fputs((try formatWorkerJSON(startupInfo, pretty: false)) + "\n", stderr)
     fflush(stderr)
