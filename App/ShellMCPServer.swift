@@ -81,7 +81,7 @@ final class ShellMCPServer {
       let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
       if trimmed.isEmpty { continue }
       guard let data = trimmed.data(using: .utf8),
-        let rawObj = try? JSONSerialization.jsonObject(with: data)
+        let rawObj = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
       else {
         writeJSON([
           "jsonrpc": "2.0",
@@ -405,11 +405,12 @@ final class ShellMCPServer {
       }
 
     case "read_files":
-      try validateAllowedKeys(args, allowed: ["paths", "start_line", "end_line"])
+      try validateAllowedKeys(args, allowed: ["paths", "start_line", "end_line", "line_char_offset"])
       return try ShellMCPFileTools.readFiles(
         paths: try reqStringArray(args, "paths"),
         startLine: try optInt(args, "start_line"),
         endLine: try optInt(args, "end_line"),
+        lineCharOffset: try optInt(args, "line_char_offset"),
         config: config,
         auditLogger: executor.auditLogger
       )
@@ -538,6 +539,10 @@ final class ShellMCPServer {
           "end_line": [
             "type": "integer",
             "description": "Optional 1-based inclusive end line.",
+          ],
+          "line_char_offset": [
+            "type": "integer",
+            "description": "Optional 0-based scalar offset within start_line to continue a mid-line truncated read.",
           ],
         ],
         "required": ["paths"],

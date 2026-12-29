@@ -144,6 +144,7 @@ enum ShellMCPFileTools {
     paths: [String],
     startLine: Int?,
     endLine: Int?,
+    lineCharOffset: Int? = nil,
     config: ShellMCPConfig,
     auditLogger: ShellAuditLogger? = nil
   ) throws -> [String: Any] {
@@ -169,6 +170,10 @@ enum ShellMCPFileTools {
       }
       if let s = startLine, let e = endLine, e < s {
         throw Problem("[INVALID_PARAM] end_line must be >= start_line.")
+      }
+      let initialCharOffset = lineCharOffset ?? 0
+      if initialCharOffset < 0 {
+        throw Problem("[INVALID_PARAM] line_char_offset must be >= 0.")
       }
 
       // Pin all parent directory descriptors upfront so any security violation fails closed atomically.
@@ -225,20 +230,40 @@ enum ShellMCPFileTools {
         var lastEmittedLine = firstLine - 1
         var truncatedFile = false
         var midLineTruncated = false
+        var nextLineCharOffset: Int? = nil
 
         if totalLines == 0 {
           outLines.append("(empty file)")
         } else if firstLine <= totalLines {
           for lineNum in firstLine...lastRequested {
-            let formatted = "\(lineNum): \(lines[lineNum - 1])"
+            let lineRaw = lines[lineNum - 1]
+            let lineOffset = (lineNum == firstLine) ? initialCharOffset : 0
+            let lineScalars = lineRaw.unicodeScalars
+            let effectiveContent: String
+            if lineOffset > 0 {
+              if lineOffset >= lineScalars.count {
+                effectiveContent = ""
+              } else {
+                let startIdx = lineScalars.index(lineScalars.startIndex, offsetBy: lineOffset)
+                effectiveContent = String(lineScalars[startIdx...])
+              }
+            } else {
+              effectiveContent = lineRaw
+            }
+            let prefixLabel =
+              lineOffset > 0 ? "\(lineNum) (offset \(lineOffset)): " : "\(lineNum): "
+            let formatted = prefixLabel + effectiveContent
             let lineBytes = formatted.utf8.count + (outLines.isEmpty ? 0 : 1)
             if usedBytes + lineBytes > fileBudget {
               if outLines.isEmpty {
-                let prefix = truncateUTF8Bytes(formatted, maxBytes: max(1, fileBudget - 3))
-                outLines.append(prefix + "...")
+                let contentBudget = max(1, fileBudget - prefixLabel.utf8.count - 3)
+                let slice = truncateUTF8Bytes(effectiveContent, maxBytes: contentBudget)
+                let emittedScalars = slice.unicodeScalars.count
+                outLines.append(prefixLabel + slice + "...")
                 usedBytes += outLines[0].utf8.count
                 lastEmittedLine = lineNum
                 midLineTruncated = true
+                nextLineCharOffset = lineOffset + emittedScalars
               }
               truncatedFile = true
               break
@@ -254,13 +279,9 @@ enum ShellMCPFileTools {
 
         var body = outLines.joined(separator: "\n")
         if truncatedFile {
-          if midLineTruncated {
-            let nextHint =
-              lastEmittedLine < totalLines
-              ? "; call read_files with start_line=\(lastEmittedLine + 1) for following lines"
-              : ""
+          if midLineTruncated, let nextOffset = nextLineCharOffset {
             body +=
-              "\n... [truncated mid-line at \(usedBytes) bytes; line \(lastEmittedLine) exceeds the \(fileBudget)-byte per-file budget\(nextHint)]"
+              "\n... [truncated mid-line at \(usedBytes) bytes; call read_files with start_line=\(lastEmittedLine) and line_char_offset=\(nextOffset) to continue this line]"
           } else {
             let nextLine = min(totalLines, max(firstLine, lastEmittedLine) + 1)
             body +=
@@ -271,7 +292,7 @@ enum ShellMCPFileTools {
         sections.append(
           "=== \(item.raw) (lines \(totalLines == 0 ? 0 : firstLine)-\(lastEmittedLine) of \(totalLines)) ===\n\(body)"
         )
-        fileSummaries.append([
+        var summary: [String: Any] = [
           "path": item.raw,
           "total_lines": totalLines,
           "start_line": totalLines == 0 ? 0 : firstLine,
@@ -279,7 +300,11 @@ enum ShellMCPFileTools {
           "truncated": truncatedFile,
           "mid_line_truncated": midLineTruncated,
           "bytes_returned": body.utf8.count,
-        ])
+        ]
+        if let nextLineCharOffset {
+          summary["next_line_char_offset"] = nextLineCharOffset
+        }
+        fileSummaries.append(summary)
       }
 
       let combined = sections.joined(separator: "\n\n")
@@ -596,36 +621,134 @@ enum ShellMCPFileTools {
     return glob
   }
 
-  /// Parses NUL-delimited `filename\0lineNum:content` output from `rg --null` or `git grep -z`,
-  /// verifies every matched path against `allowed_roots`, `lstat` non-symlink, and secret policy,
-  /// and redacts line content before truncation.
-  private static func authorizeAndFormatMatch(
-    rawLine: String,
-    nullDelimited: Bool,
-    searchRoot: String,
-    canonicalRoots: [String]
-  ) -> String? {
-    guard !rawLine.isEmpty else { return nil }
-    let relPathRaw: String
-    let rest: String
-    if nullDelimited {
-      guard let nulIdx = rawLine.firstIndex(of: "\0") else { return nil }
-      relPathRaw = String(rawLine[..<nulIdx])
-      rest = String(rawLine[rawLine.index(after: nulIdx)...])
-    } else {
-      guard let colon = rawLine.firstIndex(of: ":") else { return nil }
-      relPathRaw = String(rawLine[..<colon])
-      rest = String(rawLine[rawLine.index(after: colon)...])
-    }
+  private struct ParsedSearchRecord {
+    let rawFilename: String
+    let lineNumber: Int
+    let content: String
+  }
 
+  /// Parses raw byte output NUL-first so forged newlines inside filenames (e.g. `.aws/prefix\nApp/a.swift`)
+  /// can NEVER discard the protected prefix and spoof authorization.
+  /// - `gitDualNul == true`: `filename \0 lineNumber \0 content \n` (`git grep -n -E -z`)
+  /// - `gitDualNul == false`: `filename \0 lineNumber : content \n` (`rg --null -n`)
+  private static func parseSearchRecords(
+    data: Data,
+    gitDualNul: Bool
+  ) -> [ParsedSearchRecord] {
+    guard !data.isEmpty else { return [] }
+    let bytes = Array(data)
+    let total = bytes.count
+    var pos = 0
+    var records: [ParsedSearchRecord] = []
+
+    while pos < total {
+      // Find first NUL separating filename.
+      guard let firstNul = bytes[pos..<total].firstIndex(of: 0) else { break }
+      let nameSlice = bytes[pos..<firstNul]
+      // Find line-number terminator (`\0` for git grep -z, `:` for rg --null -n).
+      let lineNumStart = firstNul + 1
+      guard lineNumStart < total else { break }
+      let sepByte: UInt8 = gitDualNul ? 0 : 0x3A  // ':'
+      guard let lineNumEnd = bytes[lineNumStart..<total].firstIndex(of: sepByte) else { break }
+      let lineNumSlice = bytes[lineNumStart..<lineNumEnd]
+      let contentStart = lineNumEnd + 1
+      let lineEnd = bytes[contentStart..<total].firstIndex(of: 0x0A) ?? total
+      let contentSlice = bytes[contentStart..<lineEnd]
+      pos = lineEnd < total ? lineEnd + 1 : total
+
+      // Reject filenames containing CR/LF so line-oriented output cannot be forged.
+      if nameSlice.contains(0x0A) || nameSlice.contains(0x0D) {
+        continue
+      }
+      // Verify line number is strictly ASCII digits.
+      guard !lineNumSlice.isEmpty, lineNumSlice.allSatisfy({ (48...57).contains($0) }),
+        let lineNum = Int(String(decoding: lineNumSlice, as: UTF8.self)),
+        lineNum >= 1
+      else {
+        continue
+      }
+      let rawFilename = String(decoding: nameSlice, as: UTF8.self)
+      let content = String(decoding: contentSlice, as: UTF8.self)
+      records.append(ParsedSearchRecord(rawFilename: rawFilename, lineNumber: lineNum, content: content))
+    }
+    return records
+  }
+
+  private static let pemBeginRegex = try! NSRegularExpression(
+    pattern: #"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"#
+  )
+  private static let pemEndRegex = try! NSRegularExpression(
+    pattern: #"-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"#
+  )
+
+  /// Computes 1-based line ranges covered by multiline PEM private key blocks in `resolvedFull`.
+  private static func pemLineRanges(
+    for resolvedFull: String,
+    allowedRoots: [String],
+    cache: inout [String: [ClosedRange<Int>]]
+  ) -> [ClosedRange<Int>] {
+    if let cached = cache[resolvedFull] {
+      return cached
+    }
+    var ranges: [ClosedRange<Int>] = []
+    if let (parentFD, leafName, _) = try? ShellMCPPolicy.openVerifiedParentFDForFile(
+      resolvedFull, allowedRoots: allowedRoots)
+    {
+      let readTuple = try? openAndReadRegularFile(
+        parentFD: parentFD, leafName: leafName, maxBytes: maxFallbackFileBytes)
+      Darwin.close(parentFD)
+      if let (fileData, _, _, _) = readTuple {
+        let text = String(decoding: fileData, as: UTF8.self)
+        if text.contains("PRIVATE KEY-----") {
+          let fileLines = text.split(separator: "\n", omittingEmptySubsequences: false)
+          var blockStart: Int? = nil
+          for (idx, sub) in fileLines.enumerated() {
+            let lineNum = idx + 1
+            let s = String(sub)
+            let range = NSRange(s.startIndex..<s.endIndex, in: s)
+            if blockStart == nil {
+              if pemBeginRegex.firstMatch(in: s, options: [], range: range) != nil {
+                blockStart = lineNum
+                if pemEndRegex.firstMatch(in: s, options: [], range: range) != nil {
+                  ranges.append(lineNum...lineNum)
+                  blockStart = nil
+                }
+              }
+            } else if pemEndRegex.firstMatch(in: s, options: [], range: range) != nil {
+              ranges.append(blockStart!...lineNum)
+              blockStart = nil
+            }
+          }
+          if let openStart = blockStart {
+            ranges.append(openStart...max(openStart, fileLines.count))
+          }
+        }
+      }
+    }
+    cache[resolvedFull] = ranges
+    return ranges
+  }
+
+  /// Verifies matched path against `allowed_roots`, `lstat` non-symlink, and secret policy,
+  /// then redacts both single-line secrets and multiline PEM private-key bodies before truncation.
+  private static func authorizeAndFormatMatch(
+    record: ParsedSearchRecord,
+    searchRoot: String,
+    canonicalRoots: [String],
+    allowedRoots: [String],
+    pemCache: inout [String: [ClosedRange<Int>]]
+  ) -> String? {
     let cleanedRel =
-      relPathRaw.hasPrefix("./") ? String(relPathRaw.dropFirst(2)) : relPathRaw
+      record.rawFilename.hasPrefix("./")
+      ? String(record.rawFilename.dropFirst(2))
+      : record.rawFilename
     guard !cleanedRel.isEmpty,
       !cleanedRel.hasPrefix("/"),
       !cleanedRel.split(separator: "/").contains("..")
     else { return nil }
 
-    let fullPath = URL(fileURLWithPath: searchRoot).appendingPathComponent(cleanedRel).standardizedFileURL.path
+    let fullPath = URL(fileURLWithPath: searchRoot)
+      .appendingPathComponent(cleanedRel).standardizedFileURL.path
     if ShellMCPPolicy.isProtectedSecretPath(cleanedRel)
       || ShellMCPPolicy.isProtectedSecretPath(fullPath)
     {
@@ -639,15 +762,21 @@ enum ShellMCPFileTools {
       return nil
     }
 
-    let resolvedFull = URL(fileURLWithPath: fullPath).resolvingSymlinksInPath().path
-    guard canonicalRoots.contains(where: { ShellMCPPolicy.isStrictSubpath(resolvedFull, of: $0) }),
+    guard let resolvedFull = ShellMCPPolicy.posixRealpath(fullPath),
+      canonicalRoots.contains(where: { ShellMCPPolicy.isStrictSubpath(resolvedFull, of: $0) }),
       !ShellMCPPolicy.isProtectedSecretPath(resolvedFull)
     else {
       return nil
     }
 
-    let redactedRest = SecretRedactor.redactForLogs(rest)
-    return formatMatchLine("\(cleanedRel):\(redactedRest)")
+    let pemRanges = pemLineRanges(for: resolvedFull, allowedRoots: allowedRoots, cache: &pemCache)
+    let redactedContent: String
+    if pemRanges.contains(where: { $0.contains(record.lineNumber) }) {
+      redactedContent = "[REDACTED:private_key]"
+    } else {
+      redactedContent = SecretRedactor.redactForLogs(record.content)
+    }
+    return formatMatchLine("\(cleanedRel):\(record.lineNumber):\(redactedContent)")
   }
 
   static func rgSearch(
@@ -696,15 +825,18 @@ enum ShellMCPFileTools {
       var timedOut = false
       var cancelled = false
 
-      func collectFromLines(_ rawLines: [String], nullDelimited: Bool) {
-        for raw in rawLines {
-          if raw.isEmpty { continue }
+      var pemCache: [String: [ClosedRange<Int>]] = [:]
+
+      func collectFromData(_ rawData: Data, gitDualNul: Bool) {
+        let records = parseSearchRecords(data: rawData, gitDualNul: gitDualNul)
+        for record in records {
           guard
             let formatted = authorizeAndFormatMatch(
-              rawLine: raw,
-              nullDelimited: nullDelimited,
+              record: record,
               searchRoot: resolvedCwd,
-              canonicalRoots: canonicalRoots
+              canonicalRoots: canonicalRoots,
+              allowedRoots: config.allowedRoots,
+              pemCache: &pemCache
             )
           else {
             continue
@@ -765,8 +897,7 @@ enum ShellMCPFileTools {
             // Never echo raw merged stdout/stderr lines on exit code 2 (may contain secret matches).
             throw Problem("[SEARCH_FAILED] rg reported a search or pattern error (exit 2).")
           } else {
-            let decoded = String(decoding: res.data, as: UTF8.self)
-            collectFromLines(decoded.split(separator: "\n").map(String.init), nullDelimited: true)
+            collectFromData(res.data, gitDualNul: false)
             if res.captureCapped { truncated = true }
           }
         }
@@ -777,9 +908,9 @@ enum ShellMCPFileTools {
           "/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git",
         ]) {
           let gitEnv = ShellMCPPolicy.stripGitEnvOverrides(from: baseEnv)
+          // Omit `-C` so Git relies strictly on the pinned cwdFD passed via fchdir.
           var args = [
             "-c", "core.fsmonitor=false",
-            "-C", resolvedCwd,
             "grep", "-n", "-E", "-z", "--no-color", "--", pattern,
           ]
           if let safeGlob {
@@ -788,7 +919,7 @@ enum ShellMCPFileTools {
           let res = ProcessGroupLauncher.runSync(
             executable: gitPath,
             arguments: args,
-            cwd: resolvedCwd,
+            cwd: nil,
             cwdFD: cwdFD,
             environment: gitEnv,
             timeout: searchTimeoutSeconds,
@@ -803,8 +934,7 @@ enum ShellMCPFileTools {
             cancelled = res.cancelled
             backendUsed = "git_grep"
             handled = true
-            let decoded = String(decoding: res.data, as: UTF8.self)
-            collectFromLines(decoded.split(separator: "\n").map(String.init), nullDelimited: true)
+            collectFromData(res.data, gitDualNul: true)
             if res.captureCapped { truncated = true }
           }
         }

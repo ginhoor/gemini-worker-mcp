@@ -1030,4 +1030,165 @@ final class ShellMCPTests: XCTestCase {
 
     XCTAssertNil(server.validateEnvelope(["jsonrpc": "2.0", "method": "notifications/initialized"]))
   }
+
+  // R2-1: O(n) linear command validator handles 10,000 leading newlines in <50ms & blocks new bypasses
+  func testLinearCommandValidatorPerformanceAndBypasses() throws {
+    let newlines = String(repeating: "\n", count: 10_000) + "true"
+    let start = Date()
+    XCTAssertNoThrow(try ShellMCPPolicy.validateCommand(newlines))
+    let elapsed = Date().timeIntervalSince(start)
+    XCTAssertLessThan(elapsed, 0.05, "10,000 leading newlines must validate in <50ms, took \(elapsed)s")
+
+    let oversized = String(repeating: "a", count: ShellMCPPolicy.maxCommandBytes + 1)
+    XCTAssertThrowsError(try ShellMCPPolicy.validateCommand(oversized)) { err in
+      let msg = (err as? Problem)?.message ?? "\(err)"
+      XCTAssertTrue(msg.contains("[INVALID_COMMAND]"), msg)
+    }
+
+    let r2Bypasses = [
+      "! sudo -n true",
+      "time sudo -n true",
+      "if true; then sudo -n true; fi",
+      ">/dev/null sudo id",
+      "2> err.log sudo id",
+      "echo ok | xargs echo && ! sudo id",
+      "if sudo -n true; then echo hi; fi",
+    ]
+    for cmd in r2Bypasses {
+      XCTAssertThrowsError(
+        try ShellMCPPolicy.validateCommand(cmd),
+        "R2 bypass must be blocked: \(cmd)"
+      ) { err in
+        let msg = (err as? Problem)?.message ?? "\(err)"
+        XCTAssertTrue(msg.contains("[COMMAND_BLOCKED]"), "Wrong error for '\(cmd)': \(msg)")
+      }
+    }
+  }
+
+  // R2-2: git grep -z emits zero NULs, forged \n filename rejected, multiline PEM body redacted
+  func testGitGrepDualNulAndForgedNewlineAndMultilinePEMRedaction() throws {
+    let cfg = makeEnabledConfig()
+    let repoDir = workspaceDir.appendingPathComponent("repo", isDirectory: true)
+    let appSub = repoDir.appendingPathComponent("App", isDirectory: true)
+    let awsSub = repoDir.appendingPathComponent(".aws", isDirectory: true)
+    try FileManager.default.createDirectory(at: appSub, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: awsSub, withIntermediateDirectories: true)
+
+    let goodFile = appSub.appendingPathComponent("Sample.swift")
+    try "let marker = \"OK_TOKEN\"\n".write(to: goodFile, atomically: true, encoding: .utf8)
+
+    // Create a multiline PEM block inside a regular non-.pem text file and search for its body line.
+    let pemDoc = appSub.appendingPathComponent("notes.txt")
+    let pemBody = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwTESTBODYLINE"
+    let pemText = [
+      "before",
+      "-----BEGIN RSA PRIVATE KEY-----",
+      pemBody,
+      "-----END RSA PRIVATE KEY-----",
+      "after",
+    ].joined(separator: "\n") + "\n"
+    try pemText.write(to: pemDoc, atomically: true, encoding: .utf8)
+
+    // Create a forged filename containing a newline under `.aws/`
+    let forgedDir = awsSub.appendingPathComponent("prefix\nApp", isDirectory: true)
+    try? FileManager.default.createDirectory(at: forgedDir, withIntermediateDirectories: true)
+    let forgedFile = forgedDir.appendingPathComponent("Sample.swift")
+    try? "let secret = \"FORGED_SECRET_MATCH\"\n".write(to: forgedFile, atomically: true, encoding: .utf8)
+
+    // Initialize temporary git repo
+    let initRes = ProcessGroupLauncher.runSync(
+      executable: "/usr/bin/git",
+      arguments: ["init", "-q"],
+      cwd: repoDir.path,
+      environment: ["PATH": "/usr/bin:/bin", "HOME": tmpDir.path],
+      timeout: 10,
+      maxCaptureBytes: 4096
+    )
+    XCTAssertEqual(initRes.exitCode, 0)
+    let addRes = ProcessGroupLauncher.runSync(
+      executable: "/usr/bin/git",
+      arguments: ["add", "-A"],
+      cwd: repoDir.path,
+      environment: ["PATH": "/usr/bin:/bin", "HOME": tmpDir.path],
+      timeout: 10,
+      maxCaptureBytes: 4096
+    )
+    XCTAssertEqual(addRes.exitCode, 0)
+
+    // git_grep backend: verify zero NUL bytes, proper file:line:content formatting, and forged filename dropped
+    let gitRes = try ShellMCPFileTools.rgSearch(
+      pattern: "OK_TOKEN|FORGED_SECRET_MATCH",
+      cwd: repoDir.path,
+      glob: nil,
+      maxMatches: 20,
+      config: cfg,
+      forcedBackend: .gitGrep
+    )
+    XCTAssertEqual(gitRes["backend"] as? String, "git_grep")
+    let gitOut = try XCTUnwrap(gitRes["output"] as? String)
+    XCTAssertFalse(gitOut.contains("\0"), "git_grep output must contain zero NUL bytes")
+    XCTAssertTrue(gitOut.contains("App/Sample.swift:1:let marker = \"OK_TOKEN\""), gitOut)
+    XCTAssertFalse(gitOut.contains("FORGED_SECRET_MATCH"), "Forged newline filename under .aws must be blocked")
+
+    // Multiline PEM body line MUST be redacted in both rg (if installed) and git_grep
+    let pemGitRes = try ShellMCPFileTools.rgSearch(
+      pattern: "TESTBODYLINE",
+      cwd: repoDir.path,
+      glob: nil,
+      maxMatches: 10,
+      config: cfg,
+      forcedBackend: .gitGrep
+    )
+    let pemGitOut = try XCTUnwrap(pemGitRes["output"] as? String)
+    XCTAssertFalse(pemGitOut.contains(pemBody), "Multiline PEM body must be redacted in git_grep: \(pemGitOut)")
+    XCTAssertTrue(pemGitOut.contains("[REDACTED:private_key]"), pemGitOut)
+
+    let pemAutoRes = try ShellMCPFileTools.rgSearch(
+      pattern: "TESTBODYLINE",
+      cwd: repoDir.path,
+      glob: nil,
+      maxMatches: 10,
+      config: cfg,
+      forcedBackend: .auto
+    )
+    let pemAutoOut = try XCTUnwrap(pemAutoRes["output"] as? String)
+    XCTAssertFalse(pemAutoOut.contains(pemBody), "Multiline PEM body must be redacted in auto backend: \(pemAutoOut)")
+    XCTAssertTrue(pemAutoOut.contains("[REDACTED:private_key]"), pemAutoOut)
+  }
+
+  // R2-3: Exact protected directory path itself is blocked; read_files line_char_offset continues losslessly
+  func testExactProtectedDirAndIntraLineContinuation() throws {
+    let cfg = makeEnabledConfig()
+    for exactDir in [
+      "/tmp/home/Library/Application Support/Gemini Worker",
+      "/tmp/home/Library/Application Support/Gemini Desktop Worker",
+      "/tmp/home/Library/Logs/Gemini Worker",
+    ] {
+      XCTAssertTrue(
+        ShellMCPPolicy.isProtectedSecretPath(exactDir),
+        "Exact protected dir itself must be blocked: \(exactDir)"
+      )
+    }
+
+    // Intra-line lossless continuation of a 55 KiB single line using line_char_offset
+    let payload = "HEAD_" + String(repeating: "K", count: 55 * 1024) + "_TAIL"
+    let singleFile = workspaceDir.appendingPathComponent("long_single.txt")
+    try payload.write(to: singleFile, atomically: true, encoding: .utf8)
+
+    let page1 = try ShellMCPFileTools.readFiles(
+      paths: [singleFile.path], startLine: 1, endLine: 1, lineCharOffset: 0, config: cfg)
+    XCTAssertEqual(page1["truncated"] as? Bool, true)
+    let files1 = try XCTUnwrap(page1["files"] as? [[String: Any]])
+    XCTAssertEqual(files1[0]["mid_line_truncated"] as? Bool, true)
+    let nextOffset = try XCTUnwrap(files1[0]["next_line_char_offset"] as? Int)
+    let out1 = try XCTUnwrap(page1["output"] as? String)
+    XCTAssertTrue(out1.contains("HEAD_"))
+    XCTAssertTrue(out1.contains("line_char_offset=\(nextOffset)"))
+
+    let page2 = try ShellMCPFileTools.readFiles(
+      paths: [singleFile.path], startLine: 1, endLine: 1, lineCharOffset: nextOffset, config: cfg)
+    XCTAssertEqual(page2["truncated"] as? Bool, false)
+    let out2 = try XCTUnwrap(page2["output"] as? String)
+    XCTAssertTrue(out2.contains("_TAIL"), "Second intra-line page must reach tail marker")
+  }
 }

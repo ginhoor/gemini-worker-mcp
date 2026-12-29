@@ -147,7 +147,9 @@ struct ShellMCPConfig: Codable, Equatable {
       guard expanded.hasPrefix("/") else {
         throw Problem("[SHELL_MCP_CONFIG_INVALID] allowed_roots entries must be absolute or ~/ paths.")
       }
-      let resolved = URL(fileURLWithPath: expanded).standardizedFileURL.resolvingSymlinksInPath().path
+      let resolved =
+        ShellMCPPolicy.posixRealpath(expanded)
+        ?? URL(fileURLWithPath: expanded).standardizedFileURL.resolvingSymlinksInPath().path
       guard resolved != "/" else {
         throw Problem("[SHELL_MCP_CONFIG_INVALID] Filesystem root '/' cannot be added to allowed_roots.")
       }
@@ -159,6 +161,8 @@ struct ShellMCPConfig: Codable, Equatable {
 }
 
 enum ShellMCPPolicy {
+  static let maxCommandBytes = 65_536
+
   private static let envKeyRegex = try! NSRegularExpression(pattern: #"^[A-Za-z_][A-Za-z0-9_]*$"#)
 
   private static let dangerousEnvExactKeys: Set<String> = [
@@ -202,54 +206,31 @@ enum ShellMCPPolicy {
     ".gnupg",
   ]
 
-  private struct BlockedCommandRule {
-    let label: String
-    let regex: NSRegularExpression
-  }
+  private static let blockedPrivilegedCommands: Set<String> = [
+    "sudo", "su", "doas", "shutdown", "reboot",
+  ]
 
-  /// Shared command start boundary covering line starts, newlines, `;`, `&`, `|`, `(`, `{`, `$(`,
-  /// backticks, optional `VAR=val` assignments, and common wrapper executables.
-  private static let cmdStart =
-    #"(?:(?:^|[\r\n;&|({]|\$\(|`)\s*)(?:(?:[A-Za-z_][A-Za-z0-9_]*=[^\s;&|()]*\s+)*)(?:(?:(?:/usr/bin/|/bin/)?(?:env|command|builtin|exec|nohup|nice|timeout)\s+(?:[^\r\n;&|()]+\s+)?)?)"#
-  private static let cmdEnd = #"(?:\s|$|[\r\n;&|)}`'"])"#
+  private static let blockedSecuritySubcommands: Set<String> = [
+    "find-generic-password",
+    "find-internet-password",
+    "dump-keychain",
+    "export",
+  ]
 
-  private static let blockedCommandRules: [BlockedCommandRule] = {
-    let specs: [(String, String)] = [
-      ("sudo", "\(cmdStart)(?:/usr/bin/)?sudo\(cmdEnd)"),
-      ("su", "\(cmdStart)(?:/usr/bin/)?su\(cmdEnd)"),
-      ("doas", "\(cmdStart)(?:/usr/local/bin/|/opt/homebrew/bin/)?doas\(cmdEnd)"),
-      ("git push", #"\bgit\b(?:\s+-[^\r\n;|&()]+)*\s+push\b"#),
-      ("git reset --hard", #"\bgit\b[^\r\n;|&()]*\breset\b[^\r\n;|&()]*--hard\b"#),
-      ("git clean -f", #"\bgit\b[^\r\n;|&()]*\bclean\b[^\r\n;|&()]*(?:-[a-zA-Z]*f[a-zA-Z]*\b|--force\b)"#),
-      ("mkfs", #"\bmkfs(?:\.[a-z0-9]+)?\b"#),
-      ("dd if=", #"\bdd\b[^\r\n;|&()]*\bif="#),
-      ("shutdown", "\(cmdStart)(?:/sbin/|/usr/sbin/)?shutdown\(cmdEnd)"),
-      ("reboot", "\(cmdStart)(?:/sbin/|/usr/sbin/)?reboot\(cmdEnd)"),
-      ("launchctl unload", #"\blaunchctl\s+(?:unload|bootout|remove)\b"#),
-      (
-        "security keychain access",
-        #"\bsecurity\s+(?:-[a-zA-Z0-9-]+\s+)*(?:find-generic-password|find-internet-password|dump-keychain|export)\b"#
-      ),
-      (
-        "curl|sh",
-        #"\b(?:curl|wget)\b[^\r\n;]*\|\s*(?:(?:/bin/|/usr/bin/)?(?:ba|z|da|k)?sh)\b"#
-      ),
-    ]
-    return specs.compactMap { label, pattern in
-      guard
-        let rx = try? NSRegularExpression(
-          pattern: pattern, options: [.caseInsensitive, .anchorsMatchLines])
-      else {
-        return nil
-      }
-      return BlockedCommandRule(label: label, regex: rx)
-    }
-  }()
+  private static let blockedLaunchctlSubcommands: Set<String> = [
+    "unload", "bootout", "remove",
+  ]
 
-  private static let rmRecursiveForceRegex = try! NSRegularExpression(
-    pattern:
-      #"\brm\b[^\r\n;|&()]*(?:-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*|(?:-r\b|--recursive\b)[^\r\n;|&()]*(?:-f\b|--force\b)|(?:-f\b|--force\b)[^\r\n;|&()]*(?:-r\b|--recursive\b))[^\r\n;|&()]*\s+['"]?/(?:\*|['"]|\s|$|[\r\n;&|)}])"#,
-    options: [.caseInsensitive, .anchorsMatchLines]
+  private static let shellKeywordPrefixes: Set<String> = [
+    "!", "time", "if", "then", "do", "else", "elif", "while", "until",
+  ]
+
+  private static let wrapperCommands: Set<String> = [
+    "env", "command", "builtin", "exec", "nohup", "nice", "timeout",
+  ]
+
+  private static let envAssignmentRegex = try! NSRegularExpression(
+    pattern: #"^[A-Za-z_][A-Za-z0-9_]*="#
   )
 
   /// Strict CFBoolean check preventing NSNumber bridging (`1 as? Bool == true`).
@@ -327,17 +308,13 @@ enum ShellMCPPolicy {
       }
     }
     if segments.count >= 3 {
-      for i in 0..<(segments.count - 2) {
+      for i in 0...(segments.count - 3) {
         if segments[i] == "library"
           && segments[i + 1] == "logs"
           && segments[i + 2] == "gemini worker"
         {
           return true
         }
-      }
-    }
-    if segments.count >= 4 {
-      for i in 0..<(segments.count - 3) {
         if segments[i] == "library"
           && segments[i + 1] == "application support"
           && (segments[i + 2] == "gemini worker" || segments[i + 2] == "gemini desktop worker")
@@ -349,6 +326,12 @@ enum ShellMCPPolicy {
     return false
   }
 
+  static func posixRealpath(_ path: String) -> String? {
+    var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
+    guard Darwin.realpath(path, &buf) != nil else { return nil }
+    return String(cString: buf)
+  }
+
   static func canonicalizeRoot(_ rawRoot: String) -> String? {
     let trimmed = rawRoot.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty, !trimmed.contains("\0"),
@@ -356,7 +339,9 @@ enum ShellMCPPolicy {
     else { return nil }
     let expanded = (trimmed as NSString).expandingTildeInPath
     guard expanded.hasPrefix("/") else { return nil }
-    let resolved = URL(fileURLWithPath: expanded).standardizedFileURL.resolvingSymlinksInPath().path
+    let resolved =
+      posixRealpath(expanded)
+      ?? URL(fileURLWithPath: expanded).standardizedFileURL.resolvingSymlinksInPath().path
     guard resolved != "/" else { return nil }
     return resolved
   }
@@ -444,38 +429,48 @@ enum ShellMCPPolicy {
       )
     }
 
-    var curFD = Darwin.open(matchedRoot, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    // Walk component-by-component from "/" using openat + O_NOFOLLOW so neither root ancestors
+    // nor relative descendants can be swapped with symlinks after authorization.
+    var curFD = Darwin.open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
     guard curFD >= 0 else {
-      let err = errno
-      if err == ELOOP {
-        throw Problem("[SYMLINK_REFUSED] Configured root symlink refused for safety.")
-      }
-      throw Problem("[INVALID_CWD] Working directory does not exist or is not a directory.")
+      throw Problem("[INVALID_CWD] Unable to open filesystem root for verification.")
     }
 
-    let relPrefix = matchedRoot.hasSuffix("/") ? matchedRoot : matchedRoot + "/"
-    if resolved != matchedRoot {
-      let rel = resolved.hasPrefix(relPrefix) ? String(resolved.dropFirst(relPrefix.count)) : ""
-      let components = rel.split(separator: "/").map(String.init)
-      for comp in components {
-        guard !comp.isEmpty, comp != ".", comp != ".." else {
-          Darwin.close(curFD)
-          throw Problem("[PATH_OUTSIDE_ALLOWED_ROOTS] Invalid path component.")
-        }
-        let nextFD = Darwin.openat(curFD, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    let components = resolved.split(separator: "/").map(String.init)
+    for comp in components {
+      guard !comp.isEmpty, comp != ".", comp != ".." else {
         Darwin.close(curFD)
-        guard nextFD >= 0 else {
-          let err = errno
-          if err == ELOOP {
-            throw Problem("[SYMLINK_REFUSED] Symlink directory refused for safety.")
-          }
-          throw Problem("[INVALID_CWD] Working directory does not exist or is not a directory.")
-        }
-        curFD = nextFD
+        throw Problem("[PATH_OUTSIDE_ALLOWED_ROOTS] Invalid path component.")
       }
+      let nextFD = Darwin.openat(curFD, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+      Darwin.close(curFD)
+      guard nextFD >= 0 else {
+        let err = errno
+        if err == ELOOP {
+          throw Problem("[SYMLINK_REFUSED] Symlink directory refused for safety.")
+        }
+        throw Problem("[INVALID_CWD] Working directory does not exist or is not a directory.")
+      }
+      curFD = nextFD
     }
 
-    return (curFD, resolved, matchedRoot)
+    // Confirm the pinned descriptor resolves to the exact canonical authorized path.
+    var pathBuf = [CChar](repeating: 0, count: Int(PATH_MAX))
+    guard Darwin.fcntl(curFD, F_GETPATH, &pathBuf) == 0 else {
+      Darwin.close(curFD)
+      throw Problem("[INVALID_CWD] Unable to verify pinned working directory.")
+    }
+    let verifiedPath = String(cString: pathBuf)
+    guard canonicalRoots.contains(where: { isStrictSubpath(verifiedPath, of: $0) }) else {
+      Darwin.close(curFD)
+      throw Problem("[PATH_OUTSIDE_ALLOWED_ROOTS] Requested path is outside configured allowed_roots.")
+    }
+    if rejectSecretPaths && isProtectedSecretPath(verifiedPath) {
+      Darwin.close(curFD)
+      throw Problem("[SECRET_PATH_BLOCKED] Refusing to access protected credential or secret path.")
+    }
+
+    return (curFD, verifiedPath, matchedRoot)
   }
 
   /// Opens a verified directory descriptor for a regular file's parent directory without following
@@ -506,7 +501,9 @@ enum ShellMCPPolicy {
     // Check symlink leaf before walking parent so escapes/secret-pointing symlinks report clear codes.
     var lst = stat()
     if Darwin.lstat(standardized, &lst) == 0 && (lst.st_mode & S_IFMT) == S_IFLNK {
-      let resolvedTarget = URL(fileURLWithPath: standardized).resolvingSymlinksInPath().path
+      let resolvedTarget =
+        posixRealpath(standardized)
+        ?? URL(fileURLWithPath: standardized).resolvingSymlinksInPath().path
       if isProtectedSecretPath(resolvedTarget) {
         throw Problem("[SECRET_PATH_BLOCKED] Symlink resolves to a protected credential or secret path.")
       }
@@ -541,7 +538,10 @@ enum ShellMCPPolicy {
 
   private static func resolveCanonicalPath(_ expandedAbsolutePath: String, allowCreate: Bool) -> String {
     let standardized = URL(fileURLWithPath: expandedAbsolutePath).standardizedFileURL.path
-    if !allowCreate || FileManager.default.fileExists(atPath: standardized) {
+    if let real = posixRealpath(standardized) {
+      return real
+    }
+    if !allowCreate {
       return URL(fileURLWithPath: standardized).resolvingSymlinksInPath().path
     }
     var current = URL(fileURLWithPath: standardized)
@@ -551,53 +551,389 @@ enum ShellMCPPolicy {
       missingComponents.append(current.lastPathComponent)
       current = current.deletingLastPathComponent()
     }
-    var resolved = current.resolvingSymlinksInPath()
+    let resolvedBase = posixRealpath(current.path) ?? current.resolvingSymlinksInPath().path
+    var resolved = URL(fileURLWithPath: resolvedBase)
     for component in missingComponents.reversed() {
       resolved.appendPathComponent(component)
     }
     return resolved.standardizedFileURL.path
   }
 
-  /// Normalizes simple quote/backslash obfuscations (`s\udo`, `git p"u"sh`, line continuations)
-  /// so defense-in-depth command policy catches straightforward evasions.
-  private static func normalizeCommandForPolicy(_ command: String) -> String {
-    var out = command
+  private struct CommandSegment {
+    let words: [String]
+    let pipedIntoNext: Bool
+  }
+
+  /// Strictly O(n) linear shell-segment tokenizer: splits on command separators (`\n`, `\r`, `;`,
+  /// `|`, `&`, `(`, `)`, `{`, `}`, `` ` ``, `$(`), handles simple quotes/backslashes/line-continuations,
+  /// and strips leading redirections so prefix-based policy checks cannot trigger regex backtracking.
+  private static func tokenizeCommandSegments(_ command: String) -> [CommandSegment] {
+    let cleaned = command
       .replacingOccurrences(of: "\\\r\n", with: "")
       .replacingOccurrences(of: "\\\n", with: "")
-    var scalars = String.UnicodeScalarView()
-    var iter = out.unicodeScalars.makeIterator()
-    while let s = iter.next() {
-      if s == "\\" {
-        if let next = iter.next() {
-          scalars.append(next)
+    let chars = Array(cleaned.unicodeScalars)
+    let count = chars.count
+
+    var segments: [CommandSegment] = []
+    var currentWords: [String] = []
+    var currentWord = String.UnicodeScalarView()
+    var hasWord = false
+    var inSingleQuote = false
+    var inDoubleQuote = false
+    var i = 0
+
+    func flushWord() {
+      if hasWord {
+        currentWords.append(String(currentWord))
+        currentWord.removeAll(keepingCapacity: true)
+        hasWord = false
+      }
+    }
+
+    func flushSegment(piped: Bool) {
+      flushWord()
+      if !currentWords.isEmpty {
+        segments.append(CommandSegment(words: currentWords, pipedIntoNext: piped))
+        currentWords.removeAll(keepingCapacity: true)
+      }
+    }
+
+    while i < count {
+      let c = chars[i]
+      if c == "\\" {
+        if i + 1 < count {
+          currentWord.append(chars[i + 1])
+          hasWord = true
+          i += 2
+          continue
+        }
+        i += 1
+        continue
+      }
+      if inSingleQuote {
+        if c == "'" {
+          inSingleQuote = false
+        } else {
+          currentWord.append(c)
+          hasWord = true
+        }
+        i += 1
+        continue
+      }
+      if inDoubleQuote {
+        if c == "\"" {
+          inDoubleQuote = false
+        } else if c == "`" {
+          flushSegment(piped: false)
+        } else if c == "$" && i + 1 < count && chars[i + 1] == "(" {
+          flushSegment(piped: false)
+          i += 2
+          continue
+        } else {
+          currentWord.append(c)
+          hasWord = true
+        }
+        i += 1
+        continue
+      }
+
+      if c == "'" {
+        inSingleQuote = true
+        hasWord = true
+        i += 1
+        continue
+      }
+      if c == "\"" {
+        inDoubleQuote = true
+        hasWord = true
+        i += 1
+        continue
+      }
+      if c == " " || c == "\t" {
+        flushWord()
+        i += 1
+        continue
+      }
+      if c == "\n" || c == "\r" || c == ";" || c == "(" || c == ")" || c == "{" || c == "}" || c == "`" {
+        flushSegment(piped: false)
+        i += 1
+        continue
+      }
+      if c == "$" && i + 1 < count && chars[i + 1] == "(" {
+        flushSegment(piped: false)
+        i += 2
+        continue
+      }
+      if c == "|" {
+        if i + 1 < count && chars[i + 1] == "|" {
+          flushSegment(piped: false)
+          i += 2
+          continue
+        }
+        flushSegment(piped: true)
+        i += 1
+        continue
+      }
+      if c == "&" {
+        if i + 1 < count && chars[i + 1] == "&" {
+          flushSegment(piped: false)
+          i += 2
+          continue
+        }
+        if i + 1 < count && chars[i + 1] == ">" {
+          // Bash/zsh `&>file` redirection token stays inside the current segment.
+          flushWord()
+          currentWord.append(c)
+          currentWord.append(chars[i + 1])
+          hasWord = true
+          i += 2
+          continue
+        }
+        flushSegment(piped: false)
+        i += 1
+        continue
+      }
+      // Treat unquoted redirection operators (`>`, `>>`, `<`, `2>`, `2>&1`) as separate tokens.
+      if c == ">" || c == "<" {
+        let existing = String(currentWord)
+        let isFDPrefix = hasWord && !existing.isEmpty && existing.utf8.allSatisfy({ (48...57).contains($0) })
+        if !isFDPrefix {
+          flushWord()
+        }
+        currentWord.append(c)
+        hasWord = true
+        i += 1
+        while i < count && (chars[i] == ">" || chars[i] == "<" || chars[i] == "&") {
+          currentWord.append(chars[i])
+          i += 1
+        }
+        // Check if target is glued to the redirect (e.g. `>/dev/null`); flush separately so
+        // `stripLeadingPrefixes` skips the redirect operator + target cleanly.
+        if i < count && chars[i] != " " && chars[i] != "\t" && chars[i] != "\n" && chars[i] != "\r" {
+          flushWord()
         }
         continue
       }
-      if s == "\"" || s == "'" {
+
+      currentWord.append(c)
+      hasWord = true
+      i += 1
+    }
+    flushSegment(piped: false)
+    return segments
+  }
+
+  private static func isRedirectionToken(_ word: String) -> Bool {
+    guard !word.isEmpty else { return false }
+    var idx = word.startIndex
+    if word[idx] == "&" {
+      idx = word.index(after: idx)
+      return idx < word.endIndex && word[idx] == ">"
+    }
+    while idx < word.endIndex && word[idx].isASCII && word[idx].isNumber {
+      idx = word.index(after: idx)
+    }
+    guard idx < word.endIndex else { return false }
+    let ch = word[idx]
+    return ch == ">" || ch == "<"
+  }
+
+  private static func isEnvAssignment(_ word: String) -> Bool {
+    let range = NSRange(word.startIndex..<word.endIndex, in: word)
+    return envAssignmentRegex.firstMatch(in: word, options: [], range: range) != nil
+  }
+
+  private static func baseCommandName(_ raw: String) -> String {
+    let lower = raw.lowercased()
+    if let slash = lower.lastIndex(of: "/") {
+      return String(lower[lower.index(after: slash)...])
+    }
+    return lower
+  }
+
+  /// Strips leading redirections, shell keywords (`!`, `time`, `then`, `do`, ...),
+  /// `VAR=val` assignments, and wrapper commands (`env`, `command`, `builtin`, `exec`, `nohup`, `nice`, `timeout`).
+  private static func stripLeadingPrefixes(_ words: [String]) -> [String] {
+    var idx = 0
+    while idx < words.count {
+      let w = words[idx]
+      let lower = w.lowercased()
+
+      if isRedirectionToken(w) {
+        idx += 1
+        // Only skip a separate target token if this redirection doesn't carry an embedded fd (`>&1`).
+        if !w.contains("&") && idx < words.count {
+          idx += 1
+        } else if w == "&>" && idx < words.count {
+          idx += 1
+        }
         continue
       }
-      scalars.append(s)
+      if shellKeywordPrefixes.contains(lower) {
+        idx += 1
+        continue
+      }
+      if isEnvAssignment(w) {
+        idx += 1
+        continue
+      }
+      let base = baseCommandName(w)
+      if wrapperCommands.contains(base) {
+        idx += 1
+        // Skip wrapper flags and common value operands (`-u USER`, `-n 10`, `timeout 5`).
+        while idx < words.count {
+          let arg = words[idx]
+          if arg == "--" {
+            idx += 1
+            break
+          }
+          if arg.hasPrefix("-") && arg.count > 1 {
+            idx += 1
+            if (base == "env" && (arg == "-u" || arg == "-C" || arg == "-S"))
+              || (base == "nice" && arg == "-n")
+              || (base == "timeout" && (arg == "-s" || arg == "-k"))
+            {
+              if idx < words.count { idx += 1 }
+            }
+            continue
+          }
+          if base == "env" && isEnvAssignment(arg) {
+            idx += 1
+            continue
+          }
+          if base == "timeout", Double(arg.trimmingCharacters(in: CharacterSet(charactersIn: "smhdSMHD"))) != nil {
+            idx += 1
+            continue
+          }
+          break
+        }
+        continue
+      }
+      break
     }
-    out = String(scalars)
-    return out
+    return idx < words.count ? Array(words[idx...]) : []
   }
 
   static func validateCommand(_ command: String) throws {
+    guard command.utf8.count <= maxCommandBytes else {
+      throw Problem("[INVALID_COMMAND] Command exceeds maximum allowed length of \(maxCommandBytes) bytes.")
+    }
     let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty, !command.contains("\0") else {
       throw Problem("[INVALID_COMMAND] Command must be non-empty and contain no NUL bytes.")
     }
-    let normalized = normalizeCommandForPolicy(command)
-    let candidates = normalized == command ? [command] : [command, normalized]
 
-    for candidate in candidates {
-      let fullRange = NSRange(candidate.startIndex..<candidate.endIndex, in: candidate)
-      if rmRecursiveForceRegex.firstMatch(in: candidate, options: [], range: fullRange) != nil {
-        throw Problem("[COMMAND_BLOCKED] command blocked: rm -rf / is blocked by policy.")
+    let rawSegments = tokenizeCommandSegments(command)
+    let normalizedHeads = rawSegments.map { (words: stripLeadingPrefixes($0.words), piped: $0.pipedIntoNext) }
+
+    for (idx, seg) in normalizedHeads.enumerated() {
+      guard !seg.words.isEmpty else { continue }
+      let cmd = baseCommandName(seg.words[0])
+      let args = Array(seg.words.dropFirst())
+
+      if blockedPrivilegedCommands.contains(cmd) {
+        throw Problem("[COMMAND_BLOCKED] command blocked: \(cmd) is blocked by policy.")
       }
-      for rule in blockedCommandRules {
-        if rule.regex.firstMatch(in: candidate, options: [], range: fullRange) != nil {
-          throw Problem("[COMMAND_BLOCKED] command blocked: \(rule.label) is blocked by policy.")
+      if cmd == "mkfs" || cmd.hasPrefix("mkfs.") {
+        throw Problem("[COMMAND_BLOCKED] command blocked: mkfs is blocked by policy.")
+      }
+      if cmd == "dd", args.contains(where: { $0.lowercased().hasPrefix("if=") }) {
+        throw Problem("[COMMAND_BLOCKED] command blocked: dd if= is blocked by policy.")
+      }
+      if cmd == "git" {
+        var aIdx = 0
+        while aIdx < args.count {
+          let arg = args[aIdx]
+          if arg == "-C" || arg == "-c" || arg == "--git-dir" || arg == "--work-tree" || arg == "--namespace" {
+            aIdx += 2
+            continue
+          }
+          if arg.hasPrefix("-") {
+            aIdx += 1
+            continue
+          }
+          break
+        }
+        if aIdx < args.count {
+          let sub = args[aIdx].lowercased()
+          let subArgs = Array(args[(aIdx + 1)...])
+          if sub == "push" {
+            throw Problem("[COMMAND_BLOCKED] command blocked: git push is blocked by policy.")
+          }
+          if sub == "reset", subArgs.contains(where: { $0.lowercased() == "--hard" }) {
+            throw Problem("[COMMAND_BLOCKED] command blocked: git reset --hard is blocked by policy.")
+          }
+          if sub == "clean" {
+            let forced = subArgs.contains { arg in
+              let l = arg.lowercased()
+              return l == "--force" || (l.hasPrefix("-") && !l.hasPrefix("--") && l.contains("f"))
+            }
+            if forced {
+              throw Problem("[COMMAND_BLOCKED] command blocked: git clean -f is blocked by policy.")
+            }
+          }
+        }
+      }
+      if cmd == "rm" {
+        var hasRecursive = false
+        var hasForce = false
+        var targetsRoot = false
+        var afterDoubleDash = false
+        for arg in args {
+          if !afterDoubleDash && arg == "--" {
+            afterDoubleDash = true
+            continue
+          }
+          if !afterDoubleDash && arg.hasPrefix("-") && arg.count > 1 {
+            let l = arg.lowercased()
+            if l == "--recursive" {
+              hasRecursive = true
+            } else if l == "--force" {
+              hasForce = true
+            } else if !l.hasPrefix("--") {
+              if l.contains("r") { hasRecursive = true }
+              if l.contains("f") { hasForce = true }
+            }
+          } else {
+            if arg == "/" || arg == "/*" {
+              targetsRoot = true
+            }
+          }
+        }
+        if hasRecursive && hasForce && targetsRoot {
+          throw Problem("[COMMAND_BLOCKED] command blocked: rm -rf / is blocked by policy.")
+        }
+      }
+      if cmd == "launchctl", let sub = args.first?.lowercased(),
+        blockedLaunchctlSubcommands.contains(sub)
+      {
+        throw Problem("[COMMAND_BLOCKED] command blocked: launchctl \(sub) is blocked by policy.")
+      }
+      if cmd == "security" {
+        var aIdx = 0
+        while aIdx < args.count && args[aIdx].hasPrefix("-") {
+          aIdx += 1
+        }
+        if aIdx < args.count {
+          let sub = args[aIdx].lowercased()
+          if blockedSecuritySubcommands.contains(sub) {
+            throw Problem("[COMMAND_BLOCKED] command blocked: security keychain access is blocked by policy.")
+          }
+        }
+      }
+      // Block `curl ... | sh` / `wget ... | bash` piped execution.
+      if (cmd == "curl" || cmd == "wget") && seg.piped {
+        var nextIdx = idx + 1
+        while nextIdx < normalizedHeads.count {
+          let rightSeg = normalizedHeads[nextIdx]
+          if let rightFirst = rightSeg.words.first {
+            let rightCmd = baseCommandName(rightFirst)
+            if ["sh", "bash", "zsh", "dash", "ksh"].contains(rightCmd) {
+              throw Problem("[COMMAND_BLOCKED] command blocked: curl|sh is blocked by policy.")
+            }
+          }
+          if !rightSeg.piped { break }
+          nextIdx += 1
         }
       }
     }

@@ -1259,6 +1259,18 @@ class ShellMCPIntegrationTests(unittest.TestCase):
             env=self._env(),
         )
         try:
+            # 0. Scalar valid JSON returns -32600 (Invalid Request), malformed JSON returns -32700 (Parse Error)
+            assert proc.stdin is not None and proc.stdout is not None
+            for raw_scalar in ["null", "1", '"x"', "true"]:
+                proc.stdin.write(raw_scalar + "\n")
+                proc.stdin.flush()
+                err_resp = json.loads(proc.stdout.readline())
+                self.assertEqual(err_resp["error"]["code"], -32600, f"Expected -32600 for {raw_scalar}")
+            proc.stdin.write("{bad\n")
+            proc.stdin.flush()
+            parse_resp = json.loads(proc.stdout.readline())
+            self.assertEqual(parse_resp["error"]["code"], -32700)
+
             # 1. initialize + tools/list
             init_resp = self._send_rpc(
                 proc,
