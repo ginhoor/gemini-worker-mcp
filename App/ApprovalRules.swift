@@ -48,11 +48,23 @@ struct ApprovalRules: Codable, Equatable {
         allowsEverything
     }
 
+    /// Only locally owned (`owner_key_id == "local"`) sessions may ever trigger `# gemini-worker:run` local script execution.
+    static func isLocalOwner(_ ownerKeyID: String?) -> Bool {
+        let normalized = ownerKeyID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "local"
+        return normalized.isEmpty || normalized == "local"
+    }
+
     /// Unified check kept for readability:
     /// - Gemini cards (`isLocalScript == false`) strictly follow `autoAllowAllCommands` with zero secondary content checks.
-    /// - Opt-in local marked scripts (`isLocalScript == true`) require `autoAllowAllCommands && markedScriptsEnabled && autoApproveMarkedScripts`.
-    func autoApprovesUnderYolo(_ command: String = "", isLocalScript: Bool = false) -> Bool {
+    /// - Opt-in local marked scripts (`isLocalScript == true`) require `isLocalOwner(ownerKeyID)` AND
+    ///   `autoAllowAllCommands && markedScriptsEnabled && autoApproveMarkedScripts`.
+    func autoApprovesUnderYolo(
+        _ command: String = "",
+        isLocalScript: Bool = false,
+        ownerKeyID: String = "local"
+    ) -> Bool {
         if isLocalScript {
+            guard Self.isLocalOwner(ownerKeyID) else { return false }
             return allowsEverything && autoApprovesMarkedScripts
         }
         return autoApprovesGeminiCard()

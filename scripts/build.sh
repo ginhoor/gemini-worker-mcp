@@ -76,6 +76,7 @@ for n in 16 32 128 256 512; do
     sips -z "$((n*2))" "$((n*2))" App/Icon.png --out "$stage/Worker.iconset/icon_${n}x${n}@2x.png" >/dev/null
 done
 if ! iconutil -c icns "$stage/Worker.iconset" -o "$app/Contents/Resources/Worker.icns" 2>/dev/null; then
+    echo "Warning: iconutil failed; falling back to Python ICNS writer." >&2
     /usr/bin/python3 - "$stage/Worker.iconset" "$app/Contents/Resources/Worker.icns" <<'PY'
 import pathlib, struct, sys
 iconset, out_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
@@ -130,8 +131,9 @@ if [[ "${SDKROOT:-}" == /Library/Developer/CommandLineTools/* ]]; then
     fi
 fi
 # CommandLineTools MacOSX27+ beta SDK references SwiftUIMacros without bundling libSwiftUIMacros.dylib;
-# fall back to MacOSX26.sdk when building purely with CommandLineTools.
-if [[ "$dev_dir" == "/Library/Developer/CommandLineTools" ]] \
+# fall back to MacOSX26.sdk when building purely with CommandLineTools and SDKROOT is unset.
+if [[ -z "${SDKROOT:-}" ]] \
+    && [[ "$dev_dir" == "/Library/Developer/CommandLineTools" ]] \
     && [[ ! -f "/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib" ]] \
     && [[ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk" ]]; then
     export SDKROOT="/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk"

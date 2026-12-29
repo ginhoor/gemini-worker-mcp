@@ -152,8 +152,24 @@ final class QueueStore {
       throw Problem("Failed to open queue.sqlite")
     }
     sqlite3_busy_timeout(db, 8000)
-    _ = try? exec("PRAGMA journal_mode=WAL")
     _ = try? exec("PRAGMA synchronous=NORMAL")
+
+    // Fast steady-state path: zero DDL, zero UPDATE, zero PRAGMA user_version writes once schema v2 is present.
+    let currentVersion = Self.intValue(try query("PRAGMA user_version").first?["user_version"])
+    let existingJobColumns = Set(
+      try query("PRAGMA table_info(jobs)").compactMap { $0["name"] as? String })
+    let needsMigration = currentVersion < 2 || !existingJobColumns.contains("owner_key_id")
+
+    if !needsMigration {
+      if currentJournalMode() != "wal" {
+        _ = try? exec("PRAGMA journal_mode=WAL")
+      }
+      return
+    }
+
+    if currentJournalMode() != "wal" {
+      _ = try? exec("PRAGMA journal_mode=WAL")
+    }
     try exec(
       """
       CREATE TABLE IF NOT EXISTS jobs (
@@ -184,6 +200,8 @@ final class QueueStore {
     try exec("CREATE INDEX IF NOT EXISTS worker_state_changed ON jobs(state, changed)")
     try exec("CREATE INDEX IF NOT EXISTS idx_jobs_owner_created ON jobs(owner_key_id, created DESC)")
     try exec(
+      "CREATE INDEX IF NOT EXISTS idx_jobs_conversation_owner ON jobs(conversation, owner_key_id)")
+    try exec(
       """
       CREATE TABLE IF NOT EXISTS recovery (
         id TEXT PRIMARY KEY, requested REAL, error TEXT, allow_switch INTEGER)
@@ -195,7 +213,7 @@ final class QueueStore {
         id TEXT PRIMARY KEY, op TEXT, requested REAL, done REAL, result TEXT, error TEXT, payload TEXT)
       """)
     _ = try? exec("ALTER TABLE maintenance ADD COLUMN payload TEXT")
-    _ = try? exec("PRAGMA user_version = 1")
+    try exec("PRAGMA user_version = 2")
   }
 
   convenience init(inDataDir dataDir: URL) throws {
@@ -377,6 +395,55 @@ final class QueueStore {
       "SELECT * FROM jobs WHERE owner_key_id=? ORDER BY COALESCE(changed, created, 0) DESC, rowid DESC LIMIT ?",
       [.text(ownerKeyID), .int64(Int64(clamped))]
     ).map(parseJob)
+  }
+
+  /// Defense against indirect prompt injection via the HTTP API Gateway:
+  /// returns `true` whenever `# gemini-worker:run` / `# gemini-ax:run` host script interception must be blocked.
+  /// Any conversation associated with a non-`local` job (`owner_key_id != 'local'`) is permanently blocked,
+  /// and if the selected conversation is unknown/unsaved while a non-local job is in-flight, fails closed (`true`).
+  func isMarkedScriptBlockedForSession(conversationID: String?) throws -> Bool {
+    let trimmed = conversationID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if !trimmed.isEmpty && trimmed != "new" {
+      if try query(
+        "SELECT 1 AS hit FROM jobs WHERE conversation=? AND owner_key_id != 'local' LIMIT 1",
+        [.text(trimmed)]
+      ).first != nil {
+        return true
+      }
+      let hasNonLocalDispatching =
+        (try query(
+          "SELECT 1 AS hit FROM jobs WHERE owner_key_id != 'local' AND state IN ('starting','sending') LIMIT 1"
+        ).first) != nil
+      if hasNonLocalDispatching {
+        let isKnownLocal =
+          (try query(
+            "SELECT 1 AS hit FROM jobs WHERE conversation=? AND owner_key_id = 'local' LIMIT 1",
+            [.text(trimmed)]
+          ).first) != nil
+        if !isKnownLocal {
+          return true
+        }
+      }
+      return false
+    }
+    return (try query(
+      "SELECT 1 AS hit FROM jobs WHERE owner_key_id != 'local' AND state IN ('starting','sending','running') LIMIT 1"
+    ).first) != nil
+  }
+
+  /// Fail-closed wrapper for AX Monitor / Menu approval checks.
+  static func isMarkedScriptBlockedForSession(conversationID: String?, inDataDir dataDir: URL) -> Bool {
+    let dbURL = dataDir.appendingPathComponent("queue.sqlite")
+    guard FileManager.default.fileExists(atPath: dbURL.path) else {
+      return false
+    }
+    do {
+      let store = try QueueStore(at: dbURL)
+      return try store.isMarkedScriptBlockedForSession(conversationID: conversationID)
+    } catch {
+      // Fail-closed if queue.sqlite exists but cannot be verified.
+      return true
+    }
   }
 
   func countActiveOwnedJobs(ownerKeyID: String) throws -> Int {

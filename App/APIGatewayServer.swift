@@ -7,12 +7,15 @@ struct APIGatewayOptions {
   var host: String = "127.0.0.1"
   var port: UInt16 = 18489
   var allowedOrigins: Set<String> = []
+  var trustProxy: Bool = false
   var maxBodyBytes: Int = 1024 * 1024
   var maxShortRequests: Int = 16
   var maxLongConnections: Int = 48
-  var readTimeoutSeconds: Int = 15
+  var maxTotalConnections: Int? = nil
+  var readTimeoutSeconds: TimeInterval = 15
   var waitTimeoutSeconds: TimeInterval = 300
   var keepaliveIntervalSeconds: TimeInterval = 12
+  var maxAuditLogBytes: UInt64 = 5 * 1024 * 1024
 }
 
 struct GatewayModelSpec {
@@ -858,15 +861,23 @@ struct GatewayHTTPError: Error {
 // MARK: - Loopback-Only POSIX HTTP & SSE Server
 
 final class APIGatewayHTTPServer {
+  private struct RegistryFileFingerprint: Equatable {
+    let mtime: Date
+    let inode: UInt64
+    let size: UInt64
+  }
+
   private let client: WorkerClient
   private let options: APIGatewayOptions
   private let fail2ban = IPFail2Ban()
   private let rateLimiter = APIKeyRateLimiter()
   private let shortGate: DispatchSemaphore
   private let longGate: DispatchSemaphore
+  private let maxTotalConnections: Int
   private let stateLock = NSLock()
+  private var activeConnections: Int = 0
   private var cachedRegistry = APIKeyRegistryFile()
-  private var cachedRegistryMTime: Date?
+  private var cachedRegistryFingerprint: RegistryFileFingerprint?
   private var listenFD: Int32 = -1
   private var isIPv6Bind: Bool = false
   private var stopped: Bool = false
@@ -880,6 +891,10 @@ final class APIGatewayHTTPServer {
     return boundPortValue
   }
 
+  var boundHost: String {
+    options.host
+  }
+
   init(client: WorkerClient, options: APIGatewayOptions = APIGatewayOptions()) throws {
     let rawHost = options.host.trimmingCharacters(in: .whitespacesAndNewlines)
     let normalizedHost = rawHost.lowercased() == "localhost" ? "127.0.0.1" : rawHost
@@ -890,6 +905,7 @@ final class APIGatewayHTTPServer {
     }
     var safeOptions = options
     safeOptions.host = RemoteMCPSecurity.normalizeIP(normalizedHost)
+    safeOptions.readTimeoutSeconds = min(120.0, max(0.1, options.readTimeoutSeconds))
     safeOptions.waitTimeoutSeconds = min(900.0, max(0.2, options.waitTimeoutSeconds))
     safeOptions.keepaliveIntervalSeconds = min(60.0, max(0.1, options.keepaliveIntervalSeconds))
 
@@ -897,16 +913,49 @@ final class APIGatewayHTTPServer {
     self.client = WorkerClient(
       dataDir: client.dataDir, configURL: client.configURL, allowLaunch: false)
     self.options = safeOptions
-    self.shortGate = DispatchSemaphore(value: max(1, safeOptions.maxShortRequests))
-    self.longGate = DispatchSemaphore(value: max(1, safeOptions.maxLongConnections))
+    let shortCap = max(1, safeOptions.maxShortRequests)
+    let longCap = max(1, safeOptions.maxLongConnections)
+    self.shortGate = DispatchSemaphore(value: shortCap)
+    self.longGate = DispatchSemaphore(value: longCap)
+    self.maxTotalConnections = max(1, safeOptions.maxTotalConnections ?? (shortCap + longCap + 16))
     self.isIPv6Bind = (safeOptions.host == "::1")
 
     // Initialize / migrate SQLite schema upfront (adds owner_key_id on legacy DBs).
     _ = try QueueStore(inDataDir: client.dataDir)
-    self.cachedRegistry = (try? APIKeyStore.loadRegistry(in: client.dataDir)) ?? APIKeyRegistryFile()
     let regURL = APIKeyStore.registryURL(in: client.dataDir)
-    self.cachedRegistryMTime =
-      (try? FileManager.default.attributesOfItem(atPath: regURL.path)[.modificationDate]) as? Date
+    if FileManager.default.fileExists(atPath: regURL.path) {
+      let fp = Self.readRegistryFingerprint(at: regURL)
+      if let data = try? Data(contentsOf: regURL),
+        let decoded = try? JSONDecoder().decode(APIKeyRegistryFile.self, from: data)
+      {
+        self.cachedRegistry = decoded
+        self.cachedRegistryFingerprint = fp
+      } else {
+        self.cachedRegistry = APIKeyRegistryFile()
+        self.cachedRegistryFingerprint = fp
+      }
+    }
+  }
+
+  deinit {
+    stop()
+  }
+
+  private static func readRegistryFingerprint(at url: URL) -> RegistryFileFingerprint? {
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+      let mtime = attrs[.modificationDate] as? Date
+    else {
+      return nil
+    }
+    let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+    let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+    return RegistryFileFingerprint(mtime: mtime, inode: inode, size: size)
+  }
+
+  private func releaseConnectionSlot() {
+    stateLock.lock()
+    activeConnections = max(0, activeConnections - 1)
+    stateLock.unlock()
   }
 
   func start() throws {
@@ -1062,37 +1111,109 @@ final class APIGatewayHTTPServer {
         }
       }
 
+      stateLock.lock()
+      let admitted: Bool
+      if activeConnections < maxTotalConnections {
+        activeConnections += 1
+        admitted = true
+      } else {
+        admitted = false
+      }
+      stateLock.unlock()
+
+      if !admitted {
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(connFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        var sndTV = timeval(tv_sec: 0, tv_usec: 200_000)
+        _ = setsockopt(connFD, SOL_SOCKET, SO_SNDTIMEO, &sndTV, socklen_t(MemoryLayout<timeval>.size))
+        writeGatewayError(
+          fd: connFD,
+          error: .serviceUnavailable(
+            code: "server_busy",
+            message: "Gateway concurrent connection limit reached; please retry shortly."
+          ))
+        var discard = [UInt8](repeating: 0, count: 4096)
+        _ = Darwin.recv(connFD, &discard, discard.count, MSG_DONTWAIT)
+        _ = Darwin.shutdown(connFD, SHUT_WR)
+        close(connFD)
+        continue
+      }
+
       workQueue.async { [weak self] in
-        self?.handleConnection(fd: connFD, peerIP: peerIP)
+        guard let self else {
+          close(connFD)
+          return
+        }
+        defer { self.releaseConnectionSlot() }
+        self.handleConnection(fd: connFD, peerIP: peerIP)
       }
     }
   }
 
   private func currentRegistry() -> APIKeyRegistryFile {
     let url = APIKeyStore.registryURL(in: client.dataDir)
-    stateLock.lock()
-    defer { stateLock.unlock() }
     let fm = FileManager.default
-    guard fm.fileExists(atPath: url.path) else {
-      cachedRegistry = APIKeyRegistryFile()
-      cachedRegistryMTime = nil
-      return cachedRegistry
+    var auditWarning: String? = nil
+
+    let result: APIKeyRegistryFile = {
+      stateLock.lock()
+      defer { stateLock.unlock() }
+      guard fm.fileExists(atPath: url.path) else {
+        cachedRegistry = APIKeyRegistryFile()
+        cachedRegistryFingerprint = nil
+        return cachedRegistry
+      }
+      guard let fp = Self.readRegistryFingerprint(at: url) else {
+        cachedRegistry = APIKeyRegistryFile()
+        cachedRegistryFingerprint = nil
+        auditWarning = "registry_load_failed reason=stat_failed"
+        return cachedRegistry
+      }
+      if fp == cachedRegistryFingerprint {
+        return cachedRegistry
+      }
+      do {
+        let data = try Data(contentsOf: url)
+        let fresh = try JSONDecoder().decode(APIKeyRegistryFile.self, from: data)
+        cachedRegistry = fresh
+        cachedRegistryFingerprint = fp
+        return fresh
+      } catch {
+        // Fail-closed: never fall back to a stale cached registry when api-keys.json is unreadable or corrupt.
+        cachedRegistry = APIKeyRegistryFile()
+        cachedRegistryFingerprint = fp
+        auditWarning = "registry_load_failed reason=parse_error err=\(error.localizedDescription)"
+        return cachedRegistry
+      }
+    }()
+
+    if let auditWarning {
+      auditLog(auditWarning)
     }
-    if let mtime = (try? fm.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date,
-      mtime != cachedRegistryMTime,
-      let data = try? Data(contentsOf: url),
-      let fresh = try? JSONDecoder().decode(APIKeyRegistryFile.self, from: data)
-    {
-      cachedRegistry = fresh
-      cachedRegistryMTime = mtime
+    return result
+  }
+
+  private func sanitizeGatewayText(_ text: String) -> String {
+    GatewayRedactor.sanitizeText(text, extraPaths: [client.dataDir.path])
+  }
+
+  private static func stripLogControlChars(_ text: String) -> String {
+    var scalars = String.UnicodeScalarView()
+    scalars.reserveCapacity(text.unicodeScalars.count)
+    for scalar in text.unicodeScalars {
+      if scalar.value < 0x20 || scalar.value == 0x7F {
+        scalars.append(" ")
+      } else {
+        scalars.append(scalar)
+      }
     }
-    return cachedRegistry
+    return String(scalars)
   }
 
   private func auditLog(_ line: String) {
     let iso = ISO8601DateFormatter()
     let stamp = iso.string(from: Date())
-    let safeLine = GatewayRedactor.sanitizeText(line)
+    let safeLine = Self.stripLogControlChars(sanitizeGatewayText(line))
     let entry = "[\(stamp)] \(safeLine)\n"
     let logURL = client.dataDir.appendingPathComponent("api-gateway.log")
     guard let data = entry.data(using: .utf8) else { return }
@@ -1100,6 +1221,18 @@ final class APIGatewayHTTPServer {
     stateLock.lock()
     defer { stateLock.unlock() }
     if fm.fileExists(atPath: logURL.path) {
+      if let attrs = try? fm.attributesOfItem(atPath: logURL.path),
+        let currentSize = (attrs[.size] as? NSNumber)?.uint64Value,
+        currentSize >= options.maxAuditLogBytes
+      {
+        let backupURL = client.dataDir.appendingPathComponent("api-gateway.log.1")
+        try? fm.removeItem(at: backupURL)
+        try? fm.moveItem(at: logURL, to: backupURL)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backupURL.path)
+        try? data.write(to: logURL, options: .atomic)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: logURL.path)
+        return
+      }
       if let handle = try? FileHandle(forWritingTo: logURL) {
         defer { try? handle.close() }
         handle.seekToEndOfFile()
@@ -1130,28 +1263,43 @@ final class APIGatewayHTTPServer {
   }
 
   private func readHTTPRequest(fd: Int32) throws -> ParsedHTTPRequest {
-    var rcvTV = timeval(tv_sec: options.readTimeoutSeconds, tv_usec: 0)
+    let deadline = ProcessInfo.processInfo.systemUptime + max(0.1, options.readTimeoutSeconds)
     var sndTV = timeval(tv_sec: 30, tv_usec: 0)
-    _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcvTV, socklen_t(MemoryLayout<timeval>.size))
     _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTV, socklen_t(MemoryLayout<timeval>.size))
     var noSigPipe: Int32 = 1
     _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
     let maxHeaderBytes = 16 * 1024
+    let maxTrailerBytes = 4 * 1024
     var buffer = Data()
     var chunk = [UInt8](repeating: 0, count: 4096)
     let delimiter = Data([0x0D, 0x0A, 0x0D, 0x0A])
     var headerRange: Range<Data.Index>? = nil
 
     func readMore() throws -> Int {
-      let n = Darwin.read(fd, &chunk, chunk.count)
-      if n < 0 {
-        if errno == EAGAIN || errno == EWOULDBLOCK { throw HTTPReadError.timeout }
-        throw HTTPReadError.badRequest
+      while true {
+        let remaining = deadline - ProcessInfo.processInfo.systemUptime
+        if remaining <= 0 {
+          throw HTTPReadError.timeout
+        }
+        let sec = Int(remaining)
+        let fracUsec = Int((remaining - Double(sec)) * 1_000_000.0)
+        var rcvTV = timeval(
+          tv_sec: sec,
+          tv_usec: Int32(min(999_999, max(sec == 0 ? 10_000 : 0, fracUsec)))
+        )
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcvTV, socklen_t(MemoryLayout<timeval>.size))
+
+        let n = Darwin.read(fd, &chunk, chunk.count)
+        if n < 0 {
+          if errno == EINTR { continue }
+          if errno == EAGAIN || errno == EWOULDBLOCK { throw HTTPReadError.timeout }
+          throw HTTPReadError.badRequest
+        }
+        if n == 0 { throw HTTPReadError.badRequest }
+        buffer.append(contentsOf: chunk[0..<n])
+        return n
       }
-      if n == 0 { throw HTTPReadError.badRequest }
-      buffer.append(contentsOf: chunk[0..<n])
-      return n
     }
 
     while headerRange == nil {
@@ -1168,27 +1316,67 @@ final class APIGatewayHTTPServer {
       throw HTTPReadError.badRequest
     }
     let lines = headerStr.components(separatedBy: "\r\n")
+    // Reject bare LF or CR in request line or any header line (RFC 9112 smuggling defense).
+    if lines.contains(where: { $0.contains("\n") || $0.contains("\r") }) {
+      throw HTTPReadError.badRequest
+    }
     guard let reqLine = lines.first else { throw HTTPReadError.badRequest }
-    let reqParts = reqLine.split(separator: " ")
-    guard reqParts.count == 3 else { throw HTTPReadError.badRequest }
+    let reqParts = reqLine.split(separator: " ", omittingEmptySubsequences: false)
+    guard reqParts.count == 3,
+      !reqParts[0].isEmpty,
+      !reqParts[1].isEmpty,
+      reqParts[2].hasPrefix("HTTP/")
+    else {
+      throw HTTPReadError.badRequest
+    }
     let method = String(reqParts[0]).uppercased()
     let target = String(reqParts[1])
 
     var headers: [String: String] = [:]
     for line in lines.dropFirst() {
-      guard let colon = line.firstIndex(of: ":") else { continue }
+      guard let colon = line.firstIndex(of: ":") else {
+        throw HTTPReadError.badRequest
+      }
       let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
       let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-      headers[k] = v
+      guard !k.isEmpty else { throw HTTPReadError.badRequest }
+      if k == "content-length" {
+        if headers[k] != nil {
+          // Reject duplicate Content-Length headers unconditionally.
+          throw HTTPReadError.badRequest
+        }
+        headers[k] = v
+      } else if k == "x-forwarded-for" || k == "transfer-encoding" {
+        if let existing = headers[k], !existing.isEmpty {
+          headers[k] = "\(existing), \(v)"
+        } else {
+          headers[k] = v
+        }
+      } else {
+        headers[k] = v
+      }
+    }
+
+    // RFC 9112 §6.3: reject ambiguous requests carrying both Transfer-Encoding and Content-Length.
+    if headers["transfer-encoding"] != nil && headers["content-length"] != nil {
+      throw HTTPReadError.badRequest
     }
 
     // Strip consumed headers from buffer so remaining bytes are body start.
     buffer.removeSubrange(..<sep.upperBound)
 
     let body: Data
-    if let te = headers["transfer-encoding"]?.lowercased(), te.contains("chunked") {
+    if let teRaw = headers["transfer-encoding"] {
+      let teTokens = teRaw
+        .split(separator: ",")
+        .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+        .filter { !$0.isEmpty }
+      guard teTokens.last == "chunked" else {
+        throw HTTPReadError.badRequest
+      }
       var decoded = Data()
       let crlf = Data([0x0D, 0x0A])
+      let maxBodyU64 = UInt64(max(0, options.maxBodyBytes))
       while true {
         var lineEnd = buffer.range(of: crlf)
         while lineEnd == nil {
@@ -1197,26 +1385,55 @@ final class APIGatewayHTTPServer {
           lineEnd = buffer.range(of: crlf)
         }
         guard let le = lineEnd,
-          let sizeLine = String(data: buffer[..<le.lowerBound], encoding: .utf8)
+          let sizeLine = String(data: buffer[..<le.lowerBound], encoding: .utf8),
+          !sizeLine.contains("\n"), !sizeLine.contains("\r")
         else {
           throw HTTPReadError.badRequest
         }
         let hexToken = sizeLine.split(separator: ";", maxSplits: 1).first
           .map { String($0).trimmingCharacters(in: .whitespaces) } ?? ""
-        guard let chunkSize = Int(hexToken, radix: 16), chunkSize >= 0 else {
+        guard !hexToken.isEmpty,
+          hexToken.count <= 16,
+          hexToken.utf8.allSatisfy({
+            (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0)
+          }),
+          let chunkSizeU64 = UInt64(hexToken, radix: 16)
+        else {
           throw HTTPReadError.badRequest
         }
         buffer.removeSubrange(..<le.upperBound)
-        if chunkSize == 0 {
-          // Consume trailing CRLF (or trailer headers + CRLF).
+        if chunkSizeU64 == 0 {
+          // Strict RFC 9112 final chunk termination: either immediate CRLF or bounded trailers ending with CRLFCRLF.
           while buffer.count < 2 {
             _ = try readMore()
           }
+          if buffer.starts(with: crlf) {
+            buffer.removeSubrange(..<2)
+            break
+          }
+          var trailerEnd = buffer.range(of: delimiter)
+          while trailerEnd == nil {
+            if buffer.count > maxTrailerBytes { throw HTTPReadError.badRequest }
+            _ = try readMore()
+            trailerEnd = buffer.range(of: delimiter)
+          }
+          guard let teEnd = trailerEnd,
+            let trailerStr = String(data: buffer[..<teEnd.lowerBound], encoding: .utf8)
+          else {
+            throw HTTPReadError.badRequest
+          }
+          let trailerLines = trailerStr.components(separatedBy: "\r\n")
+          if trailerLines.contains(where: { $0.contains("\n") || $0.contains("\r") || !$0.contains(":") }) {
+            throw HTTPReadError.badRequest
+          }
+          buffer.removeSubrange(..<teEnd.upperBound)
           break
         }
-        if decoded.count + chunkSize > options.maxBodyBytes {
+        // Overflow-safe size check before converting to Int or adding CRLF length.
+        if chunkSizeU64 > maxBodyU64 || UInt64(decoded.count) > maxBodyU64 - chunkSizeU64 {
           throw HTTPReadError.payloadTooLarge
         }
+        let chunkSize = Int(chunkSizeU64)
         while buffer.count < chunkSize + 2 {
           _ = try readMore()
         }
@@ -1227,13 +1444,14 @@ final class APIGatewayHTTPServer {
       }
       body = decoded
     } else if let rawLen = headers["content-length"] {
-      guard let contentLength = Int(rawLen), contentLength >= 0 else {
+      guard !rawLen.isEmpty,
+        rawLen.utf8.allSatisfy({ (48...57).contains($0) }),
+        let contentLength = Int(rawLen),
+        contentLength >= 0
+      else {
         throw HTTPReadError.badRequest
       }
       if contentLength > options.maxBodyBytes {
-        throw HTTPReadError.payloadTooLarge
-      }
-      if buffer.count > options.maxBodyBytes && contentLength > options.maxBodyBytes {
         throw HTTPReadError.payloadTooLarge
       }
       while buffer.count < contentLength {
@@ -1370,13 +1588,20 @@ final class APIGatewayHTTPServer {
   }
 
   private func resolveClientIP(peerIP: String, headers: [String: String]) -> String {
-    if RemoteMCPSecurity.isLoopbackIP(peerIP),
-      let xff = headers["x-forwarded-for"],
-      let first = xff.split(separator: ",").first
+    // Phase 1 ignores X-Forwarded-For by default to prevent CIDR/Fail2Ban spoofing.
+    // Only when --trust-proxy is explicitly enabled AND peerIP is loopback, use the rightmost valid IP.
+    if options.trustProxy,
+      RemoteMCPSecurity.isLoopbackIP(peerIP),
+      let xff = headers["x-forwarded-for"]
     {
-      let candidate = RemoteMCPSecurity.normalizeIP(String(first))
-      if RemoteMCPSecurity.parseIPBytes(candidate) != nil {
-        return candidate
+      let parts = xff.split(separator: ",")
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+      if let rightmost = parts.last {
+        let candidate = RemoteMCPSecurity.normalizeIP(rightmost)
+        if RemoteMCPSecurity.parseIPBytes(candidate) != nil {
+          return candidate
+        }
       }
     }
     return RemoteMCPSecurity.normalizeIP(peerIP)
@@ -1594,7 +1819,7 @@ final class APIGatewayHTTPServer {
       )
       writeGatewayError(fd: fd, error: gwErr, extraHeaders: corsHeaders)
     } catch let prob as Problem {
-      let safeMsg = GatewayRedactor.sanitizeText(prob.message)
+      let safeMsg = sanitizeGatewayText(prob.message)
       auditLog(
         "problem_err ip=\(clientIP) key=\(keyRecord.key_id) method=\(req.method) path=\(req.path) err=\(safeMsg)"
       )
@@ -1604,7 +1829,7 @@ final class APIGatewayHTTPServer {
         extraHeaders: corsHeaders
       )
     } catch {
-      let safeMsg = GatewayRedactor.sanitizeText(error.localizedDescription)
+      let safeMsg = sanitizeGatewayText(error.localizedDescription)
       auditLog(
         "unexpected_err ip=\(clientIP) key=\(keyRecord.key_id) method=\(req.method) path=\(req.path) err=\(safeMsg)"
       )
@@ -1799,7 +2024,7 @@ final class APIGatewayHTTPServer {
         if !WorkerClient.normalStates.contains(ws) && !WorkerClient.composerWaitStates.contains(ws) {
           throw GatewayHTTPError.serviceUnavailable(
             code: "gemini_ui_blocked",
-            message: "Gemini desktop UI is currently blocked (\(GatewayRedactor.sanitizeText(ws)))."
+            message: "Gemini desktop UI is currently blocked (\(sanitizeGatewayText(ws)))."
           )
         }
       }
@@ -1921,11 +2146,11 @@ final class APIGatewayHTTPServer {
       let quota = quotaExhaustionInfo(from: usage, maxAgeSeconds: 1800)
       let windows: [[String: Any]] = usage.items.map { item in
         [
-          "label": GatewayRedactor.sanitizeText(item.label),
+          "label": sanitizeGatewayText(item.label),
           "window": item.window,
           "percent_used": item.percent_used,
           "percent_remaining": item.percent_remaining,
-          "reset_text": item.reset_text.map(GatewayRedactor.sanitizeText) ?? NSNull(),
+          "reset_text": item.reset_text.map(sanitizeGatewayText) ?? NSNull(),
         ]
       }
       upstreamDict = [
@@ -1933,7 +2158,7 @@ final class APIGatewayHTTPServer {
         "fetched_at_iso": usage.fetched_at_iso,
         "quota_exhausted": quota != nil,
         "exhausted_window": quota?.window ?? NSNull(),
-        "reset_text": quota?.resetText.map(GatewayRedactor.sanitizeText) ?? NSNull(),
+        "reset_text": quota?.resetText.map(sanitizeGatewayText) ?? NSNull(),
         "credits_remaining": usage.credits_remaining ?? NSNull(),
         "windows": windows,
       ]
@@ -1963,6 +2188,7 @@ final class APIGatewayHTTPServer {
   }
 
   private func enqueueGatewayJob(
+    db: QueueStore,
     key: APIKeyRecord,
     endpointScope: String,
     idempotencyKey: String?,
@@ -1979,8 +2205,6 @@ final class APIGatewayHTTPServer {
     } else {
       scopedDedup = nil
     }
-
-    let db = try QueueStore(inDataDir: client.dataDir)
 
     // Fast pre-check for idempotent replay before touching upstream state checks:
     // allows an already-recorded idempotent call to replay cleanly even if upstream later paused.
@@ -2181,14 +2405,13 @@ final class APIGatewayHTTPServer {
   }
 
   private func cancelJobOnDisconnectIfApplicable(
+    db: QueueStore,
     jobID: String,
     ownerKeyID: String,
     cancelOnDisconnect: Bool
   ) {
     guard cancelOnDisconnect else { return }
-    guard let db = try? QueueStore(inDataDir: client.dataDir),
-      let row = try? db.getOwnedJob(jobID, ownerKeyID: ownerKeyID)
-    else { return }
+    guard let row = try? db.getOwnedJob(jobID, ownerKeyID: ownerKeyID) else { return }
 
     if row.state == "queued" {
       // Immediately cancel queued job and release the tenant's concurrency slot.
@@ -2230,7 +2453,7 @@ final class APIGatewayHTTPServer {
       return GatewayHTTPError(
         status: 429, reason: "Too Many Requests", type: "rate_limit_error",
         code: "upstream_quota_exhausted", param: nil,
-        message: "Upstream Gemini quota exhausted: \(GatewayRedactor.sanitizeText(rawErr))",
+        message: "Upstream Gemini quota exhausted: \(sanitizeGatewayText(rawErr))",
         jobID: row.id
       )
     }
@@ -2254,7 +2477,7 @@ final class APIGatewayHTTPServer {
     return GatewayHTTPError(
       status: 502, reason: "Bad Gateway", type: "upstream_error",
       code: code, param: nil,
-      message: "Upstream Gemini execution did not complete (\(GatewayRedactor.sanitizeText(rawErr))).",
+      message: "Upstream Gemini execution did not complete (\(sanitizeGatewayText(rawErr))).",
       jobID: row.id
     )
   }
@@ -2270,7 +2493,9 @@ final class APIGatewayHTTPServer {
     let parsed = try APIGatewayPromptBuilder.parseChatCompletionRequest(
       body: body, headers: req.headers, client: client)
 
+    let db = try QueueStore(inDataDir: client.dataDir)
     let enqueued = try enqueueGatewayJob(
+      db: db,
       key: key,
       endpointScope: "chat.completions",
       idempotencyKey: parsed.idempotencyKey,
@@ -2282,7 +2507,8 @@ final class APIGatewayHTTPServer {
     )
 
     let jobID = enqueued.row.id
-    let cancelOnDisconnect = Self.parseCancelOnDisconnectHeader(req.headers)
+    // Idempotent replay connections must never auto-cancel the original caller's shared job on disconnect.
+    let cancelOnDisconnect = Self.parseCancelOnDisconnectHeader(req.headers) && !enqueued.replayed
     let effectiveWaitTimeout: TimeInterval
     if let override = parsed.waitTimeoutOverride {
       effectiveWaitTimeout = min(options.waitTimeoutSeconds, max(0.1, override))
@@ -2297,6 +2523,7 @@ final class APIGatewayHTTPServer {
     if parsed.stream {
       streamChatCompletionSSE(
         fd: fd,
+        db: db,
         initialRow: enqueued.row,
         replayed: enqueued.replayed,
         parsed: parsed,
@@ -2308,6 +2535,7 @@ final class APIGatewayHTTPServer {
     } else {
       try respondChatCompletionSync(
         fd: fd,
+        db: db,
         initialRow: enqueued.row,
         replayed: enqueued.replayed,
         parsed: parsed,
@@ -2341,6 +2569,7 @@ final class APIGatewayHTTPServer {
 
   private func respondChatCompletionSync(
     fd: Int32,
+    db: QueueStore,
     initialRow: JobRow,
     replayed: Bool,
     parsed: APIGatewayPromptBuilder.AssembledChatPrompt,
@@ -2349,7 +2578,6 @@ final class APIGatewayHTTPServer {
     cancelOnDisconnect: Bool,
     corsHeaders: [(String, String)]
   ) throws {
-    let db = try QueueStore(inDataDir: client.dataDir)
     let waiter = QueueWakeupWaiter()
     let deadline = ProcessInfo.processInfo.systemUptime + waitTimeout
     var current = initialRow
@@ -2357,7 +2585,7 @@ final class APIGatewayHTTPServer {
     while WorkerClient.busyStates.contains(current.state) {
       if isClientDisconnected(fd: fd) {
         cancelJobOnDisconnectIfApplicable(
-          jobID: current.id, ownerKeyID: key.key_id, cancelOnDisconnect: cancelOnDisconnect)
+          db: db, jobID: current.id, ownerKeyID: key.key_id, cancelOnDisconnect: cancelOnDisconnect)
         return
       }
       let nowMono = ProcessInfo.processInfo.systemUptime
@@ -2370,10 +2598,18 @@ final class APIGatewayHTTPServer {
       }
       let step = min(0.25, max(0.05, deadline - nowMono))
       waiter.wait(seconds: step)
-      if let refreshed = try db.getOwnedJob(current.id, ownerKeyID: key.key_id) {
-        current = refreshed
-      } else {
-        throw GatewayHTTPError.notFound(code: "job_not_found", message: "Job not found.")
+      do {
+        if let refreshed = try db.getOwnedJob(current.id, ownerKeyID: key.key_id) {
+          current = refreshed
+        } else {
+          throw GatewayHTTPError.notFound(code: "job_not_found", message: "Job not found.")
+        }
+      } catch let gwErr as GatewayHTTPError {
+        throw gwErr
+      } catch {
+        // Transient SQLite contention (e.g. SQLITE_BUSY): back off and retry until deadline.
+        auditLog("sync_poll_transient_db_err job=\(current.id) err=\(error.localizedDescription)")
+        continue
       }
     }
 
@@ -2436,6 +2672,7 @@ final class APIGatewayHTTPServer {
 
   private func streamChatCompletionSSE(
     fd: Int32,
+    db: QueueStore,
     initialRow: JobRow,
     replayed: Bool,
     parsed: APIGatewayPromptBuilder.AssembledChatPrompt,
@@ -2447,7 +2684,7 @@ final class APIGatewayHTTPServer {
     var head = "HTTP/1.1 200 OK\r\n"
     head += "Content-Type: text/event-stream; charset=utf-8\r\n"
     head += "Cache-Control: no-cache, no-transform\r\n"
-    head += "Connection: keep-alive\r\n"
+    head += "Connection: close\r\n"
     head += "X-Accel-Buffering: no\r\n"
     head += "X-Gemini-Job-Id: \(initialRow.id)\r\n"
     if replayed {
@@ -2460,7 +2697,7 @@ final class APIGatewayHTTPServer {
 
     guard writeAll(fd: fd, data: Data(head.utf8)) else {
       cancelJobOnDisconnectIfApplicable(
-        jobID: initialRow.id, ownerKeyID: key.key_id, cancelOnDisconnect: cancelOnDisconnect)
+        db: db, jobID: initialRow.id, ownerKeyID: key.key_id, cancelOnDisconnect: cancelOnDisconnect)
       return
     }
 
@@ -2499,19 +2736,7 @@ final class APIGatewayHTTPServer {
     ]
     guard writeAll(fd: fd, data: encodeSSEData(roleChunk)) else {
       cancelJobOnDisconnectIfApplicable(
-        jobID: initialRow.id, ownerKeyID: key.key_id, cancelOnDisconnect: cancelOnDisconnect)
-      return
-    }
-
-    guard let db = try? QueueStore(inDataDir: client.dataDir) else {
-      let errFrame = encodeSSEData(
-        GatewayHTTPError(
-          status: 500, reason: "Internal Server Error", type: "server_error",
-          code: "queue_unavailable", param: nil, message: "Queue database unavailable.",
-          jobID: initialRow.id
-        ).responseObject)
-      _ = writeAll(fd: fd, data: errFrame)
-      _ = writeAll(fd: fd, data: Data("data: [DONE]\n\n".utf8))
+        db: db, jobID: initialRow.id, ownerKeyID: key.key_id, cancelOnDisconnect: cancelOnDisconnect)
       return
     }
 
@@ -2525,7 +2750,7 @@ final class APIGatewayHTTPServer {
     while WorkerClient.busyStates.contains(current.state) {
       if isClientDisconnected(fd: fd) {
         cancelJobOnDisconnectIfApplicable(
-          jobID: current.id, ownerKeyID: key.key_id, cancelOnDisconnect: cancelOnDisconnect)
+          db: db, jobID: current.id, ownerKeyID: key.key_id, cancelOnDisconnect: cancelOnDisconnect)
         return
       }
       let nowMono = ProcessInfo.processInfo.systemUptime
@@ -2546,7 +2771,7 @@ final class APIGatewayHTTPServer {
         let keepalive = ": keepalive \(stamp) state=\(current.state)\n\n"
         guard writeAll(fd: fd, data: Data(keepalive.utf8)) else {
           cancelJobOnDisconnectIfApplicable(
-            jobID: current.id, ownerKeyID: key.key_id, cancelOnDisconnect: cancelOnDisconnect)
+            db: db, jobID: current.id, ownerKeyID: key.key_id, cancelOnDisconnect: cancelOnDisconnect)
           return
         }
         lastKeepaliveMono = nowMono
@@ -2557,10 +2782,22 @@ final class APIGatewayHTTPServer {
       let waitStep = min(0.25, min(untilKeepalive, untilDeadline))
       waiter.wait(seconds: waitStep)
 
-      if let refreshed = try? db.getOwnedJob(current.id, ownerKeyID: key.key_id) {
-        current = refreshed
-      } else {
-        break
+      do {
+        if let refreshed = try db.getOwnedJob(current.id, ownerKeyID: key.key_id) {
+          current = refreshed
+        } else {
+          let notFoundErr = GatewayHTTPError.notFound(
+            code: "job_not_found", message: "Job not found.")
+          _ = writeAll(fd: fd, data: encodeSSEData(notFoundErr.responseObject))
+          _ = writeAll(fd: fd, data: Data("data: [DONE]\n\n".utf8))
+          return
+        }
+      } catch {
+        // Transient SQLite contention (e.g. SQLITE_BUSY): back off and retry until deadline instead of aborting stream.
+        auditLog("sse_poll_transient_db_err job=\(current.id) err=\(error.localizedDescription)")
+        let backoff = min(0.2, max(0.05, deadline - ProcessInfo.processInfo.systemUptime))
+        if backoff > 0 { waiter.wait(seconds: backoff) }
+        continue
       }
     }
 
@@ -2693,7 +2930,7 @@ final class APIGatewayHTTPServer {
     }
 
     if let err = row.error, !err.isEmpty {
-      out["error"] = GatewayRedactor.sanitizeText(err)
+      out["error"] = sanitizeGatewayText(err)
     } else {
       out["error"] = NSNull()
     }
@@ -2874,7 +3111,9 @@ final class APIGatewayHTTPServer {
     ]
     let payloadHash = try APIGatewayPromptBuilder.canonicalSHA256(canonicalPayload)
 
+    let db = try QueueStore(inDataDir: client.dataDir)
     let enqueued = try enqueueGatewayJob(
+      db: db,
       key: key,
       endpointScope: "jobs.create",
       idempotencyKey: effectiveIdem,
@@ -2885,7 +3124,6 @@ final class APIGatewayHTTPServer {
       timeoutSeconds: timeoutSeconds
     )
 
-    let db = try QueueStore(inDataDir: client.dataDir)
     let jobObj = try serializeSanitizedJob(
       row: enqueued.row,
       db: db,
@@ -2991,10 +3229,17 @@ final class APIGatewayHTTPServer {
         if nowMono >= deadline { break }
         let step = min(0.25, max(0.05, deadline - nowMono))
         waiter.wait(seconds: step)
-        guard let refreshed = try db.getOwnedJob(jobID, ownerKeyID: key.key_id) else {
-          throw GatewayHTTPError.notFound(code: "job_not_found", message: "Job not found.")
+        do {
+          guard let refreshed = try db.getOwnedJob(jobID, ownerKeyID: key.key_id) else {
+            throw GatewayHTTPError.notFound(code: "job_not_found", message: "Job not found.")
+          }
+          current = refreshed
+        } catch let gwErr as GatewayHTTPError {
+          throw gwErr
+        } catch {
+          auditLog("job_poll_transient_db_err job=\(jobID) err=\(error.localizedDescription)")
+          continue
         }
-        current = refreshed
       }
     }
 

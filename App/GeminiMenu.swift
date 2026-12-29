@@ -629,7 +629,15 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let allowMarked = rules?.markedScriptsEnabled ?? false
     let reviews = allReviews.filter { item in
       guard let script = item.localScript else { return true }
-      return allowMarked && !handledScriptHashes.contains(script.id)
+      guard allowMarked && !handledScriptHashes.contains(script.id) else { return false }
+      if QueueStore.isMarkedScriptBlockedForSession(
+        conversationID: item.conversationID, inDataDir: WorkerPaths.data)
+      {
+        axLog.notice(
+          "Blocked # gemini-worker:run marked local script in non-local API Gateway session")
+        return false
+      }
+      return true
     }
     let cardReviews = reviews.filter { !$0.isLocalScript }
     let localScripts = reviews.filter { $0.isLocalScript }
@@ -710,6 +718,13 @@ final class GeminiMenu: NSObject, NSApplicationDelegate, NSMenuDelegate {
     guard let script = candidate.localScript, !runningLocalScript,
       !attemptedReviews.contains(where: candidate.matches)
     else { return }
+    if QueueStore.isMarkedScriptBlockedForSession(
+      conversationID: candidate.conversationID, inDataDir: WorkerPaths.data)
+    {
+      axLog.notice(
+        "Refused to execute # gemini-worker:run local script for non-local API Gateway session")
+      return
+    }
     axLog.notice("Executing marked local script")
     runningLocalScript = true
     attemptedReviews.append(candidate)

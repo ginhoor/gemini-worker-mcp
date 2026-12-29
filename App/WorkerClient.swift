@@ -3630,6 +3630,8 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
         opts.port = p
       case "--allow-origin":
         opts.allowedOrigins.insert(try nextGW(&i, a))
+      case "--trust-proxy":
+        opts.trustProxy = true
       case "--wait-timeout":
         guard let v = Double(try nextGW(&i, a)), v > 0 else {
           throw CLIUsageError("Invalid --wait-timeout (seconds > 0)")
@@ -3660,12 +3662,12 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
     let intSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: sigQueue)
     intSrc.setEventHandler { server.stop() }
     intSrc.resume()
-    let resolvedHost = opts.host.lowercased() == "localhost" ? "127.0.0.1" : RemoteMCPSecurity.normalizeIP(opts.host)
     let startupInfo: [String: Any] = [
       "listening": true,
-      "host": resolvedHost,
+      "host": server.boundHost,
       "port": Int(server.boundPort),
       "loopback_only": true,
+      "trust_proxy": opts.trustProxy,
     ]
     fputs((try formatWorkerJSON(startupInfo, pretty: false)) + "\n", stderr)
     fflush(stderr)

@@ -108,6 +108,8 @@ final class APIGatewayTests: XCTestCase {
     var tv = timeval(tv_sec: timeoutSeconds, tv_usec: 0)
     _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
     _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    var noSigPipe: Int32 = 1
+    _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
     let rc: Int32
     if isV6 {
@@ -168,7 +170,10 @@ final class APIGatewayTests: XCTestCase {
       var sent = 0
       while sent < payload.count {
         let n = Darwin.write(fd, base.advanced(by: sent), payload.count - sent)
-        if n <= 0 { throw Problem("write failed errno=\(errno)") }
+        if n <= 0 {
+          if errno == EPIPE || errno == ECONNRESET { break }
+          throw Problem("write failed errno=\(errno)")
+        }
         sent += n
       }
     }
@@ -183,6 +188,7 @@ final class APIGatewayTests: XCTestCase {
         break
       } else {
         if errno == EINTR { continue }
+        if errno == ECONNRESET && !raw.isEmpty { break }
         throw Problem("read failed errno=\(errno)")
       }
     }
@@ -1075,5 +1081,451 @@ final class APIGatewayTests: XCTestCase {
       (try uiBlockedResp.json()["error"] as? [String: Any])?["code"] as? String,
       "gemini_ui_blocked"
     )
+  }
+
+  // MARK: - 6. Hardening Regressions (P0/P1/P2 Blind-Review Security Fixes)
+
+  private func sendVerbatimHTTP(
+    host: String = "127.0.0.1",
+    port: UInt16,
+    rawPayload: Data,
+    shutdownWrite: Bool = false,
+    timeoutSeconds: Int = 5
+  ) throws -> RawHTTPResponse {
+    let fd = socket(AF_INET, SOCK_STREAM, 0)
+    guard fd >= 0 else { throw Problem("socket failed") }
+    defer { close(fd) }
+    var tv = timeval(tv_sec: timeoutSeconds, tv_usec: 0)
+    _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    var noSigPipe: Int32 = 1
+    _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = port.bigEndian
+    _ = inet_pton(AF_INET, host, &addr.sin_addr)
+    let rc = withUnsafePointer(to: &addr) { p in
+      p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+        Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+      }
+    }
+    guard rc == 0 else { throw Problem("connect failed errno=\(errno)") }
+    try rawPayload.withUnsafeBytes { ptr in
+      guard let base = ptr.baseAddress else { return }
+      var sent = 0
+      while sent < rawPayload.count {
+        let n = Darwin.write(fd, base.advanced(by: sent), rawPayload.count - sent)
+        if n <= 0 { throw Problem("write failed errno=\(errno)") }
+        sent += n
+      }
+    }
+    if shutdownWrite {
+      _ = Darwin.shutdown(fd, SHUT_WR)
+    }
+    var raw = Data()
+    var buf = [UInt8](repeating: 0, count: 4096)
+    while true {
+      let n = Darwin.read(fd, &buf, buf.count)
+      if n > 0 {
+        raw.append(contentsOf: buf[0..<n])
+      } else if n == 0 {
+        break
+      } else {
+        if errno == EINTR { continue }
+        throw Problem("read failed errno=\(errno)")
+      }
+    }
+    let sep = Data([0x0D, 0x0A, 0x0D, 0x0A])
+    guard let range = raw.range(of: sep),
+      let headStr = String(data: raw[..<range.lowerBound], encoding: .utf8)
+    else {
+      throw Problem("Malformed HTTP response")
+    }
+    let lines = headStr.components(separatedBy: "\r\n")
+    let statusParts = (lines.first ?? "").split(separator: " ")
+    guard statusParts.count >= 2, let status = Int(statusParts[1]) else {
+      throw Problem("Invalid HTTP status line")
+    }
+    var respHeaders: [String: String] = [:]
+    for line in lines.dropFirst() {
+      guard let colon = line.firstIndex(of: ":") else { continue }
+      let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+      let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+      respHeaders[k] = v
+    }
+    return RawHTTPResponse(status: status, headers: respHeaders, rawBody: Data(raw[range.upperBound...]))
+  }
+
+  func testChunkedOverflowTECLConflictDuplicateCLBareLFAndAuditSanitization() throws {
+    let fx = try makeFixture()
+    let key = try APIKeyStore.createKey(
+      in: fx.dataDir, keyID: "sec-http", rpmLimit: 100, maxConcurrentJobs: 5, dailyJobQuota: 100)
+    let (_, port) = try startTestServer(client: fx.client) { opts in
+      opts.maxAuditLogBytes = 1024
+    }
+
+    // 1. P0-1: Chunked 7fffffffffffffff overflow must return 413 cleanly without crashing.
+    let overflowReq =
+      "POST /v1/jobs HTTP/1.1\r\n"
+      + "Host: 127.0.0.1:\(port)\r\n"
+      + "Authorization: Bearer \(key.apiKey)\r\n"
+      + "Transfer-Encoding: chunked\r\n\r\n"
+      + "7fffffffffffffff\r\n"
+    let overflowResp = try sendVerbatimHTTP(port: port, rawPayload: Data(overflowReq.utf8))
+    XCTAssertEqual(overflowResp.status, 413)
+
+    // 2. P0-1: RFC 9112 §6.3 simultaneous Transfer-Encoding + Content-Length -> 400.
+    let teClReq =
+      "POST /v1/jobs HTTP/1.1\r\n"
+      + "Host: 127.0.0.1:\(port)\r\n"
+      + "Authorization: Bearer \(key.apiKey)\r\n"
+      + "Transfer-Encoding: chunked\r\n"
+      + "Content-Length: 5\r\n\r\n"
+      + "0\r\n\r\n"
+    let teClResp = try sendVerbatimHTTP(port: port, rawPayload: Data(teClReq.utf8))
+    XCTAssertEqual(teClResp.status, 400)
+
+    // 3. P0-1: Chunked final chunk without valid CRLF terminator or malformed trailer -> 400.
+    let badFinalChunkReq =
+      "POST /v1/jobs HTTP/1.1\r\n"
+      + "Host: 127.0.0.1:\(port)\r\n"
+      + "Authorization: Bearer \(key.apiKey)\r\n"
+      + "Transfer-Encoding: chunked\r\n\r\n"
+      + "0\r\nXX"
+    let badFinalResp = try sendVerbatimHTTP(
+      port: port, rawPayload: Data(badFinalChunkReq.utf8), shutdownWrite: true)
+    XCTAssertEqual(badFinalResp.status, 400)
+
+    let badTrailerReq =
+      "POST /v1/jobs HTTP/1.1\r\n"
+      + "Host: 127.0.0.1:\(port)\r\n"
+      + "Authorization: Bearer \(key.apiKey)\r\n"
+      + "Transfer-Encoding: chunked\r\n\r\n"
+      + "0\r\nnot-a-valid-trailer\r\n\r\n"
+    let badTrailerResp = try sendVerbatimHTTP(port: port, rawPayload: Data(badTrailerReq.utf8))
+    XCTAssertEqual(badTrailerResp.status, 400)
+
+    // 4. P2-3: Duplicate Content-Length header -> 400.
+    let dupCLReq =
+      "POST /v1/jobs HTTP/1.1\r\n"
+      + "Host: 127.0.0.1:\(port)\r\n"
+      + "Authorization: Bearer \(key.apiKey)\r\n"
+      + "Content-Length: 2\r\n"
+      + "Content-Length: 2\r\n\r\n"
+      + "{}"
+    let dupCLResp = try sendVerbatimHTTP(port: port, rawPayload: Data(dupCLReq.utf8))
+    XCTAssertEqual(dupCLResp.status, 400)
+
+    // 5. P2-3: Bare LF inside request line / headers -> 400.
+    let bareLFReq =
+      "GET /healthz HTTP/1.1\nHost: 127.0.0.1:\(port)\r\n\r\n"
+    let bareLFResp = try sendVerbatimHTTP(port: port, rawPayload: Data(bareLFReq.utf8))
+    XCTAssertEqual(bareLFResp.status, 400)
+
+    // 6. P2-3: Audit log strips control chars and rotates when exceeding maxAuditLogBytes.
+    for i in 0..<25 {
+      _ = try sendJSONHTTP(
+        port: port, method: "GET", path: "/v1/unknown-\(i)%0Ainjected", apiKey: key.apiKey)
+    }
+    let logURL = fx.dataDir.appendingPathComponent("api-gateway.log")
+    let backupURL = fx.dataDir.appendingPathComponent("api-gateway.log.1")
+    XCTAssertTrue(FileManager.default.fileExists(atPath: logURL.path))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: backupURL.path), "Expected audit log rotation")
+    let logContent = try String(contentsOf: logURL, encoding: .utf8)
+    for line in logContent.split(separator: "\n") {
+      XCTAssertTrue(line.hasPrefix("["), "Every audit log line must start with timestamp, no injected lines")
+    }
+  }
+
+  func testXFFSpoofingIgnoredByDefaultTrustProxyUsesRightmostAndFail2BanIsBounded() throws {
+    let fx = try makeFixture()
+    let keyRestricted = try APIKeyStore.createKey(
+      in: fx.dataDir, keyID: "cidr-key", allowedCIDRs: ["198.51.100.0/24"], rpmLimit: 50)
+
+    // 1. Default (trustProxy = false): spoofed X-Forwarded-For matching allowed CIDR MUST be ignored!
+    let (_, portDefault) = try startTestServer(client: fx.client)
+    let spoofDenied = try sendJSONHTTP(
+      port: portDefault,
+      method: "GET",
+      path: "/v1/models",
+      apiKey: keyRestricted.apiKey,
+      headers: [("X-Forwarded-For", "198.51.100.42")]
+    )
+    XCTAssertEqual(spoofDenied.status, 403)
+    XCTAssertEqual(
+      (try spoofDenied.json()["error"] as? [String: Any])?["code"] as? String, "ip_not_allowed")
+
+    // Spoofing random leftmost XFF on repeated auth failures must NOT evade Fail2Ban for real peerIP 127.0.0.1!
+    for idx in 1...4 {
+      let r = try sendJSONHTTP(
+        port: portDefault,
+        method: "GET",
+        path: "/v1/models",
+        apiKey: "gw_sk_cidr-key_wrongsecret\(idx)000000000",
+        headers: [("X-Forwarded-For", "203.0.113.\(idx)")]
+      )
+      XCTAssertEqual(r.status, 401)
+    }
+    // 5th failure overall from 127.0.0.1 (1 CIDR denial + 4 bad secrets) -> now banned even with fresh spoofed XFF!
+    let banned = try sendJSONHTTP(
+      port: portDefault,
+      method: "GET",
+      path: "/v1/models",
+      apiKey: keyRestricted.apiKey,
+      headers: [("X-Forwarded-For", "203.0.113.99")]
+    )
+    XCTAssertEqual(banned.status, 403)
+    XCTAssertEqual(
+      (try banned.json()["error"] as? [String: Any])?["code"] as? String, "ip_temporarily_banned")
+
+    // 2. Opt-in trustProxy = true: merges multiple X-Forwarded-For headers and uses rightmost IP only.
+    let (_, portProxy) = try startTestServer(client: fx.client) { opts in
+      opts.trustProxy = true
+    }
+    // Spoofed leftmost 198.51.100.42, real rightmost 203.0.113.7 -> denied!
+    let proxyLeftSpoof = try sendJSONHTTP(
+      port: portProxy,
+      method: "GET",
+      path: "/v1/models",
+      apiKey: keyRestricted.apiKey,
+      headers: [
+        ("X-Forwarded-For", "198.51.100.42"),
+        ("X-Forwarded-For", "203.0.113.7"),
+      ]
+    )
+    XCTAssertEqual(proxyLeftSpoof.status, 403)
+    // Rightmost 198.51.100.42 -> allowed!
+    let proxyRightAllow = try sendJSONHTTP(
+      port: portProxy,
+      method: "GET",
+      path: "/v1/models",
+      apiKey: keyRestricted.apiKey,
+      headers: [
+        ("X-Forwarded-For", "203.0.113.7"),
+        ("X-Forwarded-For", "198.51.100.42"),
+      ]
+    )
+    XCTAssertEqual(proxyRightAllow.status, 200)
+
+    // 3. P0-2: IPFail2Ban capacity limit & lazy expiry pruning.
+    let f2b = IPFail2Ban(windowSeconds: 10, maxFailures: 2, banSeconds: 20, maxEntries: 32)
+    for i in 0..<120 {
+      f2b.recordFailure("203.0.113.\(i % 250)", now: 100.0 + Double(i) * 0.01)
+    }
+    XCTAssertLessThanOrEqual(f2b.trackedEntryCount, 32)
+    // Advance past windowSeconds -> expired failure entries lazily pruned.
+    XCTAssertFalse(f2b.isBanned("203.0.113.1", now: 500.0))
+    for i in 0..<70 {
+      _ = f2b.isBanned("198.51.100.\(i)", now: 500.0)
+    }
+    XCTAssertEqual(f2b.trackedEntryCount, 0)
+  }
+
+  func testSlowlorisDeadlineConnectionCapSSEConnectionCloseAndReplayDisconnect() throws {
+    let fx = try makeFixture()
+    let key = try APIKeyStore.createKey(
+      in: fx.dataDir, keyID: "conn-key", rpmLimit: 100, maxConcurrentJobs: 5, dailyJobQuota: 100)
+    let (_, port) = try startTestServer(client: fx.client) { opts in
+      opts.readTimeoutSeconds = 0.5
+      opts.maxTotalConnections = 2
+    }
+
+    // 1. P1-1: Slowloris trickle (1 byte every 150ms) must hit 408 within total read deadline.
+    let slowFD = socket(AF_INET, SOCK_STREAM, 0)
+    XCTAssertGreaterThanOrEqual(slowFD, 0)
+    defer { close(slowFD) }
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = port.bigEndian
+    _ = inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
+    XCTAssertEqual(
+      withUnsafePointer(to: &addr) { p in
+        p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+          Darwin.connect(slowFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+      }, 0)
+    var rcvTV = timeval(tv_sec: 3, tv_usec: 0)
+    _ = setsockopt(slowFD, SOL_SOCKET, SO_RCVTIMEO, &rcvTV, socklen_t(MemoryLayout<timeval>.size))
+    var noSigPipe: Int32 = 1
+    _ = setsockopt(slowFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+    let slowStart = ProcessInfo.processInfo.systemUptime
+    for ch in Array("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n".utf8) {
+      var b = ch
+      let w = Darwin.write(slowFD, &b, 1)
+      if w <= 0 { break }
+      Thread.sleep(forTimeInterval: 0.12)
+      if ProcessInfo.processInfo.systemUptime - slowStart > 0.9 { break }
+    }
+    var slowRespBuf = [UInt8](repeating: 0, count: 1024)
+    let slowN = Darwin.read(slowFD, &slowRespBuf, slowRespBuf.count)
+    let slowText = slowN > 0 ? String(decoding: slowRespBuf[0..<slowN], as: UTF8.self) : ""
+    XCTAssertTrue(slowText.contains("408 Request Timeout"), "Slowloris must hit 408; got: \(slowText)")
+
+    // 2. P1-1: Global accept() connection cap (= 2) rejects 3rd concurrent socket with 503.
+    func openHeldSocket() -> Int32 {
+      let fd = socket(AF_INET, SOCK_STREAM, 0)
+      var a = addr
+      _ = withUnsafePointer(to: &a) { p in
+        p.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+          Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        }
+      }
+      return fd
+    }
+    let h1 = openHeldSocket()
+    let h2 = openHeldSocket()
+    defer {
+      close(h1)
+      close(h2)
+    }
+    // Give accept loop a moment to admit h1 and h2.
+    Thread.sleep(forTimeInterval: 0.08)
+    let busyResp = try sendJSONHTTP(port: port, method: "GET", path: "/healthz")
+    XCTAssertEqual(busyResp.status, 503)
+    XCTAssertEqual(
+      (try busyResp.json()["error"] as? [String: Any])?["code"] as? String, "server_busy")
+    close(h1)
+    close(h2)
+    Thread.sleep(forTimeInterval: 0.1)
+
+    // 3. P1-3 & P2-4: SSE returns Connection: close, AND disconnecting an idempotent replay does NOT cancel the shared job!
+    let db = try QueueStore(inDataDir: fx.dataDir)
+    let idem = "replay-disconnect-guard-1"
+    let sharedBody = try JSONSerialization.data(withJSONObject: [
+      "model": "gemini-fast",
+      "stream": true,
+      "messages": [["role": "user", "content": "Shared replay job"]],
+    ])
+    // First caller submits with X-Cancel-On-Disconnect: false so job stays queued.
+    let s1 = openHeldSocket()
+    defer { close(s1) }
+    let req1 =
+      "POST /v1/chat/completions HTTP/1.1\r\n"
+      + "Host: 127.0.0.1:\(port)\r\n"
+      + "Authorization: Bearer \(key.apiKey)\r\n"
+      + "Idempotency-Key: \(idem)\r\n"
+      + "X-Cancel-On-Disconnect: false\r\n"
+      + "Content-Type: application/json\r\n"
+      + "Content-Length: \(sharedBody.count)\r\n\r\n"
+    var pkt1 = Data(req1.utf8)
+    pkt1.append(sharedBody)
+    _ = pkt1.withUnsafeBytes { Darwin.write(s1, $0.baseAddress!, pkt1.count) }
+    var headBuf1 = [UInt8](repeating: 0, count: 1024)
+    let n1 = Darwin.read(s1, &headBuf1, headBuf1.count)
+    let headText1 = String(decoding: headBuf1[0..<max(0, n1)], as: UTF8.self)
+    XCTAssertTrue(headText1.lowercased().contains("connection: close"), "SSE must use Connection: close")
+    close(s1)
+
+    // Second caller replays the same Idempotency-Key (default cancel-on-disconnect=true) and disconnects abruptly!
+    let s2 = openHeldSocket()
+    let req2 =
+      "POST /v1/chat/completions HTTP/1.1\r\n"
+      + "Host: 127.0.0.1:\(port)\r\n"
+      + "Authorization: Bearer \(key.apiKey)\r\n"
+      + "Idempotency-Key: \(idem)\r\n"
+      + "Content-Type: application/json\r\n"
+      + "Content-Length: \(sharedBody.count)\r\n\r\n"
+    var pkt2 = Data(req2.utf8)
+    pkt2.append(sharedBody)
+    _ = pkt2.withUnsafeBytes { Darwin.write(s2, $0.baseAddress!, pkt2.count) }
+    var headBuf2 = [UInt8](repeating: 0, count: 1024)
+    let n2 = Darwin.read(s2, &headBuf2, headBuf2.count)
+    let headText2 = String(decoding: headBuf2[0..<max(0, n2)], as: UTF8.self)
+    XCTAssertTrue(headText2.lowercased().contains("x-idempotent-replayed: true"))
+    close(s2)
+
+    Thread.sleep(forTimeInterval: 0.45)
+    let owned = try db.listOwnedJobs(ownerKeyID: "conn-key", limit: 10)
+    XCTAssertEqual(owned.count, 1)
+    XCTAssertEqual(owned[0].state, "queued", "Disconnecting a replayed SSE connection must NOT cancel shared job")
+  }
+
+  func testQueueStoreSteadyStateZeroWriteLockMarkedScriptSessionBlockRedactorAndRegistryFailClosed() throws {
+    let fx = try makeFixture()
+    let dbURL = fx.dataDir.appendingPathComponent("queue.sqlite")
+
+    // 1. P1-2: Steady-state QueueStore.init performs zero write operations (succeeds while another conn holds BEGIN IMMEDIATE).
+    let writer = try QueueStore(at: dbURL)
+    let uv = QueueStore.intValue(try writer.query("PRAGMA user_version").first?["user_version"])
+    XCTAssertEqual(uv, 2)
+    try writer.exec("BEGIN IMMEDIATE")
+    let t0 = ProcessInfo.processInfo.systemUptime
+    let reader = try QueueStore(at: dbURL)
+    let elapsed = ProcessInfo.processInfo.systemUptime - t0
+    XCTAssertLessThan(elapsed, 0.5, "Steady-state QueueStore.init must not wait for write lock")
+    _ = try reader.query("SELECT COUNT(*) AS c FROM jobs")
+    try writer.exec("COMMIT")
+
+    // 2. P1-4: Non-local owner sessions hard-block # gemini-worker:run even when autoRunMarkedScripts is enabled.
+    var yoloRules = ApprovalRules()
+    yoloRules.autoAllowAllCommands = true
+    yoloRules.autoRunMarkedScripts = true
+    yoloRules.autoApproveMarkedScripts = true
+    XCTAssertTrue(yoloRules.autoApprovesUnderYolo("echo hi", isLocalScript: true, ownerKeyID: "local"))
+    XCTAssertFalse(yoloRules.autoApprovesUnderYolo("echo hi", isLocalScript: true, ownerKeyID: "ext-key"))
+
+    try writer.exec(
+      """
+      INSERT INTO jobs(id, created, changed, state, request, conversation, owner_key_id)
+      VALUES('extjob1', 1, 2, 'done', '{}', 'sidebar.conversation.ext1', 'ext-key'),
+            ('locjob1', 1, 2, 'done', '{}', 'sidebar.conversation.loc1', 'local')
+      """
+    )
+    XCTAssertTrue(
+      QueueStore.isMarkedScriptBlockedForSession(
+        conversationID: "sidebar.conversation.ext1", inDataDir: fx.dataDir))
+    XCTAssertFalse(
+      QueueStore.isMarkedScriptBlockedForSession(
+        conversationID: "sidebar.conversation.loc1", inDataDir: fx.dataDir))
+    XCTAssertFalse(
+      QueueStore.isMarkedScriptBlockedForSession(conversationID: nil, inDataDir: fx.dataDir))
+    try writer.exec(
+      """
+      INSERT INTO jobs(id, created, changed, state, request, conversation, owner_key_id)
+      VALUES('extrun1', 3, 4, 'running', '{}', NULL, 'ext-key')
+      """
+    )
+    XCTAssertTrue(
+      QueueStore.isMarkedScriptBlockedForSession(conversationID: nil, inDataDir: fx.dataDir),
+      "Unknown conversation must fail-closed while any non-local job is in-flight")
+
+    // 3. P1-5: SecretRedactor underscore / trailing-dash boundary + GatewayRedactor space-containing paths.
+    let underscoredKey = "prefix_gw_sk_team-a_abcDEF0123456789-_"
+    let trailingDashKey = "token=gw_sk_team-a_abcDEF0123456789-"
+    XCTAssertEqual(SecretRedactor.detectBlockedOutboundSecret(in: underscoredKey), "worker_api_key")
+    XCTAssertEqual(SecretRedactor.detectBlockedOutboundSecret(in: trailingDashKey), "worker_api_key")
+    XCTAssertFalse(SecretRedactor.redactForLogs(underscoredKey).contains("abcDEF0123456789"))
+    XCTAssertFalse(SecretRedactor.redactForLogs(trailingDashKey).contains("abcDEF0123456789"))
+
+    let spacedPathMsg =
+      "Failed at /Users/alice/Library/Application Support/Gemini Worker/queue.sqlite and /Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker and /tmp/My Custom Data/api-keys.json"
+    let sanitized = GatewayRedactor.sanitizeText(spacedPathMsg, extraPaths: ["/tmp/My Custom Data"])
+    XCTAssertFalse(sanitized.contains("Application Support"))
+    XCTAssertFalse(sanitized.contains("Gemini Worker"))
+    XCTAssertFalse(sanitized.contains("Worker.app"))
+    XCTAssertFalse(sanitized.contains("My Custom Data"))
+    XCTAssertTrue(sanitized.contains("[REDACTED:path]"))
+
+    // 4. P2-1: Corrupt api-keys.json fails closed (never falls back to stale cached registry) and recovers when repaired.
+    let minted = try APIKeyStore.createKey(in: fx.dataDir, keyID: "reg-key", rpmLimit: 50)
+    let (_, port) = try startTestServer(client: fx.client)
+    let okBefore = try sendJSONHTTP(port: port, method: "GET", path: "/v1/models", apiKey: minted.apiKey)
+    XCTAssertEqual(okBefore.status, 200)
+
+    let regURL = APIKeyStore.registryURL(in: fx.dataDir)
+    let backupBytes = try Data(contentsOf: regURL)
+    try Data("{corrupt_json".utf8).write(to: regURL, options: .atomic)
+    let failClosedResp = try sendJSONHTTP(
+      port: port, method: "GET", path: "/v1/models", apiKey: minted.apiKey)
+    XCTAssertEqual(failClosedResp.status, 401, "Corrupt api-keys.json must fail-closed, not reuse stale cache")
+    let logText = try String(contentsOf: fx.dataDir.appendingPathComponent("api-gateway.log"), encoding: .utf8)
+    XCTAssertTrue(logText.contains("registry_load_failed"))
+
+    try backupBytes.write(to: regURL, options: .atomic)
+    let okAfterRepair = try sendJSONHTTP(
+      port: port, method: "GET", path: "/v1/models", apiKey: minted.apiKey)
+    XCTAssertEqual(okAfterRepair.status, 200)
   }
 }

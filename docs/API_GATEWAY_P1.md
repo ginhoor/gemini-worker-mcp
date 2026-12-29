@@ -11,7 +11,7 @@ Phase 1 bridges standard OpenAI-compatible HTTP clients and asynchronous polling
 - **Multi-Key Digested Credentials (`api-keys.json`)**:
   - Keys use the format `gw_sk_<key_id>_<32B_base64url>` (`key_id` matches `^[a-z0-9][a-z0-9-]{1,23}$`; `"local"` is reserved for local CLI/MCP jobs).
   - Plaintext secrets are returned **once** at creation time; disk storage (`<dataDir>/api-keys.json`, mode `0600`) persists only a 128-bit random `salt` and `HMAC-SHA256(salt, secret)`.
-  - Supports scopes (`chat`, `media`, `jobs:read`, `usage:read`), IPv4/IPv6 CIDR allowlists (`X-Forwarded-For` trusted only from loopback proxies), optional TTL expiry, instant revocation, and per-IP Fail2Ban (`5` auth failures in `5 min` → `15 min` `403 ip_temporarily_banned`).
+  - Supports scopes (`chat`, `media`, `jobs:read`, `usage:read`), IPv4/IPv6 CIDR allowlists (`X-Forwarded-For` is ignored by default; pass `--trust-proxy` only behind a local loopback reverse proxy to trust the rightmost valid IP), optional TTL expiry, instant revocation, and per-IP Fail2Ban (`5` auth failures in `5 min` → `15 min` `403 ip_temporarily_banned`, bounded in-memory table with lazy expiry).
   - Passing credentials in URL query parameters (`?api_key=`, `?token=`, etc.) is unconditionally rejected (`401 invalid_api_key`).
 - **Tenant Isolation (`404 job_not_found`)**:
   - `queue.sqlite` adds `owner_key_id TEXT NOT NULL DEFAULT 'local'` (migrated idempotently in place for existing databases).
@@ -19,7 +19,7 @@ Phase 1 bridges standard OpenAI-compatible HTTP clients and asynchronous polling
   - Cross-key reads, cancellations, and `parent_job_id` continuations always return `404 job_not_found` so callers cannot probe foreign job IDs.
 - **Hard-Blocked Capabilities on HTTP Gateway**:
   - `mode = "task"`, `kind = "task"`, `project`, `folder`, `output_dir`, `attachments`, and `file://` URLs return `400 forbidden_parameter`.
-  - Protocol execution directives (`# gemini-worker:run`, `# gemini-ax:run`) return `400 forbidden_directive`.
+  - Protocol execution directives (`# gemini-worker:run`, `# gemini-ax:run`) return `400 forbidden_directive` on input, and the desktop approval monitor (`GeminiAX` / `GeminiMenu` / `ApprovalRules`) also hard-blocks local script interception/execution for any non-`local` (`owner_key_id != 'local'`) conversation even if `autoRunMarkedScripts` is enabled locally.
   - Outbound prompts containing private keys or Worker credentials (`gw_sk_...`, `gwk_...`, `gwt1....`, PEM blocks) return `400 secret_in_prompt`.
   - Host filesystem paths, internal conversation IDs, and raw `usage.json` lines are stripped from all HTTP responses and `<dataDir>/api-gateway.log` (`0600`).
 

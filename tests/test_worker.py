@@ -256,7 +256,10 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
         self.assertEqual(canceled["state"], "canceled")
 
     def test_task_fixed_home_and_project_overlap_wait_reason(self) -> None:
-        home_tmp = Path(tempfile.mkdtemp(prefix="gw-proj-", dir=str(Path.home())))
+        import pwd
+
+        real_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+        home_tmp = Path(tempfile.mkdtemp(prefix="gw-proj-", dir=str(real_home)))
         self.addCleanup(lambda: (sub_a.rmdir() if sub_a.exists() else None, sub_b.rmdir() if sub_b.exists() else None, home_tmp.rmdir() if home_tmp.exists() else None))
         sub_a = home_tmp / "a"
         sub_b = home_tmp / "b"
@@ -273,8 +276,6 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
             self._run_cli("submit", "--mode", "task", "--project", str(sub_b), "--prompt", "work b").stdout
         )
 
-        import pwd
-        real_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
         self.assertEqual(j1["folder"], str(real_home))
         self.assertEqual(j1["project"], str(sub_a.resolve()))
         self.assertEqual(j2["wait_reason"], "project_overlap")

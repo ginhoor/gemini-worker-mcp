@@ -750,6 +750,88 @@ class APIGatewayIntegrationTest(unittest.TestCase):
         self.assertNotIn(key_b, log_text)
         self.assertNotIn(str(self.data_dir), log_text)
 
+        # Verify SSE response uses Connection: close (matches non-chunked EOF framing).
+        sse_sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        sse_body = json.dumps(
+            {
+                "model": "gemini-fast",
+                "stream": True,
+                "messages": [{"role": "user", "content": "check sse connection header"}],
+            }
+        ).encode("utf-8")
+        sse_req = (
+            f"POST /v1/chat/completions HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n"
+            f"Authorization: Bearer {key_a}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(sse_body)}\r\n\r\n"
+        ).encode("utf-8") + sse_body
+        sse_sock.sendall(sse_req)
+        sse_raw = b""
+        while True:
+            chunk = sse_sock.recv(4096)
+            if not chunk:
+                break
+            sse_raw += chunk
+        sse_sock.close()
+        sse_head = sse_raw.split(b"\r\n\r\n", 1)[0].decode("utf-8", errors="replace").lower()
+        self.assertIn("connection: close", sse_head)
+
+        gw_proc.terminate()
+        self.assertEqual(gw_proc.wait(timeout=5), 0)
+
+    def test_ipv6_loopback_cli_bind_and_healthz(self) -> None:
+        assert self._bin_path is not None
+        key_out = json.loads(
+            self._run_cli("api-key", "create", "--key-id", "ipv6-client", "--rpm", "20").stdout
+        )
+        api_key = key_out["api_key"]
+        gw_proc = subprocess.Popen(
+            [str(self._bin_path), "api-gateway", "--host", " ::1 ", "--port", "0"],
+            stdin=subprocess.DEVNULL,
+            env=self._env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        def cleanup_v6() -> None:
+            if gw_proc.poll() is None:
+                gw_proc.terminate()
+                try:
+                    gw_proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    gw_proc.kill()
+                    gw_proc.wait(timeout=3)
+            for s in (gw_proc.stdout, gw_proc.stderr):
+                if s and not s.closed:
+                    s.close()
+
+        self.addCleanup(cleanup_v6)
+        assert gw_proc.stderr is not None
+        startup_line = gw_proc.stderr.readline().strip()
+        info = json.loads(startup_line)
+        self.assertTrue(info["listening"])
+        self.assertEqual(info["host"], "::1")
+        self.assertFalse(info["trust_proxy"])
+        v6_port = int(info["port"])
+        self.assertGreater(v6_port, 0)
+
+        with socket.create_connection(("::1", v6_port), timeout=5) as s:
+            s.sendall(
+                f"GET /v1/models HTTP/1.1\r\nHost: [::1]:{v6_port}\r\nAuthorization: Bearer {api_key}\r\nConnection: close\r\n\r\n".encode(
+                    "utf-8"
+                )
+            )
+            chunks = []
+            while True:
+                data = s.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+        resp = b"".join(chunks).decode("utf-8", errors="replace")
+        self.assertTrue(resp.startswith("HTTP/1.1 200 OK"), resp[:120])
+
         gw_proc.terminate()
         self.assertEqual(gw_proc.wait(timeout=5), 0)
 

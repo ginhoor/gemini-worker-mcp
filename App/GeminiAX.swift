@@ -659,15 +659,18 @@ enum ReviewTarget {
 struct CommandReview {
     let target: ReviewTarget
     let command: String
+    let conversationID: String?
 
-    init(prompt: Prompt, command: String = "") {
+    init(prompt: Prompt, command: String = "", conversationID: String? = nil) {
         self.target = .geminiCard(prompt)
         self.command = command
+        self.conversationID = conversationID
     }
 
-    init(localScript: MarkedLocalScript) {
+    init(localScript: MarkedLocalScript, conversationID: String? = nil) {
         self.target = .localScript(localScript)
         self.command = localScript.command
+        self.conversationID = conversationID
     }
 
     var isLocalScript: Bool {
@@ -1327,11 +1330,16 @@ final class Monitor {
         return (foundPrompt, scripts)
     }
 
-    private func findPrompts() -> (windowCount: Int, containers: [AXUIElement], prompts: [Prompt], scripts: [MarkedLocalScript]) {
+    private func findPrompts() -> (
+        windowCount: Int,
+        containers: [AXUIElement],
+        prompts: [Prompt],
+        scripts: [(script: MarkedLocalScript, conversationID: String?)]
+    ) {
         let windows = geminiMainWindows(application)
         var containers: [AXUIElement] = []
         var prompts: [Prompt] = []
-        var scripts: [MarkedLocalScript] = []
+        var scripts: [(script: MarkedLocalScript, conversationID: String?)] = []
         var seenScriptIDs: Set<String> = []
         for window in windows {
             if let sheetPrompt = findGeminiMCPConnectSheet(in: window) {
@@ -1340,16 +1348,21 @@ final class Monitor {
                 prompts.append(sheetPrompt)
                 continue
             }
+            let selectedConvID = Sidebar.selectedID(in: window)
+            let allowScriptsForWindow =
+                readScriptsEnabled
+                && !QueueStore.isMarkedScriptBlockedForSession(
+                    conversationID: selectedConvID, inDataDir: WorkerPaths.data)
             let root = Node(window)
             if let conversation = findConversation(in: root) {
                 containers.append(window)
                 let found = findRecentItems(
-                    in: conversation, watching: &containers, readScripts: readScriptsEnabled)
+                    in: conversation, watching: &containers, readScripts: allowScriptsForWindow)
                 if let prompt = found.prompt {
                     prompts.append(prompt)
                 }
                 for script in found.scripts where seenScriptIDs.insert(script.id).inserted {
-                    scripts.append(script)
+                    scripts.append((script, selectedConvID))
                 }
                 continue
             }
@@ -1361,8 +1374,10 @@ final class Monitor {
             while let node = stack.popLast(), remaining > 0,
                   ProcessInfo.processInfo.systemUptime - started < 1.2 {
                 remaining -= 1
-                if let script = markedScript(in: node), seenScriptIDs.insert(script.id).inserted {
-                    scripts.append(script)
+                if allowScriptsForWindow,
+                   let script = markedScript(in: node),
+                   seenScriptIDs.insert(script.id).inserted {
+                    scripts.append((script, selectedConvID))
                 }
                 guard !node.children.isEmpty else { continue }
                 if observableRoles.contains(node.role) || node.children.count > 12 {
@@ -1411,8 +1426,9 @@ final class Monitor {
             cardCount += 1
             reviews.append(CommandReview(prompt: prompt, command: prompt.reviewText ?? prompt.title ?? ""))
         }
-        for script in scripts {
-            reviews.append(CommandReview(localScript: script))
+        for item in scripts {
+            reviews.append(
+                CommandReview(localScript: item.script, conversationID: item.conversationID))
         }
         if let onPrompts {
             DispatchQueue.main.async { onPrompts(cardCount, reviews) }

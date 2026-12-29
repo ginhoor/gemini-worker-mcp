@@ -31,7 +31,7 @@ enum SecretRedactor {
       ),
       (
         "worker_api_key",
-        #"\bgw_sk_[A-Za-z0-9_-]{12,}\b"#,
+        #"(?<![A-Za-z0-9])gw_sk_[a-z0-9][a-z0-9-]{1,23}_[A-Za-z0-9_-]{16,}"#,
         true
       ),
       (
@@ -117,16 +117,37 @@ enum PromptDirectiveGuard {
 }
 
 enum GatewayRedactor {
+  private static let spacedMacOSPathRegex: NSRegularExpression? = try? NSRegularExpression(
+    pattern:
+      #"(?:~\/|\/(?:Users|Library|Applications|Volumes|private|var|tmp)\/)[^\r\n"'`<>()\[\]{}]*?(?:Application Support\/Gemini(?: Desktop)? Worker(?:\/[^\s"'`<>()\[\]{}:;,]*)*|Gemini Worker\.app(?:\/[^\s"'`<>()\[\]{}:;,]*)*)"#,
+    options: []
+  )
+  private static let knownSpacedSegmentRegex: NSRegularExpression? = try? NSRegularExpression(
+    pattern:
+      #"(?:Application Support\/Gemini(?: Desktop)? Worker|Gemini Worker\.app)(?:\/[^\s"'`<>()\[\]{}:;,]*)*"#,
+    options: []
+  )
   private static let hostPathRegex: NSRegularExpression? = try? NSRegularExpression(
     pattern: #"(?:~\/|\/(?:Users|private|var|tmp|Applications|Volumes|etc|opt|Library)\/)[^\s"'`<>()\[\]{}]*"#,
     options: []
   )
 
-  /// Scrub both secrets and host filesystem paths before emitting text over the HTTP API Gateway.
-  static func sanitizeText(_ text: String) -> String {
+  /// Scrub both secrets and host filesystem paths (including space-containing macOS paths and caller `dataDir`)
+  /// before emitting text over the HTTP API Gateway or writing `api-gateway.log`.
+  static func sanitizeText(_ text: String, extraPaths: [String] = []) -> String {
     guard !text.isEmpty else { return text }
     var out = SecretRedactor.redactForLogs(text)
-    if let rx = hostPathRegex {
+    let normalizedExtra = extraPaths
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { !$0.isEmpty }
+      .sorted { $0.count > $1.count }
+    for path in normalizedExtra {
+      let trimmed = path.hasSuffix("/") ? String(path.dropLast()) : path
+      if !trimmed.isEmpty && out.contains(trimmed) {
+        out = out.replacingOccurrences(of: trimmed, with: "[REDACTED:path]")
+      }
+    }
+    for rx in [spacedMacOSPathRegex, knownSpacedSegmentRegex, hostPathRegex].compactMap({ $0 }) {
       let range = NSRange(out.startIndex..<out.endIndex, in: out)
       if rx.firstMatch(in: out, options: [], range: range) != nil {
         out = rx.stringByReplacingMatches(

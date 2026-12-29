@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 // MARK: - Multi-Key Credential Store, Constant-Time Auth & Per-Key Rate Limiter
@@ -237,6 +238,26 @@ enum APIKeyStore {
     throw Problem("Failed to allocate unique key_id.")
   }
 
+  private static func withRegistryLock<T>(in dataDir: URL, _ body: () throws -> T) throws -> T {
+    let fm = FileManager.default
+    try fm.createDirectory(
+      at: dataDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    let lockURL = dataDir.appendingPathComponent("api-keys.lock")
+    let fd = Darwin.open(lockURL.path, O_CREAT | O_RDWR, 0o600)
+    guard fd >= 0 else {
+      throw Problem("Failed to open API key registry lock (errno=\(errno)).")
+    }
+    defer {
+      _ = flock(fd, LOCK_UN)
+      Darwin.close(fd)
+    }
+    while flock(fd, LOCK_EX) != 0 {
+      if errno == EINTR { continue }
+      throw Problem("Failed to lock API key registry (errno=\(errno)).")
+    }
+    return try body()
+  }
+
   static func createKey(
     in dataDir: URL,
     keyID rawKeyID: String? = nil,
@@ -270,51 +291,53 @@ enum APIKeyStore {
 
     let scopes = try parseScopes(rawScopes)
     let cidrs = try parseCIDRs(rawCIDRs)
-    var registry = try loadRegistry(in: dataDir)
-    let existingIDs = Set(registry.keys.map(\.key_id))
+    return try withRegistryLock(in: dataDir) {
+      var registry = try loadRegistry(in: dataDir)
+      let existingIDs = Set(registry.keys.map(\.key_id))
 
-    let keyID: String
-    if let rawKeyID, !rawKeyID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-      let validated = try validateKeyID(rawKeyID)
-      guard !existingIDs.contains(validated) else {
-        throw Problem("API key '\(validated)' already exists.")
+      let keyID: String
+      if let rawKeyID, !rawKeyID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let validated = try validateKeyID(rawKeyID)
+        guard !existingIDs.contains(validated) else {
+          throw Problem("API key '\(validated)' already exists.")
+        }
+        keyID = validated
+      } else {
+        keyID = try generateKeyID(existing: existingIDs)
       }
-      keyID = validated
-    } else {
-      keyID = try generateKeyID(existing: existingIDs)
+
+      let cleanedLabel =
+        (rawLabel?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
+          $0.isEmpty ? nil : String($0.prefix(80))
+        } ?? keyID
+
+      let secretBytes = try RemoteMCPSecurity.randomBytes(32)
+      let secretPart = RemoteMCPSecurity.base64URLEncode(secretBytes)
+      let salt = RemoteMCPSecurity.hexString(try RemoteMCPSecurity.randomBytes(16))
+      let digest = computeSecretDigest(salt: salt, secret: secretPart)
+
+      let record = APIKeyRecord(
+        key_id: keyID,
+        label: cleanedLabel,
+        salt: salt,
+        secret_sha256: digest,
+        scopes: scopes,
+        allowed_cidrs: cidrs,
+        rpm_limit: rpmLimit,
+        max_concurrent_jobs: maxConcurrentJobs,
+        daily_job_quota: dailyJobQuota,
+        daily_media_quota: dailyMediaQuota,
+        enabled: true,
+        created_at: nowTS,
+        expires_at: expiresAt,
+        revoked_at: nil
+      )
+      registry.keys.append(record)
+      try saveRegistry(registry, in: dataDir)
+
+      let fullKey = "gw_sk_\(keyID)_\(secretPart)"
+      return MintedAPIKey(apiKey: fullKey, record: record)
     }
-
-    let cleanedLabel =
-      (rawLabel?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
-        $0.isEmpty ? nil : String($0.prefix(80))
-      } ?? keyID
-
-    let secretBytes = try RemoteMCPSecurity.randomBytes(32)
-    let secretPart = RemoteMCPSecurity.base64URLEncode(secretBytes)
-    let salt = RemoteMCPSecurity.hexString(try RemoteMCPSecurity.randomBytes(16))
-    let digest = computeSecretDigest(salt: salt, secret: secretPart)
-
-    let record = APIKeyRecord(
-      key_id: keyID,
-      label: cleanedLabel,
-      salt: salt,
-      secret_sha256: digest,
-      scopes: scopes,
-      allowed_cidrs: cidrs,
-      rpm_limit: rpmLimit,
-      max_concurrent_jobs: maxConcurrentJobs,
-      daily_job_quota: dailyJobQuota,
-      daily_media_quota: dailyMediaQuota,
-      enabled: true,
-      created_at: nowTS,
-      expires_at: expiresAt,
-      revoked_at: nil
-    )
-    registry.keys.append(record)
-    try saveRegistry(registry, in: dataDir)
-
-    let fullKey = "gw_sk_\(keyID)_\(secretPart)"
-    return MintedAPIKey(apiKey: fullKey, record: record)
   }
 
   static func listKeys(in dataDir: URL) throws -> [APIKeyRecord] {
@@ -327,16 +350,18 @@ enum APIKeyStore {
     nowTS: Double = Date().timeIntervalSince1970
   ) throws -> APIKeyRecord {
     let keyID = try validateKeyID(rawKeyID)
-    var registry = try loadRegistry(in: dataDir)
-    guard let idx = registry.keys.firstIndex(where: { $0.key_id == keyID }) else {
-      throw Problem("Unknown key_id '\(keyID)'.")
+    return try withRegistryLock(in: dataDir) {
+      var registry = try loadRegistry(in: dataDir)
+      guard let idx = registry.keys.firstIndex(where: { $0.key_id == keyID }) else {
+        throw Problem("Unknown key_id '\(keyID)'.")
+      }
+      registry.keys[idx].enabled = false
+      if registry.keys[idx].revoked_at == nil {
+        registry.keys[idx].revoked_at = nowTS
+      }
+      try saveRegistry(registry, in: dataDir)
+      return registry.keys[idx]
     }
-    registry.keys[idx].enabled = false
-    if registry.keys[idx].revoked_at == nil {
-      registry.keys[idx].revoked_at = nowTS
-    }
-    try saveRegistry(registry, in: dataDir)
-    return registry.keys[idx]
   }
 
   static func parseToken(_ token: String) -> (keyID: String, secret: String)? {
