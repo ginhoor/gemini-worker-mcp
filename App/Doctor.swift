@@ -325,10 +325,21 @@ enum WorkerDoctor {
       shellLogDirMode = String(format: "%04o", mode)
       shellLogDirSecure = (mode == 0o700)
     }
+    var shellConfigValid = true
+    var shellConfigError: String? = nil
+    do {
+      try shellMCPCfg.validate()
+    } catch let e as Problem {
+      shellConfigValid = false
+      shellConfigError = e.message
+    } catch {
+      shellConfigValid = false
+      shellConfigError = error.localizedDescription
+    }
     let shellCheckStatus: String
     if !shellMCPCfg.enabled {
-      shellCheckStatus = "info"
-    } else if shellRootsCount == 0 || missingShellRootsCount > 0 || shellLogDirSecure == false {
+      shellCheckStatus = shellConfigValid ? "info" : "warn"
+    } else if !shellConfigValid || shellRootsCount == 0 || missingShellRootsCount > 0 || shellLogDirSecure == false {
       shellCheckStatus = "warn"
     } else {
       shellCheckStatus = "ok"
@@ -336,16 +347,21 @@ enum WorkerDoctor {
     addCheck(
       "shell_mcp",
       shellCheckStatus,
-      "enabled=\(shellMCPCfg.enabled), allowed_roots_count=\(shellRootsCount), missing_roots=\(missingShellRootsCount), rg_available=\(rgAvailable), log_dir_exists=\(shellLogDirExists)"
+      "enabled=\(shellMCPCfg.enabled), config_valid=\(shellConfigValid), allowed_roots_count=\(shellRootsCount), missing_roots=\(missingShellRootsCount), rg_available=\(rgAvailable), log_dir_exists=\(shellLogDirExists)"
         + (shellLogDirMode.map { ", log_dir_mode=\($0)" } ?? "")
+        + (shellConfigError.map { ", config_error=\($0)" } ?? "")
     )
     var shellMCPInfo: [String: Any] = [
       "enabled": shellMCPCfg.enabled,
+      "config_valid": shellConfigValid,
       "allowed_roots_count": shellRootsCount,
       "missing_allowed_roots_count": missingShellRootsCount,
       "rg_available": rgAvailable,
       "log_dir_exists": shellLogDirExists,
     ]
+    if let shellConfigError {
+      shellMCPInfo["config_error"] = shellConfigError
+    }
     if let shellLogDirMode {
       shellMCPInfo["log_dir_mode"] = shellLogDirMode
     }

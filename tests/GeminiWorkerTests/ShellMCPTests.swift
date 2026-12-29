@@ -491,6 +491,20 @@ final class ShellMCPTests: XCTestCase {
     let readOutput = try XCTUnwrap(readRes["output"] as? String)
     XCTAssertTrue(readOutput.contains("let token = CancelToken()"))
     XCTAssertTrue(readOutput.contains("let globalToken = monitor()"))
+    XCTAssertFalse(readOutput.contains(syntheticGoogleKey), "read_files must redact high-confidence API key")
+    XCTAssertTrue(readOutput.contains("[REDACTED:google_api_key]"))
+
+    let searchRes = try ShellMCPFileTools.rgSearch(
+      pattern: "CancelToken|sampleKey",
+      cwd: workspaceDir.path,
+      glob: "*.swift",
+      maxMatches: 10,
+      config: cfg
+    )
+    let searchOutput = try XCTUnwrap(searchRes["output"] as? String)
+    XCTAssertTrue(searchOutput.contains("let token = CancelToken()"))
+    XCTAssertFalse(searchOutput.contains(syntheticGoogleKey), "rg_search must redact high-confidence API key")
+    XCTAssertTrue(searchOutput.contains("[REDACTED:google_api_key]"))
 
     // In host_exec log output, normal Swift variables stay intact while high-confidence API keys redact.
     let executor = ShellMCPExecutor(dataDir: dataDir, auditLogURL: auditURL)
@@ -671,5 +685,349 @@ final class ShellMCPTests: XCTestCase {
     let runnerRes = await LocalScriptRunner.run("echo runner-ok", timeout: 5)
     XCTAssertTrue(runnerRes.succeeded)
     XCTAssertEqual(runnerRes.output, "runner-ok")
+  }
+
+  // R1-1: Ancestor symlink swap blocked by openat/O_NOFOLLOW directory walk
+  func testAncestorSymlinkSwapAndGitGlobAndProtectedSubdirBlocked() throws {
+    let cfg = makeEnabledConfig()
+    let realSub = workspaceDir.appendingPathComponent("real_sub", isDirectory: true)
+    try FileManager.default.createDirectory(at: realSub, withIntermediateDirectories: true)
+    try "inside".write(to: realSub.appendingPathComponent("note.txt"), atomically: true, encoding: .utf8)
+
+    // Symlink directory inside workspace pointing outside
+    let linkDir = workspaceDir.appendingPathComponent("escape_dir")
+    try "outside".write(
+      to: evilSiblingDir.appendingPathComponent("note.txt"), atomically: true, encoding: .utf8)
+    try FileManager.default.createSymbolicLink(
+      atPath: linkDir.path, withDestinationPath: evilSiblingDir.path)
+
+    XCTAssertThrowsError(
+      try ShellMCPPolicy.openVerifiedDirectoryFD(for: linkDir.path, allowedRoots: cfg.allowedRoots)
+    )
+    XCTAssertThrowsError(
+      try ShellMCPFileTools.readFiles(
+        paths: [linkDir.appendingPathComponent("note.txt").path],
+        startLine: nil, endLine: nil, config: cfg)
+    )
+
+    // Protected cwd subdir directly inside allowed_roots is rejected
+    let awsDir = workspaceDir.appendingPathComponent(".aws", isDirectory: true)
+    try FileManager.default.createDirectory(at: awsDir, withIntermediateDirectories: true)
+    try "aws_secret_access_key=abc".write(
+      to: awsDir.appendingPathComponent("config"), atomically: true, encoding: .utf8)
+    XCTAssertThrowsError(
+      try ShellMCPFileTools.rgSearch(
+        pattern: "abc", cwd: awsDir.path, glob: nil, maxMatches: 10, config: cfg)
+    ) { err in
+      let msg = (err as? Problem)?.message ?? "\(err)"
+      XCTAssertTrue(msg.contains("[SECRET_PATH_BLOCKED]"), msg)
+    }
+
+    // Escaping glob and git magic pathspecs rejected
+    for badGlob in ["../work-evil/*", ":(top)tests/*", "/etc/*"] {
+      XCTAssertThrowsError(
+        try ShellMCPFileTools.rgSearch(
+          pattern: "x", cwd: workspaceDir.path, glob: badGlob, maxMatches: 10, config: cfg),
+        "Expected bad glob rejected: \(badGlob)"
+      ) { err in
+        let msg = (err as? Problem)?.message ?? "\(err)"
+        XCTAssertTrue(msg.contains("[INVALID_PARAM]"), msg)
+      }
+    }
+  }
+
+  // R1-2: Expanded command blocklist bypasses (subshell, newline, env assignment, obfuscation, security, launchctl)
+  func testCommandPolicyBypassesBlocked() throws {
+    let bypasses = [
+      "(sudo id)",
+      "echo ok\nsudo id",
+      "  sudo id",
+      "X=1 sudo id",
+      "s\\udo id",
+      "env shutdown -h now",
+      "git p\"u\"sh",
+      "git p'u'sh origin main",
+      "(rm -rf /)",
+      "rm -rf \"/\"",
+      "security -q dump-keychain",
+      "security find-internet-password -s example.com",
+      "launchctl bootout gui/501/com.example.agent",
+    ]
+    for cmd in bypasses {
+      XCTAssertThrowsError(
+        try ShellMCPPolicy.validateCommand(cmd),
+        "Bypass command must be blocked: \(cmd)"
+      ) { err in
+        let msg = (err as? Problem)?.message ?? "\(err)"
+        XCTAssertTrue(msg.contains("[COMMAND_BLOCKED]"), "Wrong error for '\(cmd)': \(msg)")
+      }
+    }
+  }
+
+  // R1-3: HOME startup-file injection blocked via env policy and `zsh -f`
+  func testHomeEnvInjectionAndZshStartupFilesBlocked() throws {
+    let cfg = makeEnabledConfig()
+    XCTAssertThrowsError(
+      try ShellMCPPolicy.sanitizeEnvironment(
+        base: ["HOME": tmpDir.path],
+        defaults: [:],
+        overridesJSON: "{\"HOME\":\"\(evilSiblingDir.path)\"}"
+      )
+    ) { err in
+      let msg = (err as? Problem)?.message ?? "\(err)"
+      XCTAssertTrue(msg.contains("[ENV_KEY_BLOCKED]"), msg)
+    }
+
+    // Even if base HOME has a malicious .zshenv, `zsh -f` must NOT source it.
+    let fakeHome = tmpDir.appendingPathComponent("fakehome", isDirectory: true)
+    try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+    let markerFile = workspaceDir.appendingPathComponent("zshenv_ran")
+    try "touch \"\(markerFile.path)\"\n".write(
+      to: fakeHome.appendingPathComponent(".zshenv"), atomically: true, encoding: .utf8)
+
+    let env = try ShellMCPPolicy.sanitizeEnvironment(base: ["HOME": fakeHome.path, "PATH": "/usr/bin:/bin"])
+    let res = ProcessGroupLauncher.runSync(
+      executable: "/bin/zsh",
+      arguments: ["-f", "-c", "echo clean"],
+      cwd: workspaceDir.path,
+      environment: env,
+      timeout: 5,
+      maxCaptureBytes: 4096
+    )
+    XCTAssertEqual(res.exitCode, 0)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: markerFile.path), "zsh -f must skip .zshenv")
+
+    // Additional runtime injection keys blocked
+    for badKey in ["FPATH", "PYTHONPATH", "NODE_OPTIONS", "PERL5OPT", "RUBYOPT", "GIT_SSH_COMMAND", "   "] {
+      XCTAssertThrowsError(
+        try ShellMCPPolicy.validateEnvKey(badKey),
+        "Expected blocked env key: \(badKey)"
+      )
+    }
+    _ = cfg
+  }
+
+  // R1-4: Non-trapping exactInt rejects 1e100, NaN, Infinity, Double(Int.max) rounding, and booleans
+  func testExactIntRejectsUnrepresentableValues() throws {
+    XCTAssertNil(ShellMCPPolicy.exactInt(1e100))
+    XCTAssertNil(ShellMCPPolicy.exactInt(Double.nan))
+    XCTAssertNil(ShellMCPPolicy.exactInt(Double.infinity))
+    XCTAssertNil(ShellMCPPolicy.exactInt(Double(Int.max))) // rounds up to 2^63
+    XCTAssertNil(ShellMCPPolicy.exactInt(true as Any))
+    XCTAssertNil(ShellMCPPolicy.exactInt(1.5))
+    XCTAssertEqual(ShellMCPPolicy.exactInt(42), 42)
+    XCTAssertEqual(ShellMCPPolicy.exactInt(42.0), 42)
+
+    let cfg = makeEnabledConfig()
+    let f = workspaceDir.appendingPathComponent("num.txt")
+    try "hello\n".write(to: f, atomically: true, encoding: .utf8)
+    XCTAssertThrowsError(
+      try ShellMCPFileTools.editFile(
+        path: f.path,
+        target: nil,
+        replacement: nil,
+        editsJSON: "[{\"target\":\"hello\",\"replacement\":\"hi\",\"expected_occurrences\":1e100}]",
+        expectedOccurrences: nil,
+        config: cfg
+      )
+    ) { err in
+      let msg = (err as? Problem)?.message ?? "\(err)"
+      XCTAssertTrue(msg.contains("[INVALID_PARAM]"), msg)
+    }
+  }
+
+  // R1-5: Descendant ignoring SIGTERM (`trap "" TERM`) is killed by SIGKILL escalation on timeout
+  func testTrapTermDescendantKilledOnTimeout() throws {
+    let cfg = makeEnabledConfig(defaultTimeout: 1, maxTimeout: 10)
+    let executor = ShellMCPExecutor(dataDir: dataDir, auditLogURL: auditURL)
+    let pidFile = workspaceDir.appendingPathComponent("stubborn.pid")
+    let res = try executor.hostExec(
+      command: "sh -c 'sh -c \"trap \\\"\\\" TERM; echo $$ > \\\"\(pidFile.path)\\\"; while :; do sleep 1; done\" & wait'",
+      cwd: workspaceDir.path,
+      timeoutSeconds: 1,
+      maxOutputChars: 4096,
+      envJSON: nil,
+      config: cfg
+    )
+    XCTAssertEqual(res["timed_out"] as? Bool, true)
+    let pidText = try String(contentsOf: pidFile, encoding: .utf8)
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let childPID = try XCTUnwrap(pid_t(pidText))
+    usleep(150_000)
+    XCTAssertEqual(Darwin.kill(childPID, 0), -1, "Stubborn descendant \(childPID) must be killed by SIGKILL")
+    XCTAssertEqual(errno, ESRCH)
+  }
+
+  // R1-6: Child stdin redirected to /dev/null so `cat` exits immediately instead of stealing MCP stdin
+  func testHostExecCatDoesNotHangOrStealStdin() throws {
+    let cfg = makeEnabledConfig(defaultTimeout: 3, maxTimeout: 10)
+    let executor = ShellMCPExecutor(dataDir: dataDir, auditLogURL: auditURL)
+    let start = Date()
+    let res = try executor.hostExec(
+      command: "cat",
+      cwd: workspaceDir.path,
+      timeoutSeconds: 3,
+      maxOutputChars: 1024,
+      envJSON: nil,
+      config: cfg
+    )
+    XCTAssertEqual(res["exit_code"] as? Int, 0)
+    XCTAssertEqual(res["timed_out"] as? Bool, false)
+    XCTAssertLessThan(Date().timeIntervalSince(start), 2.0)
+  }
+
+  // R1-7: edit_file memory amplification caps & concurrent edits serialized safely
+  func testEditFileSizeAmplificationAndConcurrency() throws {
+    let cfg = makeEnabledConfig()
+    let ampFile = workspaceDir.appendingPathComponent("amp.txt")
+    try String(repeating: "a", count: 4096).write(to: ampFile, atomically: true, encoding: .utf8)
+
+    // 4096 * 100 KiB = 400 MiB > 20 MiB cap -> rejected before allocation
+    let bigRepl = String(repeating: "b", count: 100 * 1024)
+    XCTAssertThrowsError(
+      try ShellMCPFileTools.editFile(
+        path: ampFile.path,
+        target: "a",
+        replacement: bigRepl,
+        editsJSON: nil,
+        expectedOccurrences: 4096,
+        config: cfg
+      )
+    ) { err in
+      let msg = (err as? Problem)?.message ?? "\(err)"
+      XCTAssertTrue(msg.contains("[EDIT_SIZE_LIMIT_EXCEEDED]"), msg)
+    }
+
+    // >64 hunks rejected
+    let tooMany = (0..<65).map { "{\"target\":\"x\($0)\",\"replacement\":\"y\"}" }.joined(separator: ",")
+    XCTAssertThrowsError(
+      try ShellMCPFileTools.editFile(
+        path: ampFile.path,
+        target: nil,
+        replacement: nil,
+        editsJSON: "[\(tooMany)]",
+        expectedOccurrences: nil,
+        config: cfg
+      )
+    ) { err in
+      let msg = (err as? Problem)?.message ?? "\(err)"
+      XCTAssertTrue(msg.contains("[EDIT_LIMIT_EXCEEDED]"), msg)
+    }
+
+    // Concurrent edits to same file serialize cleanly without losing either update
+    let shared = workspaceDir.appendingPathComponent("shared.txt")
+    try "ONE=0\nTWO=0\n".write(to: shared, atomically: true, encoding: .utf8)
+    let g = DispatchGroup()
+    var errs: [Error] = []
+    let errLock = NSLock()
+    for (tgt, repl) in [("ONE=0", "ONE=1"), ("TWO=0", "TWO=2")] {
+      g.enter()
+      DispatchQueue.global().async {
+        defer { g.leave() }
+        do {
+          _ = try ShellMCPFileTools.editFile(
+            path: shared.path,
+            target: tgt,
+            replacement: repl,
+            editsJSON: nil,
+            expectedOccurrences: 1,
+            config: cfg
+          )
+        } catch {
+          errLock.lock()
+          errs.append(error)
+          errLock.unlock()
+        }
+      }
+    }
+    g.wait()
+    XCTAssertTrue(errs.isEmpty, "Unexpected concurrent edit error: \(errs)")
+    let finalText = try String(contentsOf: shared, encoding: .utf8)
+    XCTAssertEqual(finalText, "ONE=1\nTWO=2\n")
+  }
+
+  // R1-8: Native swift_fallback ReDoS `(A+)+B` observes cancellation promptly
+  func testSwiftFallbackReDoSObservesCancel() throws {
+    let cfg = makeEnabledConfig()
+    let redosDir = workspaceDir.appendingPathComponent("redos", isDirectory: true)
+    try FileManager.default.createDirectory(at: redosDir, withIntermediateDirectories: true)
+    try (String(repeating: "A", count: 40) + "C\n").write(
+      to: redosDir.appendingPathComponent("bomb.txt"), atomically: true, encoding: .utf8)
+
+    let flagLock = NSLock()
+    var cancelled = false
+    DispatchQueue.global().asyncAfter(deadline: .now() + 0.25) {
+      flagLock.lock()
+      cancelled = true
+      flagLock.unlock()
+    }
+    let start = Date()
+    let res = try ShellMCPFileTools.rgSearch(
+      pattern: "(A+)+B",
+      cwd: redosDir.path,
+      glob: nil,
+      maxMatches: 10,
+      config: cfg,
+      isCancelled: {
+        flagLock.lock()
+        defer { flagLock.unlock() }
+        return cancelled
+      },
+      forcedBackend: .swiftFallback
+    )
+    XCTAssertLessThan(Date().timeIntervalSince(start), 3.0)
+    XCTAssertEqual(res["cancelled"] as? Bool, true)
+  }
+
+  // R1-9: read_log missing error is path-free; expanded secret dirs blocked; single long line truncation fixed
+  func testReadLogPathFreeAndExpandedSecretDirsAndLongLineTruncation() throws {
+    let cfg = makeEnabledConfig()
+    let store = ShellLogStore(dataDir: dataDir)
+    _ = try store.save(redactedText: "seed")
+    XCTAssertThrowsError(try store.readLog(logID: "missing-log-id", offset: 0, limit: 100)) { err in
+      let msg = (err as? Problem)?.message ?? "\(err)"
+      XCTAssertTrue(msg.contains("[LOG_NOT_FOUND]"), msg)
+      XCTAssertFalse(msg.contains(dataDir.path), "read_log error must not leak storage dir: \(msg)")
+      XCTAssertFalse(msg.contains("shell-logs"), "read_log error must not leak internal folder: \(msg)")
+    }
+
+    // Expanded secret directories blocked
+    for path in [
+      workspaceDir.appendingPathComponent(".aws/config").path,
+      workspaceDir.appendingPathComponent(".aws/sso/cache/token.json").path,
+      workspaceDir.appendingPathComponent("Library/Application Support/Gemini Worker/last-run.log").path,
+      workspaceDir.appendingPathComponent("Library/Logs/Gemini Worker/worker.log").path,
+      workspaceDir.appendingPathComponent("com.google.GeminiMacOS/prefs.plist").path,
+    ] {
+      XCTAssertTrue(ShellMCPPolicy.isProtectedSecretPath(path), "Expected protected path: \(path)")
+    }
+
+    // Single super-long line (>40 KiB) sets aggregate truncated=true with mid-line notice
+    let longSingle = workspaceDir.appendingPathComponent("single_long.txt")
+    try String(repeating: "W", count: 50 * 1024).write(to: longSingle, atomically: true, encoding: .utf8)
+    let readRes = try ShellMCPFileTools.readFiles(
+      paths: [longSingle.path], startLine: nil, endLine: nil, config: cfg)
+    XCTAssertEqual(readRes["truncated"] as? Bool, true)
+    let readOut = try XCTUnwrap(readRes["output"] as? String)
+    XCTAssertTrue(readOut.contains("truncated mid-line"), readOut.suffix(200).description)
+  }
+
+  // R1-10: JSON-RPC 2.0 strict envelope validation (-32600 vs -32602)
+  func testJSONRPCEnvelopeValidation() throws {
+    let server = makeServer()
+    let badVersion = server.validateEnvelope(["jsonrpc": "1.0", "id": 1, "method": "ping"])
+    XCTAssertEqual((badVersion?["error"] as? [String: Any])?["code"] as? Int, -32600)
+
+    let badID = server.validateEnvelope(["jsonrpc": "2.0", "id": true, "method": "ping"])
+    XCTAssertEqual((badID?["error"] as? [String: Any])?["code"] as? Int, -32600)
+
+    let badParams = server.validateEnvelope(["jsonrpc": "2.0", "id": 1, "method": "ping", "params": "oops"])
+    XCTAssertEqual((badParams?["error"] as? [String: Any])?["code"] as? Int, -32602)
+
+    let badArgsResp = server.handleRequest(
+      id: 1, method: "tools/call", params: ["name": "read_log", "arguments": ["bad"]])
+    XCTAssertEqual((badArgsResp["error"] as? [String: Any])?["code"] as? Int, -32602)
+
+    XCTAssertNil(server.validateEnvelope(["jsonrpc": "2.0", "method": "notifications/initialized"]))
   }
 }

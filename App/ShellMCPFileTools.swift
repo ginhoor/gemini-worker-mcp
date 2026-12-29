@@ -8,11 +8,37 @@ enum ShellSearchBackend: String {
   case swiftFallback = "swift_fallback"
 }
 
+private final class EditFileLockTable {
+  static let shared = EditFileLockTable()
+  private let tableLock = NSLock()
+  private var locks: [String: NSLock] = [:]
+
+  func withLock<T>(for canonicalPath: String, _ body: () throws -> T) rethrows -> T {
+    tableLock.lock()
+    let fileLock: NSLock
+    if let existing = locks[canonicalPath] {
+      fileLock = existing
+    } else {
+      fileLock = NSLock()
+      locks[canonicalPath] = fileLock
+    }
+    tableLock.unlock()
+
+    fileLock.lock()
+    defer { fileLock.unlock() }
+    return try body()
+  }
+}
+
 enum ShellMCPFileTools {
   static let maxBatchFiles = 20
   static let maxBytesPerFile = 40 * 1024
   static let maxBytesPerCall = 120 * 1024
   static let maxReadableFileBytes = 20 * 1024 * 1024
+  static let maxEditableFileBytes = 20 * 1024 * 1024
+  static let maxEditHunks = 64
+  static let maxSingleReplacementBytes = 4 * 1024 * 1024
+  static let maxSearchPatternBytes = 1024
   static let maxSearchLineBytes = 500
   static let maxSearchTotalBytes = 60 * 1024
   static let searchTimeoutSeconds: TimeInterval = 30
@@ -26,70 +52,31 @@ enum ShellMCPFileTools {
     let expectedOccurrences: Int
   }
 
-  /// Validates containment, blocks protected secret paths, and refuses symlink leaves.
-  private static func authorizeRegularFilePath(
-    _ rawPath: String,
-    allowedRoots: [String]
-  ) throws -> String {
-    let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty, !trimmed.contains("\0"),
-      !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
-    else {
-      throw Problem("[INVALID_PATH] File path is empty or contains invalid characters.")
-    }
-    let expanded = (trimmed as NSString).expandingTildeInPath
-    guard expanded.hasPrefix("/") else {
-      throw Problem("[INVALID_PATH] File path must be an absolute path or ~/path.")
-    }
+  private struct FileSnapshotMeta: Equatable {
+    let dev: dev_t
+    let ino: ino_t
+    let size: off_t
+    let mtimeSec: Int
+    let mtimeNsec: Int
 
-    if ShellMCPPolicy.isProtectedSecretPath(trimmed)
-      || ShellMCPPolicy.isProtectedSecretPath(expanded)
-    {
-      throw Problem("[SECRET_PATH_BLOCKED] Refusing to access protected credential or secret path.")
+    init(_ st: stat) {
+      self.dev = st.st_dev
+      self.ino = st.st_ino
+      self.size = st.st_size
+      self.mtimeSec = st.st_mtimespec.tv_sec
+      self.mtimeNsec = st.st_mtimespec.tv_nsec
     }
-
-    let standardized = URL(fileURLWithPath: expanded).standardizedFileURL.path
-    if ShellMCPPolicy.isProtectedSecretPath(standardized) {
-      throw Problem("[SECRET_PATH_BLOCKED] Refusing to access protected credential or secret path.")
-    }
-
-    // Check symlink target first so escapes and secret-pointing symlinks report clear errors.
-    var lst = stat()
-    let hasLstat = (Darwin.lstat(standardized, &lst) == 0)
-    if hasLstat && (lst.st_mode & S_IFMT) == S_IFLNK {
-      let resolvedTarget = URL(fileURLWithPath: standardized).resolvingSymlinksInPath().path
-      if ShellMCPPolicy.isProtectedSecretPath(resolvedTarget) {
-        throw Problem("[SECRET_PATH_BLOCKED] Symlink resolves to a protected credential or secret path.")
-      }
-      let canonicalRoots = allowedRoots.compactMap(ShellMCPPolicy.canonicalizeRoot)
-      guard !canonicalRoots.isEmpty else {
-        throw Problem("[SHELL_MCP_NO_ALLOWED_ROOTS] shell_mcp has no valid configured allowed_roots.")
-      }
-      if !canonicalRoots.contains(where: { ShellMCPPolicy.isStrictSubpath(resolvedTarget, of: $0) }) {
-        throw Problem("[PATH_OUTSIDE_ALLOWED_ROOTS] Requested path is outside configured allowed_roots.")
-      }
-      throw Problem("[SYMLINK_REFUSED] Symlink refused for safety.")
-    }
-
-    // Validate canonicalized parent directory against allowed_roots (handles macOS /var -> /private/var).
-    let parentURL = URL(fileURLWithPath: standardized).deletingLastPathComponent()
-    let leafName = URL(fileURLWithPath: standardized).lastPathComponent
-    let resolvedParent = try ShellMCPPolicy.canonicalizeAndAuthorizePath(
-      parentURL.path, allowedRoots: allowedRoots, allowCreate: false)
-    let authorizedPath = URL(fileURLWithPath: resolvedParent).appendingPathComponent(leafName).path
-    if ShellMCPPolicy.isProtectedSecretPath(authorizedPath) {
-      throw Problem("[SECRET_PATH_BLOCKED] Refusing to access protected credential or secret path.")
-    }
-    return authorizedPath
   }
 
-  /// Opens a regular file via single fd (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`),
-  /// permitting empty files (`st_size == 0`) and returning the POSIX mode bits.
+  /// Opens a regular file relative to a pinned parent directory descriptor using
+  /// `openat(parentFD, leafName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)`.
   private static func openAndReadRegularFile(
-    authorizedPath: String,
-    maxBytes: Int = maxReadableFileBytes
-  ) throws -> (data: Data, mode: mode_t) {
-    let fd = Darwin.open(authorizedPath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    parentFD: Int32,
+    leafName: String,
+    maxBytes: Int = maxReadableFileBytes,
+    captureACL: Bool = false
+  ) throws -> (data: Data, meta: FileSnapshotMeta, mode: mode_t, acl: acl_t?) {
+    let fd = Darwin.openat(parentFD, leafName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
     if fd < 0 {
       let err = errno
       if err == ELOOP {
@@ -110,6 +97,20 @@ enum ShellMCPFileTools {
       throw Problem("[FILE_TOO_LARGE] File exceeds maximum readable size of \(maxBytes) bytes.")
     }
 
+    var acl: acl_t? = nil
+    if captureACL {
+      errno = 0
+      if let fetched = Darwin.acl_get_fd_np(fd, ACL_TYPE_EXTENDED) {
+        acl = fetched
+      } else {
+        let err = errno
+        // ENOENT means no extended ACL is attached on macOS; any other error fails closed.
+        if err != 0 && err != ENOENT {
+          throw Problem("[ACL_READ_FAILED] Unable to inspect existing file ACL metadata (errno \(err)).")
+        }
+      }
+    }
+
     var out = Data()
     out.reserveCapacity(max(0, Int(st.st_size)))
     var buffer = [UInt8](repeating: 0, count: 64 * 1024)
@@ -120,6 +121,7 @@ enum ShellMCPFileTools {
       }
       if n > 0 {
         if out.count + n > maxBytes {
+          if let acl { Darwin.acl_free(UnsafeMutableRawPointer(acl)) }
           throw Problem("[FILE_TOO_LARGE] File exceeds maximum readable size of \(maxBytes) bytes.")
         }
         out.append(contentsOf: buffer.prefix(n))
@@ -128,13 +130,14 @@ enum ShellMCPFileTools {
       } else {
         let err = errno
         if err == EINTR { continue }
+        if let acl { Darwin.acl_free(UnsafeMutableRawPointer(acl)) }
         if err == EAGAIN || err == EWOULDBLOCK {
           throw Problem("[NOT_REGULAR_FILE] Non-blocking read aborted on special file.")
         }
         throw Problem("[FILE_READ_FAILED] Failed reading file.")
       }
     }
-    return (out, st.st_mode & 0o7777)
+    return (out, FileSnapshotMeta(st), st.st_mode & 0o7777, acl)
   }
 
   static func readFiles(
@@ -168,9 +171,15 @@ enum ShellMCPFileTools {
         throw Problem("[INVALID_PARAM] end_line must be >= start_line.")
       }
 
-      // Authorize all paths upfront so any security violation fails closed atomically.
-      let authorizedPaths = try paths.map { raw in
-        (raw: raw, resolved: try authorizeRegularFilePath(raw, allowedRoots: config.allowedRoots))
+      // Pin all parent directory descriptors upfront so any security violation fails closed atomically.
+      var pinned: [(raw: String, parentFD: Int32, leafName: String)] = []
+      defer {
+        for item in pinned { Darwin.close(item.parentFD) }
+      }
+      for raw in paths {
+        let auth = try ShellMCPPolicy.openVerifiedParentFDForFile(
+          raw, allowedRoots: config.allowedRoots)
+        pinned.append((raw: raw, parentFD: auth.parentFD, leafName: auth.leafName))
       }
 
       var remainingCallBytes = maxBytesPerCall
@@ -178,23 +187,33 @@ enum ShellMCPFileTools {
       var fileSummaries: [[String: Any]] = []
       var anyTruncated = false
 
-      for item in authorizedPaths {
+      for item in pinned {
         if remainingCallBytes <= 0 {
           anyTruncated = true
-          sections.append("=== \(item.raw) ===\n... [call budget of \(maxBytesPerCall) bytes reached; read remaining files in another call]")
+          sections.append(
+            "=== \(item.raw) ===\n... [call budget of \(maxBytesPerCall) bytes reached; read remaining files in another call]"
+          )
           fileSummaries.append(["path": item.raw, "truncated": true, "bytes_returned": 0])
           continue
         }
 
-        let (data, _) = try openAndReadRegularFile(authorizedPath: item.resolved)
+        let (data, _, _, _) = try openAndReadRegularFile(
+          parentFD: item.parentFD, leafName: item.leafName)
         if data.prefix(8192).contains(0) {
           sections.append("=== \(item.raw) ===\n[binary file omitted (\(data.count) bytes)]")
-          fileSummaries.append(["path": item.raw, "binary": true, "bytes_total": data.count, "bytes_returned": 0])
+          fileSummaries.append([
+            "path": item.raw, "binary": true, "bytes_total": data.count, "bytes_returned": 0,
+          ])
           continue
         }
 
-        let rawText = String(decoding: data, as: UTF8.self)
-        let lines = rawText.isEmpty ? [] : rawText.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        // Apply high-confidence deterministic redaction BEFORE line slicing/rendering.
+        // Preserves ordinary code identifiers such as `let token = CancelToken()`.
+        let rawText = SecretRedactor.redactForLogs(String(decoding: data, as: UTF8.self))
+        let lines =
+          rawText.isEmpty
+          ? []
+          : rawText.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         let totalLines = lines.count
 
         let firstLine = startLine ?? 1
@@ -205,6 +224,7 @@ enum ShellMCPFileTools {
         var usedBytes = 0
         var lastEmittedLine = firstLine - 1
         var truncatedFile = false
+        var midLineTruncated = false
 
         if totalLines == 0 {
           outLines.append("(empty file)")
@@ -214,11 +234,11 @@ enum ShellMCPFileTools {
             let lineBytes = formatted.utf8.count + (outLines.isEmpty ? 0 : 1)
             if usedBytes + lineBytes > fileBudget {
               if outLines.isEmpty {
-                // Always emit at least a safe prefix of the first requested line so callers make progress.
                 let prefix = truncateUTF8Bytes(formatted, maxBytes: max(1, fileBudget - 3))
                 outLines.append(prefix + "...")
                 usedBytes += outLines[0].utf8.count
                 lastEmittedLine = lineNum
+                midLineTruncated = true
               }
               truncatedFile = true
               break
@@ -227,26 +247,37 @@ enum ShellMCPFileTools {
             usedBytes += lineBytes
             lastEmittedLine = lineNum
           }
-          if !truncatedFile && lastEmittedLine < totalLines && endLine != nil && lastRequested < totalLines {
-            // Explicit end_line slice finished cleanly.
-          } else if truncatedFile && lastEmittedLine < totalLines {
+          if truncatedFile {
             anyTruncated = true
           }
         }
 
         var body = outLines.joined(separator: "\n")
         if truncatedFile {
-          let nextLine = min(totalLines, max(firstLine, lastEmittedLine) + 1)
-          body += "\n... [truncated at line \(lastEmittedLine); call read_files with start_line=\(nextLine)]"
+          if midLineTruncated {
+            let nextHint =
+              lastEmittedLine < totalLines
+              ? "; call read_files with start_line=\(lastEmittedLine + 1) for following lines"
+              : ""
+            body +=
+              "\n... [truncated mid-line at \(usedBytes) bytes; line \(lastEmittedLine) exceeds the \(fileBudget)-byte per-file budget\(nextHint)]"
+          } else {
+            let nextLine = min(totalLines, max(firstLine, lastEmittedLine) + 1)
+            body +=
+              "\n... [truncated at line \(lastEmittedLine); call read_files with start_line=\(nextLine)]"
+          }
         }
         remainingCallBytes -= min(remainingCallBytes, body.utf8.count)
-        sections.append("=== \(item.raw) (lines \(totalLines == 0 ? 0 : firstLine)-\(lastEmittedLine) of \(totalLines)) ===\n\(body)")
+        sections.append(
+          "=== \(item.raw) (lines \(totalLines == 0 ? 0 : firstLine)-\(lastEmittedLine) of \(totalLines)) ===\n\(body)"
+        )
         fileSummaries.append([
           "path": item.raw,
           "total_lines": totalLines,
           "start_line": totalLines == 0 ? 0 : firstLine,
           "end_line": lastEmittedLine,
           "truncated": truncatedFile,
+          "mid_line_truncated": midLineTruncated,
           "bytes_returned": body.utf8.count,
         ])
       }
@@ -293,6 +324,9 @@ enum ShellMCPFileTools {
       else {
         throw Problem("[INVALID_PARAM] edits_json must be a non-empty JSON array of edit objects.")
       }
+      guard arr.count <= maxEditHunks else {
+        throw Problem("[EDIT_LIMIT_EXCEEDED] At most \(maxEditHunks) edits are allowed per call.")
+      }
       var hunks: [EditHunk] = []
       for (idx, item) in arr.enumerated() {
         guard let tgt = item["target"] as? String, !tgt.isEmpty else {
@@ -301,18 +335,19 @@ enum ShellMCPFileTools {
         guard let repl = item["replacement"] as? String else {
           throw Problem("[INVALID_PARAM] edits_json[\(idx)].replacement must be a string.")
         }
+        guard repl.utf8.count <= maxSingleReplacementBytes else {
+          throw Problem(
+            "[EDIT_SIZE_LIMIT_EXCEEDED] edits_json[\(idx)].replacement exceeds \(maxSingleReplacementBytes) bytes."
+          )
+        }
         var expected = 1
         if let rawExp = item["expected_occurrences"], !(rawExp is NSNull) {
-          guard CFGetTypeID(rawExp as CFTypeRef) != CFBooleanGetTypeID() else {
-            throw Problem("[INVALID_PARAM] edits_json[\(idx)].expected_occurrences must be an integer.")
+          guard let parsed = ShellMCPPolicy.exactInt(rawExp) else {
+            throw Problem(
+              "[INVALID_PARAM] edits_json[\(idx)].expected_occurrences must be an exact integer."
+            )
           }
-          if let i = rawExp as? Int {
-            expected = i
-          } else if let d = rawExp as? Double, d.rounded() == d {
-            expected = Int(d)
-          } else {
-            throw Problem("[INVALID_PARAM] edits_json[\(idx)].expected_occurrences must be an integer.")
-          }
+          expected = parsed
         }
         guard expected >= 1 else {
           throw Problem("[INVALID_PARAM] edits_json[\(idx)].expected_occurrences must be >= 1.")
@@ -327,6 +362,11 @@ enum ShellMCPFileTools {
     }
     guard let repl = replacement else {
       throw Problem("[INVALID_PARAM] replacement is required when target is specified.")
+    }
+    guard repl.utf8.count <= maxSingleReplacementBytes else {
+      throw Problem(
+        "[EDIT_SIZE_LIMIT_EXCEEDED] replacement exceeds \(maxSingleReplacementBytes) bytes."
+      )
     }
     let expected = expectedOccurrences ?? 1
     guard expected >= 1 else {
@@ -363,7 +403,10 @@ enum ShellMCPFileTools {
 
     do {
       try ShellMCPPolicy.requireEnabled(config)
-      let authorizedPath = try authorizeRegularFilePath(path, allowedRoots: config.allowedRoots)
+      let (parentFD, leafName, authorizedPath) = try ShellMCPPolicy.openVerifiedParentFDForFile(
+        path, allowedRoots: config.allowedRoots)
+      defer { Darwin.close(parentFD) }
+
       let hunks = try parseEditHunks(
         target: target,
         replacement: replacement,
@@ -371,86 +414,133 @@ enum ShellMCPFileTools {
         editsJSON: editsJSON
       )
 
-      let (origData, origMode) = try openAndReadRegularFile(authorizedPath: authorizedPath)
-      guard let origText = String(data: origData, encoding: .utf8) else {
-        throw Problem("[INVALID_ENCODING] Target file is not valid UTF-8 text.")
-      }
+      return try EditFileLockTable.shared.withLock(for: authorizedPath) {
+        let (origData, origMeta, origMode, origACL) = try openAndReadRegularFile(
+          parentFD: parentFD,
+          leafName: leafName,
+          maxBytes: maxEditableFileBytes,
+          captureACL: true
+        )
+        defer {
+          if let origACL { Darwin.acl_free(UnsafeMutableRawPointer(origACL)) }
+        }
 
-      // Apply all hunks in memory first so failures leave the file completely untouched.
-      var updatedText = origText
-      var totalReplacements = 0
-      for (idx, hunk) in hunks.enumerated() {
-        let count = countNonOverlappingOccurrences(of: hunk.target, in: updatedText)
-        guard count == hunk.expectedOccurrences else {
+        guard let origText = String(data: origData, encoding: .utf8) else {
+          throw Problem("[INVALID_ENCODING] Target file is not valid UTF-8 text.")
+        }
+
+        // Apply all hunks in memory with checked byte-size caps before allocating replacements.
+        var updatedText = origText
+        var currentBytes = origData.count
+        var totalReplacements = 0
+        for (idx, hunk) in hunks.enumerated() {
+          let count = countNonOverlappingOccurrences(of: hunk.target, in: updatedText)
+          guard count == hunk.expectedOccurrences else {
+            throw Problem(
+              "[EDIT_MATCH_MISMATCH] Edit #\(idx + 1) expected \(hunk.expectedOccurrences) occurrence(s), found \(count). File unchanged."
+            )
+          }
+          let deltaPerMatch = hunk.replacement.utf8.count - hunk.target.utf8.count
+          let (totalDelta, mulOverflow) = deltaPerMatch.multipliedReportingOverflow(by: count)
+          let (nextBytes, addOverflow) = currentBytes.addingReportingOverflow(totalDelta)
+          guard !mulOverflow, !addOverflow, nextBytes >= 0, nextBytes <= maxEditableFileBytes else {
+            throw Problem(
+              "[EDIT_SIZE_LIMIT_EXCEEDED] Edit #\(idx + 1) would exceed maximum file size of \(maxEditableFileBytes) bytes. File unchanged."
+            )
+          }
+          updatedText = updatedText.replacingOccurrences(of: hunk.target, with: hunk.replacement)
+          currentBytes = nextBytes
+          totalReplacements += count
+        }
+
+        let outData = Data(updatedText.utf8)
+        guard outData.count <= maxEditableFileBytes else {
           throw Problem(
-            "[EDIT_MATCH_MISMATCH] Edit #\(idx + 1) expected \(hunk.expectedOccurrences) occurrence(s), found \(count). File unchanged."
+            "[EDIT_SIZE_LIMIT_EXCEEDED] Resulting file exceeds maximum size of \(maxEditableFileBytes) bytes. File unchanged."
           )
         }
-        updatedText = updatedText.replacingOccurrences(of: hunk.target, with: hunk.replacement)
-        totalReplacements += count
-      }
 
-      let outData = Data(updatedText.utf8)
-      let parentDir = URL(fileURLWithPath: authorizedPath).deletingLastPathComponent()
-      let tmpURL = parentDir.appendingPathComponent(".gemini-shell-tmp-\(UUID().uuidString)")
-
-      let tmpFD = Darwin.open(
-        tmpURL.path,
-        O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-        origMode
-      )
-      guard tmpFD >= 0 else {
-        throw Problem("[FILE_WRITE_FAILED] Unable to create temporary file for atomic write.")
-      }
-      var tempUnlinked = false
-      defer {
-        if !tempUnlinked {
-          _ = Darwin.unlink(tmpURL.path)
+        let tmpName = ".gemini-shell-tmp-\(UUID().uuidString)"
+        let tmpFD = Darwin.openat(
+          parentFD,
+          tmpName,
+          O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+          origMode
+        )
+        guard tmpFD >= 0 else {
+          throw Problem("[FILE_WRITE_FAILED] Unable to create temporary file for atomic write.")
         }
-      }
-
-      _ = Darwin.fchmod(tmpFD, origMode)
-      var writeErr: Int32 = 0
-      outData.withUnsafeBytes { rawBuf in
-        guard let base = rawBuf.baseAddress else { return }
-        var offset = 0
-        while offset < rawBuf.count {
-          let n = Darwin.write(tmpFD, base.advanced(by: offset), rawBuf.count - offset)
-          if n > 0 {
-            offset += n
-          } else if n < 0 && errno == EINTR {
-            continue
-          } else {
-            writeErr = errno
-            break
+        var tempUnlinked = false
+        defer {
+          if !tempUnlinked {
+            _ = Darwin.unlinkat(parentFD, tmpName, 0)
           }
         }
-      }
-      if writeErr == 0 && Darwin.fsync(tmpFD) != 0 {
-        writeErr = errno
-      }
-      _ = Darwin.close(tmpFD)
-      guard writeErr == 0 else {
-        throw Problem("[FILE_WRITE_FAILED] Failed writing temporary file (errno \(writeErr)).")
-      }
-      guard Darwin.rename(tmpURL.path, authorizedPath) == 0 else {
-        throw Problem("[FILE_WRITE_FAILED] Atomic rename failed (errno \(errno)).")
-      }
-      tempUnlinked = true
 
-      let elapsedMs = Int((DispatchTime.now().uptimeNanoseconds - startNanos) / 1_000_000)
-      auditLogger?.record(
-        tool: "edit_file",
-        ok: true,
-        elapsedMs: elapsedMs,
-        totalChars: updatedText.unicodeScalars.count
-      )
-      return [
-        "path": authorizedPath,
-        "edits_applied": hunks.count,
-        "total_replacements": totalReplacements,
-        "bytes_written": outData.count,
-      ]
+        guard Darwin.fchmod(tmpFD, origMode) == 0 else {
+          _ = Darwin.close(tmpFD)
+          throw Problem("[FILE_WRITE_FAILED] Unable to preserve file POSIX permissions (errno \(errno)).")
+        }
+        if let origACL {
+          guard Darwin.acl_set_fd_np(tmpFD, origACL, ACL_TYPE_EXTENDED) == 0 else {
+            let err = errno
+            _ = Darwin.close(tmpFD)
+            throw Problem("[ACL_PRESERVE_FAILED] Unable to preserve file ACL metadata (errno \(err)).")
+          }
+        }
+
+        var writeErr: Int32 = 0
+        outData.withUnsafeBytes { rawBuf in
+          guard let base = rawBuf.baseAddress else { return }
+          var offset = 0
+          while offset < rawBuf.count {
+            let n = Darwin.write(tmpFD, base.advanced(by: offset), rawBuf.count - offset)
+            if n > 0 {
+              offset += n
+            } else if n < 0 && errno == EINTR {
+              continue
+            } else {
+              writeErr = errno
+              break
+            }
+          }
+        }
+        if writeErr == 0 && Darwin.fsync(tmpFD) != 0 {
+          writeErr = errno
+        }
+        _ = Darwin.close(tmpFD)
+        guard writeErr == 0 else {
+          throw Problem("[FILE_WRITE_FAILED] Failed writing temporary file (errno \(writeErr)).")
+        }
+
+        // Re-verify target file metadata before atomic rename to catch concurrent external modifications.
+        var checkStat = stat()
+        guard Darwin.fstatat(parentFD, leafName, &checkStat, AT_SYMLINK_NOFOLLOW) == 0,
+          (checkStat.st_mode & S_IFMT) == S_IFREG,
+          FileSnapshotMeta(checkStat) == origMeta
+        else {
+          throw Problem("[EDIT_CONFLICT] File was modified externally during edit. Retry edit.")
+        }
+
+        guard Darwin.renameat(parentFD, tmpName, parentFD, leafName) == 0 else {
+          throw Problem("[FILE_WRITE_FAILED] Atomic rename failed (errno \(errno)).")
+        }
+        tempUnlinked = true
+
+        let elapsedMs = Int((DispatchTime.now().uptimeNanoseconds - startNanos) / 1_000_000)
+        auditLogger?.record(
+          tool: "edit_file",
+          ok: true,
+          elapsedMs: elapsedMs,
+          totalChars: updatedText.unicodeScalars.count
+        )
+        return [
+          "path": authorizedPath,
+          "edits_applied": hunks.count,
+          "total_replacements": totalReplacements,
+          "bytes_written": outData.count,
+        ]
+      }
     } catch let e as Problem {
       failAudit(e.message)
       throw e
@@ -487,9 +577,77 @@ enum ShellMCPFileTools {
     return truncateUTF8Bytes(raw, maxBytes: max(1, maxSearchLineBytes - 3)) + "..."
   }
 
-  private static func extractMatchFilePath(fromLine line: String) -> String? {
-    guard let colon = line.firstIndex(of: ":") else { return nil }
-    return String(line[..<colon])
+  private static func validateSearchGlob(_ glob: String?) throws -> String? {
+    guard let glob, !glob.isEmpty else { return nil }
+    guard !glob.contains("\0") else {
+      throw Problem("[INVALID_PARAM] glob contains invalid characters.")
+    }
+    guard !glob.hasPrefix("/") else {
+      throw Problem("[INVALID_PARAM] glob must be relative to cwd.")
+    }
+    guard !glob.contains(":(") else {
+      throw Problem("[INVALID_PARAM] git magic pathspecs are not allowed in glob.")
+    }
+    let normalized = glob.replacingOccurrences(of: "\\", with: "/")
+    let parts = normalized.split(separator: "/")
+    if parts.contains("..") {
+      throw Problem("[INVALID_PARAM] glob must not contain '..' traversal segments.")
+    }
+    return glob
+  }
+
+  /// Parses NUL-delimited `filename\0lineNum:content` output from `rg --null` or `git grep -z`,
+  /// verifies every matched path against `allowed_roots`, `lstat` non-symlink, and secret policy,
+  /// and redacts line content before truncation.
+  private static func authorizeAndFormatMatch(
+    rawLine: String,
+    nullDelimited: Bool,
+    searchRoot: String,
+    canonicalRoots: [String]
+  ) -> String? {
+    guard !rawLine.isEmpty else { return nil }
+    let relPathRaw: String
+    let rest: String
+    if nullDelimited {
+      guard let nulIdx = rawLine.firstIndex(of: "\0") else { return nil }
+      relPathRaw = String(rawLine[..<nulIdx])
+      rest = String(rawLine[rawLine.index(after: nulIdx)...])
+    } else {
+      guard let colon = rawLine.firstIndex(of: ":") else { return nil }
+      relPathRaw = String(rawLine[..<colon])
+      rest = String(rawLine[rawLine.index(after: colon)...])
+    }
+
+    let cleanedRel =
+      relPathRaw.hasPrefix("./") ? String(relPathRaw.dropFirst(2)) : relPathRaw
+    guard !cleanedRel.isEmpty,
+      !cleanedRel.hasPrefix("/"),
+      !cleanedRel.split(separator: "/").contains("..")
+    else { return nil }
+
+    let fullPath = URL(fileURLWithPath: searchRoot).appendingPathComponent(cleanedRel).standardizedFileURL.path
+    if ShellMCPPolicy.isProtectedSecretPath(cleanedRel)
+      || ShellMCPPolicy.isProtectedSecretPath(fullPath)
+    {
+      return nil
+    }
+
+    var lst = stat()
+    guard Darwin.lstat(fullPath, &lst) == 0,
+      (lst.st_mode & S_IFMT) == S_IFREG
+    else {
+      return nil
+    }
+
+    let resolvedFull = URL(fileURLWithPath: fullPath).resolvingSymlinksInPath().path
+    guard canonicalRoots.contains(where: { ShellMCPPolicy.isStrictSubpath(resolvedFull, of: $0) }),
+      !ShellMCPPolicy.isProtectedSecretPath(resolvedFull)
+    else {
+      return nil
+    }
+
+    let redactedRest = SecretRedactor.redactForLogs(rest)
+    return formatMatchLine("\(cleanedRel):\(redactedRest)")
   }
 
   static func rgSearch(
@@ -513,44 +671,48 @@ enum ShellMCPFileTools {
       guard !pattern.isEmpty, !pattern.contains("\0") else {
         throw Problem("[INVALID_PARAM] pattern must be a non-empty regex string.")
       }
-      if let glob, glob.contains("\0") {
-        throw Problem("[INVALID_PARAM] glob contains invalid characters.")
+      guard pattern.utf8.count <= maxSearchPatternBytes else {
+        throw Problem("[INVALID_PARAM] pattern exceeds maximum length of \(maxSearchPatternBytes) bytes.")
       }
+      let safeGlob = try validateSearchGlob(glob)
       let effectiveMaxMatches = maxMatches ?? defaultSearchMatches
       guard maxSearchMatchesRange.contains(effectiveMaxMatches) else {
         throw Problem(
           "[INVALID_PARAM] max_matches must be between \(maxSearchMatchesRange.lowerBound) and \(maxSearchMatchesRange.upperBound)."
         )
       }
-      let resolvedCwd = try ShellMCPPolicy.canonicalizeAndAuthorizePath(
-        cwd, allowedRoots: config.allowedRoots, allowCreate: false)
-      var isDir: ObjCBool = false
-      guard FileManager.default.fileExists(atPath: resolvedCwd, isDirectory: &isDir), isDir.boolValue
-      else {
-        throw Problem("[INVALID_CWD] Search directory does not exist or is not a directory.")
-      }
-      let env = try ShellMCPPolicy.sanitizeEnvironment(defaults: config.envDefaults)
+      // Pin search cwd and reject protected secret directories before launching any backend.
+      let (cwdFD, resolvedCwd, _) = try ShellMCPPolicy.openVerifiedDirectoryFD(
+        for: cwd, allowedRoots: config.allowedRoots, rejectSecretPaths: true)
+      defer { Darwin.close(cwdFD) }
+
+      let canonicalRoots = config.allowedRoots.compactMap(ShellMCPPolicy.canonicalizeRoot)
+      let baseEnv = try ShellMCPPolicy.sanitizeEnvironment(defaults: config.envDefaults)
 
       var lines: [String] = []
+      var totalBytes = 0
       var truncated = false
       var backendUsed = "swift_fallback"
       var timedOut = false
       var cancelled = false
 
-      func collectFromLines(_ rawLines: [String]) {
-        var totalBytes = 0
+      func collectFromLines(_ rawLines: [String], nullDelimited: Bool) {
         for raw in rawLines {
           if raw.isEmpty { continue }
-          if let pathPart = extractMatchFilePath(fromLine: raw),
-            ShellMCPPolicy.isProtectedSecretPath(pathPart)
-          {
+          guard
+            let formatted = authorizeAndFormatMatch(
+              rawLine: raw,
+              nullDelimited: nullDelimited,
+              searchRoot: resolvedCwd,
+              canonicalRoots: canonicalRoots
+            )
+          else {
             continue
           }
           if lines.count >= effectiveMaxMatches {
             truncated = true
             break
           }
-          let formatted = formatMatchLine(raw)
           let addBytes = formatted.utf8.count + (lines.isEmpty ? 0 : 1)
           if totalBytes + addBytes > maxSearchTotalBytes {
             truncated = true
@@ -570,13 +732,14 @@ enum ShellMCPFileTools {
             "--no-config",
             "--line-number",
             "--no-heading",
+            "--null",
             "--color", "never",
             "--max-columns", String(maxSearchLineBytes),
             "--max-columns-preview",
             "--glob", "!.git",
           ]
-          if let glob, !glob.isEmpty {
-            args.append(contentsOf: ["--glob", glob])
+          if let safeGlob {
+            args.append(contentsOf: ["--glob", safeGlob])
           }
           args.append(contentsOf: ["--max-count", String(effectiveMaxMatches), "--", pattern, "."])
 
@@ -584,7 +747,8 @@ enum ShellMCPFileTools {
             executable: rgPath,
             arguments: args,
             cwd: resolvedCwd,
-            environment: env,
+            cwdFD: cwdFD,
+            environment: baseEnv,
             timeout: searchTimeoutSeconds,
             maxCaptureBytes: 2 * 1024 * 1024,
             killGraceSeconds: 1.5,
@@ -598,11 +762,11 @@ enum ShellMCPFileTools {
           if res.launchError != nil {
             handled = false
           } else if !timedOut && !cancelled && res.exitCode == 2 {
-            let errText = String(decoding: res.data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            throw Problem("[SEARCH_FAILED] rg error: \(errText.prefix(200))")
+            // Never echo raw merged stdout/stderr lines on exit code 2 (may contain secret matches).
+            throw Problem("[SEARCH_FAILED] rg reported a search or pattern error (exit 2).")
           } else {
             let decoded = String(decoding: res.data, as: UTF8.self)
-            collectFromLines(decoded.split(separator: "\n").map(String.init))
+            collectFromLines(decoded.split(separator: "\n").map(String.init), nullDelimited: true)
             if res.captureCapped { truncated = true }
           }
         }
@@ -612,15 +776,21 @@ enum ShellMCPFileTools {
         if let gitPath = locateExecutable([
           "/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git",
         ]) {
-          var args = ["-C", resolvedCwd, "grep", "-n", "-E", "--no-color", "--", pattern]
-          if let glob, !glob.isEmpty {
-            args.append(contentsOf: ["--", glob])
+          let gitEnv = ShellMCPPolicy.stripGitEnvOverrides(from: baseEnv)
+          var args = [
+            "-c", "core.fsmonitor=false",
+            "-C", resolvedCwd,
+            "grep", "-n", "-E", "-z", "--no-color", "--", pattern,
+          ]
+          if let safeGlob {
+            args.append(contentsOf: ["--", safeGlob])
           }
           let res = ProcessGroupLauncher.runSync(
             executable: gitPath,
             arguments: args,
             cwd: resolvedCwd,
-            environment: env,
+            cwdFD: cwdFD,
+            environment: gitEnv,
             timeout: searchTimeoutSeconds,
             maxCaptureBytes: 2 * 1024 * 1024,
             killGraceSeconds: 1.5,
@@ -634,7 +804,7 @@ enum ShellMCPFileTools {
             backendUsed = "git_grep"
             handled = true
             let decoded = String(decoding: res.data, as: UTF8.self)
-            collectFromLines(decoded.split(separator: "\n").map(String.init))
+            collectFromLines(decoded.split(separator: "\n").map(String.init), nullDelimited: true)
             if res.captureCapped { truncated = true }
           }
         }
@@ -646,21 +816,25 @@ enum ShellMCPFileTools {
         do {
           rx = try NSRegularExpression(pattern: pattern, options: [])
         } catch {
-          throw Problem("[INVALID_PARAM] Invalid regular expression pattern: \(error.localizedDescription)")
+          throw Problem(
+            "[INVALID_PARAM] Invalid regular expression pattern: \(error.localizedDescription)"
+          )
         }
 
         let deadline = DispatchTime.now() + searchTimeoutSeconds
         let rootURL = URL(fileURLWithPath: resolvedCwd, isDirectory: true)
         let rootPrefix = resolvedCwd.hasSuffix("/") ? resolvedCwd : resolvedCwd + "/"
         let fm = FileManager.default
-        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .isDirectoryKey, .fileSizeKey]
+        let keys: [URLResourceKey] = [
+          .isRegularFileKey, .isSymbolicLinkKey, .isDirectoryKey, .fileSizeKey,
+        ]
         let enumerator = fm.enumerator(
           at: rootURL,
           includingPropertiesForKeys: keys,
           options: [.skipsPackageDescendants]
         )
 
-        var totalBytes = 0
+        var lineCounter = 0
         while let fileURL = enumerator?.nextObject() as? URL {
           if isCancelled() {
             cancelled = true
@@ -680,7 +854,8 @@ enum ShellMCPFileTools {
           }
           guard vals?.isRegularFile == true else { continue }
           let fullPath = fileURL.path
-          let relPath = fullPath.hasPrefix(rootPrefix)
+          let relPath =
+            fullPath.hasPrefix(rootPrefix)
             ? String(fullPath.dropFirst(rootPrefix.count))
             : fileURL.lastPathComponent
           if ShellMCPPolicy.isProtectedSecretPath(relPath)
@@ -688,22 +863,61 @@ enum ShellMCPFileTools {
           {
             continue
           }
-          if let glob, !glob.isEmpty {
-            let matchRel = Darwin.fnmatch(glob, relPath, 0) == 0
-            let matchBase = Darwin.fnmatch(glob, fileURL.lastPathComponent, 0) == 0
+          if let safeGlob {
+            let matchRel = Darwin.fnmatch(safeGlob, relPath, 0) == 0
+            let matchBase = Darwin.fnmatch(safeGlob, fileURL.lastPathComponent, 0) == 0
             if !matchRel && !matchBase { continue }
           }
           if let fileSize = vals?.fileSize, fileSize > maxFallbackFileBytes { continue }
-          guard let (fileData, _) = try? openAndReadRegularFile(
-            authorizedPath: fullPath, maxBytes: maxFallbackFileBytes)
+
+          guard
+            let (parentFD, leafName, _) = try? ShellMCPPolicy.openVerifiedParentFDForFile(
+              fullPath, allowedRoots: config.allowedRoots)
           else { continue }
+          let readTuple = try? openAndReadRegularFile(
+            parentFD: parentFD, leafName: leafName, maxBytes: maxFallbackFileBytes)
+          Darwin.close(parentFD)
+          guard let (fileData, _, _, _) = readTuple else { continue }
           if fileData.prefix(8192).contains(0) { continue }
-          let text = String(decoding: fileData, as: UTF8.self)
+
+          let text = SecretRedactor.redactForLogs(String(decoding: fileData, as: UTF8.self))
           let fileLines = text.split(separator: "\n", omittingEmptySubsequences: false)
           for (idx, lineSub) in fileLines.enumerated() {
+            lineCounter &+= 1
+            if (lineCounter & 63) == 0 {
+              if isCancelled() {
+                cancelled = true
+                break
+              }
+              if DispatchTime.now() >= deadline {
+                timedOut = true
+                break
+              }
+            }
             let lineStr = String(lineSub)
             let range = NSRange(lineStr.startIndex..<lineStr.endIndex, in: lineStr)
-            if rx.firstMatch(in: lineStr, options: [], range: range) != nil {
+            var matched = false
+            // Use `.reportProgress` so pathological backtracking regexes (e.g. `(A+)+B`)
+            // observe cancellation and deadlines immediately instead of hanging forever.
+            rx.enumerateMatches(in: lineStr, options: [.reportProgress], range: range) {
+              match, flags, stop in
+              if isCancelled() {
+                cancelled = true
+                stop.pointee = true
+                return
+              }
+              if DispatchTime.now() >= deadline {
+                timedOut = true
+                stop.pointee = true
+                return
+              }
+              if match != nil && !flags.contains(.progress) {
+                matched = true
+                stop.pointee = true
+              }
+            }
+            if timedOut || cancelled { break }
+            if matched {
               if lines.count >= effectiveMaxMatches {
                 truncated = true
                 break
@@ -718,7 +932,7 @@ enum ShellMCPFileTools {
               totalBytes += addBytes
             }
           }
-          if truncated { break }
+          if truncated || timedOut || cancelled { break }
         }
       }
 

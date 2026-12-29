@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct ShellMCPConfig: Codable, Equatable {
@@ -60,24 +61,9 @@ struct ShellMCPConfig: Codable, Equatable {
       try container.decodeIfPresent(Bool.self, forKey: .injectRoutingHint) ?? false
   }
 
-  private static func strictBool(_ value: Any?) -> Bool? {
-    guard let value else { return nil }
-    guard CFGetTypeID(value as CFTypeRef) == CFBooleanGetTypeID() else { return nil }
-    return value as? Bool
-  }
-
-  private static func strictInt(_ value: Any?) -> Int? {
-    guard let value, strictBool(value) == nil else { return nil }
-    if let i = value as? Int { return i }
-    if let d = value as? Double, d.rounded() == d, d >= Double(Int.min), d <= Double(Int.max) {
-      return Int(d)
-    }
-    return nil
-  }
-
   static func fromJSONDictionary(_ dict: [String: Any]?) -> ShellMCPConfig {
     guard let dict else { return ShellMCPConfig() }
-    let enabled = strictBool(dict["enabled"]) ?? false
+    let enabled = ShellMCPPolicy.strictBool(dict["enabled"]) ?? false
     var roots: [String] = []
     if let rawRoots = dict["allowed_roots"] as? [Any] {
       for item in rawRoots {
@@ -95,10 +81,10 @@ struct ShellMCPConfig: Codable, Equatable {
         }
       }
     }
-    let defaultTimeout = strictInt(dict["default_timeout_seconds"]) ?? defaultTimeoutSeconds
-    let maxTimeout = strictInt(dict["max_timeout_seconds"]) ?? defaultMaxTimeoutSeconds
-    let maxOutput = strictInt(dict["max_output_chars"]) ?? defaultMaxOutputChars
-    let injectHint = strictBool(dict["inject_routing_hint"]) ?? false
+    let defaultTimeout = ShellMCPPolicy.exactInt(dict["default_timeout_seconds"]) ?? defaultTimeoutSeconds
+    let maxTimeout = ShellMCPPolicy.exactInt(dict["max_timeout_seconds"]) ?? defaultMaxTimeoutSeconds
+    let maxOutput = ShellMCPPolicy.exactInt(dict["max_output_chars"]) ?? defaultMaxOutputChars
+    let injectHint = ShellMCPPolicy.strictBool(dict["inject_routing_hint"]) ?? false
     return ShellMCPConfig(
       enabled: enabled,
       allowedRoots: roots,
@@ -173,13 +159,31 @@ struct ShellMCPConfig: Codable, Equatable {
 }
 
 enum ShellMCPPolicy {
+  private static let envKeyRegex = try! NSRegularExpression(pattern: #"^[A-Za-z_][A-Za-z0-9_]*$"#)
+
   private static let dangerousEnvExactKeys: Set<String> = [
+    "HOME",
     "BASH_ENV",
     "ENV",
     "ZDOTDIR",
+    "FPATH",
     "IFS",
     "PROMPT_COMMAND",
     "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "NODE_OPTIONS",
+    "PERL5OPT",
+    "RUBYOPT",
+    "GIT_SSH_COMMAND",
+    "GIT_ASKPASS",
+    "GIT_EXEC_PATH",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
     "PATH",
   ]
 
@@ -189,72 +193,53 @@ enum ShellMCPPolicy {
     "BASH_FUNC_",
   ]
 
+  private static let protectedDirectorySegments: Set<String> = [
+    ".git",
+    ".ssh",
+    ".aws",
+    ".kube",
+    ".docker",
+    ".gnupg",
+  ]
+
   private struct BlockedCommandRule {
     let label: String
     let regex: NSRegularExpression
   }
 
+  /// Shared command start boundary covering line starts, newlines, `;`, `&`, `|`, `(`, `{`, `$(`,
+  /// backticks, optional `VAR=val` assignments, and common wrapper executables.
+  private static let cmdStart =
+    #"(?:(?:^|[\r\n;&|({]|\$\(|`)\s*)(?:(?:[A-Za-z_][A-Za-z0-9_]*=[^\s;&|()]*\s+)*)(?:(?:(?:/usr/bin/|/bin/)?(?:env|command|builtin|exec|nohup|nice|timeout)\s+(?:[^\r\n;&|()]+\s+)?)?)"#
+  private static let cmdEnd = #"(?:\s|$|[\r\n;&|)}`'"])"#
+
   private static let blockedCommandRules: [BlockedCommandRule] = {
     let specs: [(String, String)] = [
+      ("sudo", "\(cmdStart)(?:/usr/bin/)?sudo\(cmdEnd)"),
+      ("su", "\(cmdStart)(?:/usr/bin/)?su\(cmdEnd)"),
+      ("doas", "\(cmdStart)(?:/usr/local/bin/|/opt/homebrew/bin/)?doas\(cmdEnd)"),
+      ("git push", #"\bgit\b(?:\s+-[^\r\n;|&()]+)*\s+push\b"#),
+      ("git reset --hard", #"\bgit\b[^\r\n;|&()]*\breset\b[^\r\n;|&()]*--hard\b"#),
+      ("git clean -f", #"\bgit\b[^\r\n;|&()]*\bclean\b[^\r\n;|&()]*(?:-[a-zA-Z]*f[a-zA-Z]*\b|--force\b)"#),
+      ("mkfs", #"\bmkfs(?:\.[a-z0-9]+)?\b"#),
+      ("dd if=", #"\bdd\b[^\r\n;|&()]*\bif="#),
+      ("shutdown", "\(cmdStart)(?:/sbin/|/usr/sbin/)?shutdown\(cmdEnd)"),
+      ("reboot", "\(cmdStart)(?:/sbin/|/usr/sbin/)?reboot\(cmdEnd)"),
+      ("launchctl unload", #"\blaunchctl\s+(?:unload|bootout|remove)\b"#),
       (
-        "sudo",
-        #"(?:^|[;&|]\s*|\$\(\s*|`\s*)(?:(?:/usr/bin/|/bin/)?(?:env|command|builtin|exec|nohup|nice|timeout)\s+(?:[^\n;&|]+\s+)?)?(?:/usr/bin/)?sudo(?:\s|$)"#
-      ),
-      (
-        "su",
-        #"(?:^|[;&|]\s*|\$\(\s*|`\s*)(?:(?:/usr/bin/|/bin/)?(?:env|command|builtin|exec|nohup)\s+(?:[^\n;&|]+\s+)?)?(?:/usr/bin/)?su(?:\s|$)"#
-      ),
-      (
-        "doas",
-        #"(?:^|[;&|]\s*|\$\(\s*|`\s*)(?:(?:/usr/bin/|/bin/)?(?:env|command|builtin|exec|nohup)\s+(?:[^\n;&|]+\s+)?)?(?:/usr/local/bin/|/opt/homebrew/bin/)?doas(?:\s|$)"#
-      ),
-      (
-        "git push",
-        #"\bgit\b(?:\s+-[^\n;|&]+)*\s+push\b"#
-      ),
-      (
-        "git reset --hard",
-        #"\bgit\b[^\n;|&]*\breset\b[^\n;|&]*--hard\b"#
-      ),
-      (
-        "git clean -f",
-        #"\bgit\b[^\n;|&]*\bclean\b[^\n;|&]*(?:-[a-zA-Z]*f[a-zA-Z]*\b|--force\b)"#
-      ),
-      (
-        "rm -rf /",
-        #"\brm\b(?:\s+(?:-[a-zA-Z]+|--[a-z-]+))*\s+/(?:\*|\s|$|[;&|])"#
-      ),
-      (
-        "mkfs",
-        #"\bmkfs(?:\.[a-z0-9]+)?\b"#
-      ),
-      (
-        "dd if=",
-        #"\bdd\b[^\n;|&]*\bif="#
-      ),
-      (
-        "shutdown",
-        #"(?:^|[;&|]\s*|\$\(\s*|`\s*)(?:/sbin/|/usr/sbin/)?shutdown(?:\s|$)"#
-      ),
-      (
-        "reboot",
-        #"(?:^|[;&|]\s*|\$\(\s*|`\s*)(?:/sbin/|/usr/sbin/)?reboot(?:\s|$)"#
-      ),
-      (
-        "launchctl unload",
-        #"\blaunchctl\s+unload\b"#
-      ),
-      (
-        "security find-generic-password",
-        #"\bsecurity\s+find-generic-password\b"#
+        "security keychain access",
+        #"\bsecurity\s+(?:-[a-zA-Z0-9-]+\s+)*(?:find-generic-password|find-internet-password|dump-keychain|export)\b"#
       ),
       (
         "curl|sh",
-        #"\b(?:curl|wget)\b[^\n;]*\|\s*(?:(?:/bin/|/usr/bin/)?(?:ba|z|da|k)?sh)\b"#
+        #"\b(?:curl|wget)\b[^\r\n;]*\|\s*(?:(?:/bin/|/usr/bin/)?(?:ba|z|da|k)?sh)\b"#
       ),
     ]
     return specs.compactMap { label, pattern in
-      guard let rx = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+      guard
+        let rx = try? NSRegularExpression(
+          pattern: pattern, options: [.caseInsensitive, .anchorsMatchLines])
+      else {
         return nil
       }
       return BlockedCommandRule(label: label, regex: rx)
@@ -262,11 +247,44 @@ enum ShellMCPPolicy {
   }()
 
   private static let rmRecursiveForceRegex = try! NSRegularExpression(
-    pattern: #"\brm\b[^\n;|&]*(?:-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|(?:-r\b|--recursive\b)[^\n;|&]*(?:-f\b|--force\b)|(?:-f\b|--force\b)[^\n;|&]*(?:-r\b|--recursive\b))[^\n;|&]*\s+/(?:\*|\s|$|[;&|])"#,
-    options: [.caseInsensitive]
+    pattern:
+      #"\brm\b[^\r\n;|&()]*(?:-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*|(?:-r\b|--recursive\b)[^\r\n;|&()]*(?:-f\b|--force\b)|(?:-f\b|--force\b)[^\r\n;|&()]*(?:-r\b|--recursive\b))[^\r\n;|&()]*\s+['"]?/(?:\*|['"]|\s|$|[\r\n;&|)}])"#,
+    options: [.caseInsensitive, .anchorsMatchLines]
   )
 
-  /// Checks both opt-in enabled flag and non-empty allowed_roots (strict fail-closed).
+  /// Strict CFBoolean check preventing NSNumber bridging (`1 as? Bool == true`).
+  static func strictBool(_ value: Any?) -> Bool? {
+    guard let value else { return nil }
+    guard CFGetTypeID(value as CFTypeRef) == CFBooleanGetTypeID() else { return nil }
+    return value as? Bool
+  }
+
+  /// Non-trapping exact integer conversion rejecting booleans, NaN, Infinity, `1e100`,
+  /// and rounded-up `Double(Int.max)`.
+  static func exactInt(_ value: Any?) -> Int? {
+    guard let value, strictBool(value) == nil else { return nil }
+    if let i = value as? Int {
+      return i
+    }
+    if let d = value as? Double {
+      guard d.isFinite else { return nil }
+      return Int(exactly: d)
+    }
+    if let num = value as? NSNumber {
+      let type = String(cString: num.objCType)
+      if type == "d" || type == "f" {
+        let d = num.doubleValue
+        guard d.isFinite else { return nil }
+        return Int(exactly: d)
+      }
+      if let i = Int(exactly: num.int64Value) {
+        return i
+      }
+    }
+    return nil
+  }
+
+  /// Checks opt-in enabled flag, non-empty allowed_roots, and full config validity (strict fail-closed).
   static func requireEnabled(_ config: ShellMCPConfig) throws {
     guard config.enabled else {
       throw Problem(
@@ -278,9 +296,10 @@ enum ShellMCPPolicy {
         "[SHELL_MCP_NO_ALLOWED_ROOTS] shell_mcp has no configured allowed_roots. Add one or more workspace directories in Settings or settings.json."
       )
     }
+    try config.validate()
   }
 
-  /// Delegates to `SafeAttachmentReader.isProtectedSecretPath` and blocks additional cloud/container creds.
+  /// Delegates to `SafeAttachmentReader.isProtectedSecretPath` and blocks sensitive credential/app dirs.
   static func isProtectedSecretPath(_ rawPath: String) -> Bool {
     if SafeAttachmentReader.isProtectedSecretPath(rawPath) {
       return true
@@ -290,15 +309,38 @@ enum ShellMCPPolicy {
     let normalized = trimmed.replacingOccurrences(of: "\\", with: "/")
     let segments = normalized.split(separator: "/").map { $0.lowercased() }
     guard !segments.isEmpty else { return false }
-    if segments.contains(".gnupg") {
-      return true
+
+    for seg in segments {
+      if protectedDirectorySegments.contains(seg) {
+        return true
+      }
+      if seg == "com.google.geminimacos" || seg.hasPrefix("com.google.geminimacos.") {
+        return true
+      }
     }
+
     if segments.count >= 2 {
       for i in 0..<(segments.count - 1) {
-        let pair = (segments[i], segments[i + 1])
-        if pair == (".aws", "credentials")
-          || pair == (".kube", "config")
-          || pair == (".docker", "config.json")
+        if segments[i] == "library" && (segments[i + 1] == "cookies" || segments[i + 1] == "keychains") {
+          return true
+        }
+      }
+    }
+    if segments.count >= 3 {
+      for i in 0..<(segments.count - 2) {
+        if segments[i] == "library"
+          && segments[i + 1] == "logs"
+          && segments[i + 2] == "gemini worker"
+        {
+          return true
+        }
+      }
+    }
+    if segments.count >= 4 {
+      for i in 0..<(segments.count - 3) {
+        if segments[i] == "library"
+          && segments[i + 1] == "application support"
+          && (segments[i + 2] == "gemini worker" || segments[i + 2] == "gemini desktop worker")
         {
           return true
         }
@@ -359,6 +401,144 @@ enum ShellMCPPolicy {
     return resolved
   }
 
+  /// Walks component-by-component from a verified canonical `allowed_root` using
+  /// `openat(dirfd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` so ancestor
+  /// symlink swaps cannot escape containment. Caller owns the returned file descriptor.
+  static func openVerifiedDirectoryFD(
+    for rawPath: String,
+    allowedRoots: [String],
+    rejectSecretPaths: Bool = true
+  ) throws -> (fd: Int32, resolvedPath: String, matchedRoot: String) {
+    let canonicalRoots = allowedRoots.compactMap(canonicalizeRoot)
+    guard !canonicalRoots.isEmpty else {
+      throw Problem(
+        "[SHELL_MCP_NO_ALLOWED_ROOTS] shell_mcp has no valid configured allowed_roots."
+      )
+    }
+    let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, !trimmed.contains("\0"),
+      !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+    else {
+      throw Problem("[INVALID_PATH] Path is empty or contains invalid characters.")
+    }
+    let expanded = (trimmed as NSString).expandingTildeInPath
+    guard expanded.hasPrefix("/") else {
+      throw Problem("[INVALID_PATH] Path must be an absolute path or ~/path.")
+    }
+    if rejectSecretPaths && (isProtectedSecretPath(trimmed) || isProtectedSecretPath(expanded)) {
+      throw Problem("[SECRET_PATH_BLOCKED] Refusing to access protected credential or secret path.")
+    }
+
+    let resolved = resolveCanonicalPath(expanded, allowCreate: false)
+    if rejectSecretPaths && isProtectedSecretPath(resolved) {
+      throw Problem("[SECRET_PATH_BLOCKED] Refusing to access protected credential or secret path.")
+    }
+    // Prefer the longest matching canonical root to minimize walked components.
+    guard
+      let matchedRoot = canonicalRoots
+        .filter({ isStrictSubpath(resolved, of: $0) })
+        .max(by: { $0.count < $1.count })
+    else {
+      throw Problem(
+        "[PATH_OUTSIDE_ALLOWED_ROOTS] Requested path is outside configured allowed_roots."
+      )
+    }
+
+    var curFD = Darwin.open(matchedRoot, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    guard curFD >= 0 else {
+      let err = errno
+      if err == ELOOP {
+        throw Problem("[SYMLINK_REFUSED] Configured root symlink refused for safety.")
+      }
+      throw Problem("[INVALID_CWD] Working directory does not exist or is not a directory.")
+    }
+
+    let relPrefix = matchedRoot.hasSuffix("/") ? matchedRoot : matchedRoot + "/"
+    if resolved != matchedRoot {
+      let rel = resolved.hasPrefix(relPrefix) ? String(resolved.dropFirst(relPrefix.count)) : ""
+      let components = rel.split(separator: "/").map(String.init)
+      for comp in components {
+        guard !comp.isEmpty, comp != ".", comp != ".." else {
+          Darwin.close(curFD)
+          throw Problem("[PATH_OUTSIDE_ALLOWED_ROOTS] Invalid path component.")
+        }
+        let nextFD = Darwin.openat(curFD, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        Darwin.close(curFD)
+        guard nextFD >= 0 else {
+          let err = errno
+          if err == ELOOP {
+            throw Problem("[SYMLINK_REFUSED] Symlink directory refused for safety.")
+          }
+          throw Problem("[INVALID_CWD] Working directory does not exist or is not a directory.")
+        }
+        curFD = nextFD
+      }
+    }
+
+    return (curFD, resolved, matchedRoot)
+  }
+
+  /// Opens a verified directory descriptor for a regular file's parent directory without following
+  /// symlinks along the relative path inside `allowed_roots`. Caller owns `parentFD`.
+  static func openVerifiedParentFDForFile(
+    _ rawPath: String,
+    allowedRoots: [String]
+  ) throws -> (parentFD: Int32, leafName: String, authorizedPath: String) {
+    let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, !trimmed.contains("\0"),
+      !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+    else {
+      throw Problem("[INVALID_PATH] File path is empty or contains invalid characters.")
+    }
+    let expanded = (trimmed as NSString).expandingTildeInPath
+    guard expanded.hasPrefix("/") else {
+      throw Problem("[INVALID_PATH] File path must be an absolute path or ~/path.")
+    }
+    if isProtectedSecretPath(trimmed) || isProtectedSecretPath(expanded) {
+      throw Problem("[SECRET_PATH_BLOCKED] Refusing to access protected credential or secret path.")
+    }
+
+    let standardized = URL(fileURLWithPath: expanded).standardizedFileURL.path
+    if isProtectedSecretPath(standardized) {
+      throw Problem("[SECRET_PATH_BLOCKED] Refusing to access protected credential or secret path.")
+    }
+
+    // Check symlink leaf before walking parent so escapes/secret-pointing symlinks report clear codes.
+    var lst = stat()
+    if Darwin.lstat(standardized, &lst) == 0 && (lst.st_mode & S_IFMT) == S_IFLNK {
+      let resolvedTarget = URL(fileURLWithPath: standardized).resolvingSymlinksInPath().path
+      if isProtectedSecretPath(resolvedTarget) {
+        throw Problem("[SECRET_PATH_BLOCKED] Symlink resolves to a protected credential or secret path.")
+      }
+      let canonicalRoots = allowedRoots.compactMap(canonicalizeRoot)
+      guard !canonicalRoots.isEmpty else {
+        throw Problem("[SHELL_MCP_NO_ALLOWED_ROOTS] shell_mcp has no valid configured allowed_roots.")
+      }
+      if !canonicalRoots.contains(where: { isStrictSubpath(resolvedTarget, of: $0) }) {
+        throw Problem("[PATH_OUTSIDE_ALLOWED_ROOTS] Requested path is outside configured allowed_roots.")
+      }
+      throw Problem("[SYMLINK_REFUSED] Symlink refused for safety.")
+    }
+
+    let parentPath = URL(fileURLWithPath: standardized).deletingLastPathComponent().path
+    let leafName = URL(fileURLWithPath: standardized).lastPathComponent
+    guard !leafName.isEmpty, leafName != ".", leafName != "..", !leafName.contains("/") else {
+      throw Problem("[INVALID_PATH] Invalid file name.")
+    }
+
+    let (parentFD, resolvedParent, _) = try openVerifiedDirectoryFD(
+      for: parentPath,
+      allowedRoots: allowedRoots,
+      rejectSecretPaths: true
+    )
+    let authorizedPath = URL(fileURLWithPath: resolvedParent).appendingPathComponent(leafName).path
+    if isProtectedSecretPath(authorizedPath) {
+      Darwin.close(parentFD)
+      throw Problem("[SECRET_PATH_BLOCKED] Refusing to access protected credential or secret path.")
+    }
+    return (parentFD, leafName, authorizedPath)
+  }
+
   private static func resolveCanonicalPath(_ expandedAbsolutePath: String, allowCreate: Bool) -> String {
     let standardized = URL(fileURLWithPath: expandedAbsolutePath).standardizedFileURL.path
     if !allowCreate || FileManager.default.fileExists(atPath: standardized) {
@@ -378,22 +558,47 @@ enum ShellMCPPolicy {
     return resolved.standardizedFileURL.path
   }
 
+  /// Normalizes simple quote/backslash obfuscations (`s\udo`, `git p"u"sh`, line continuations)
+  /// so defense-in-depth command policy catches straightforward evasions.
+  private static func normalizeCommandForPolicy(_ command: String) -> String {
+    var out = command
+      .replacingOccurrences(of: "\\\r\n", with: "")
+      .replacingOccurrences(of: "\\\n", with: "")
+    var scalars = String.UnicodeScalarView()
+    var iter = out.unicodeScalars.makeIterator()
+    while let s = iter.next() {
+      if s == "\\" {
+        if let next = iter.next() {
+          scalars.append(next)
+        }
+        continue
+      }
+      if s == "\"" || s == "'" {
+        continue
+      }
+      scalars.append(s)
+    }
+    out = String(scalars)
+    return out
+  }
+
   static func validateCommand(_ command: String) throws {
     let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty, !command.contains("\0") else {
       throw Problem("[INVALID_COMMAND] Command must be non-empty and contain no NUL bytes.")
     }
-    let fullRange = NSRange(command.startIndex..<command.endIndex, in: command)
-    if rmRecursiveForceRegex.firstMatch(in: command, options: [], range: fullRange) != nil {
-      throw Problem("[COMMAND_BLOCKED] command blocked: rm -rf / is blocked by policy.")
-    }
-    for rule in blockedCommandRules {
-      if rule.label == "rm -rf /" {
-        // Handled with recursive+force precision above so safe `rm /file` is not over-blocked.
-        continue
+    let normalized = normalizeCommandForPolicy(command)
+    let candidates = normalized == command ? [command] : [command, normalized]
+
+    for candidate in candidates {
+      let fullRange = NSRange(candidate.startIndex..<candidate.endIndex, in: candidate)
+      if rmRecursiveForceRegex.firstMatch(in: candidate, options: [], range: fullRange) != nil {
+        throw Problem("[COMMAND_BLOCKED] command blocked: rm -rf / is blocked by policy.")
       }
-      if rule.regex.firstMatch(in: command, options: [], range: fullRange) != nil {
-        throw Problem("[COMMAND_BLOCKED] command blocked: \(rule.label) is blocked by policy.")
+      for rule in blockedCommandRules {
+        if rule.regex.firstMatch(in: candidate, options: [], range: fullRange) != nil {
+          throw Problem("[COMMAND_BLOCKED] command blocked: \(rule.label) is blocked by policy.")
+        }
       }
     }
   }
@@ -417,6 +622,10 @@ enum ShellMCPPolicy {
     if isDangerousEnvKey(key) {
       throw Problem("[ENV_KEY_BLOCKED] Environment variable '\(key)' is blocked by policy.")
     }
+    let range = NSRange(key.startIndex..<key.endIndex, in: key)
+    guard envKeyRegex.firstMatch(in: key, options: [], range: range) != nil else {
+      throw Problem("[ENV_KEY_BLOCKED] Environment variable '\(key)' must match ^[A-Za-z_][A-Za-z0-9_]*$.")
+    }
   }
 
   static func parseEnvJSON(_ raw: String?) throws -> [String: String] {
@@ -439,6 +648,15 @@ enum ShellMCPPolicy {
     return out
   }
 
+  static func stripGitEnvOverrides(from env: [String: String]) -> [String: String] {
+    var out: [String: String] = [:]
+    for (k, v) in env {
+      if k.uppercased().hasPrefix("GIT_") { continue }
+      out[k] = v
+    }
+    return out
+  }
+
   static func sanitizeEnvironment(
     base: [String: String] = ProcessInfo.processInfo.environment,
     defaults: [String: String] = [:],
@@ -446,8 +664,10 @@ enum ShellMCPPolicy {
   ) throws -> [String: String] {
     var env: [String: String] = [:]
     for (k, v) in base {
-      if k.uppercased() == "PATH" { continue }
-      if isDangerousEnvKey(k) { continue }
+      let upper = k.uppercased()
+      if upper == "PATH" { continue }
+      // Preserve trusted base HOME while blocking HOME overrides from defaults/overridesJSON.
+      if upper != "HOME" && isDangerousEnvKey(k) { continue }
       if !v.contains("\0") {
         env[k] = v
       }

@@ -18,14 +18,43 @@ final class ShellLogStore {
     self.directory = dataDir.appendingPathComponent("shell-logs", isDirectory: true)
   }
 
-  private func ensureDirectory() throws {
+  /// Creates (if needed), verifies non-symlink `S_IFDIR`, enforces `0o700`, and returns an open
+  /// directory descriptor owned by the caller.
+  private func openVerifiedDirFD(createIfMissing: Bool) throws -> Int32 {
     let fm = FileManager.default
-    try fm.createDirectory(
-      at: directory,
-      withIntermediateDirectories: true,
-      attributes: [.posixPermissions: 0o700]
-    )
-    try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+    var lst = stat()
+    if Darwin.lstat(directory.path, &lst) != 0 {
+      guard createIfMissing else {
+        throw Problem("[LOG_NOT_FOUND] Log entry not found or expired.")
+      }
+      do {
+        try fm.createDirectory(
+          at: directory,
+          withIntermediateDirectories: true,
+          attributes: [.posixPermissions: 0o700]
+        )
+      } catch {
+        throw Problem("[LOG_WRITE_FAILED] Unable to create shell log directory.")
+      }
+      guard Darwin.lstat(directory.path, &lst) == 0 else {
+        throw Problem("[LOG_WRITE_FAILED] Unable to inspect shell log directory.")
+      }
+    }
+    guard (lst.st_mode & S_IFMT) == S_IFDIR else {
+      throw Problem("[LOG_SECURITY_ERROR] Shell log directory is not a real directory.")
+    }
+    guard lst.st_uid == geteuid() else {
+      throw Problem("[LOG_SECURITY_ERROR] Shell log directory ownership mismatch.")
+    }
+    let dirFD = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    guard dirFD >= 0 else {
+      throw Problem("[LOG_SECURITY_ERROR] Unable to open shell log directory safely.")
+    }
+    if Darwin.fchmod(dirFD, 0o700) != 0 {
+      Darwin.close(dirFD)
+      throw Problem("[LOG_WRITE_FAILED] Unable to enforce shell log directory permissions.")
+    }
+    return dirFD
   }
 
   private func nextLogID() -> String {
@@ -33,7 +62,10 @@ final class ShellLogStore {
     counter &+= 1
     let seq = counter
     lock.unlock()
-    return "exec-\(getpid())-\(seq)"
+    var randBytes = [UInt8](repeating: 0, count: 4)
+    arc4random_buf(&randBytes, randBytes.count)
+    let randHex = randBytes.map { String(format: "%02x", $0) }.joined()
+    return "exec-\(getpid())-\(seq)-\(randHex)"
   }
 
   private static func isValidLogID(_ logID: String) -> Bool {
@@ -44,21 +76,37 @@ final class ShellLogStore {
 
   @discardableResult
   func save(redactedText: String) throws -> (logID: String, totalChars: Int) {
-    try ensureDirectory()
+    let dirFD = try openVerifiedDirFD(createIfMissing: true)
+    defer { Darwin.close(dirFD) }
+
     let logID = nextLogID()
-    let fileURL = directory.appendingPathComponent("\(logID).log")
+    let fileName = "\(logID).log"
     let data = Data(redactedText.utf8)
 
-    let fd = Darwin.open(
-      fileURL.path,
-      O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC,
+    let fd = Darwin.openat(
+      dirFD,
+      fileName,
+      O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
       0o600
     )
     guard fd >= 0 else {
       throw Problem("[LOG_WRITE_FAILED] Unable to persist shell execution log.")
     }
-    _ = Darwin.fchmod(fd, 0o600)
     defer { Darwin.close(fd) }
+
+    var st = stat()
+    guard Darwin.fstat(fd, &st) == 0,
+      (st.st_mode & S_IFMT) == S_IFREG,
+      st.st_nlink == 1,
+      st.st_uid == geteuid()
+    else {
+      _ = Darwin.unlinkat(dirFD, fileName, 0)
+      throw Problem("[LOG_SECURITY_ERROR] Shell log file failed safety checks.")
+    }
+    guard Darwin.fchmod(fd, 0o600) == 0 else {
+      _ = Darwin.unlinkat(dirFD, fileName, 0)
+      throw Problem("[LOG_WRITE_FAILED] Unable to enforce shell log file permissions.")
+    }
 
     try data.withUnsafeBytes { rawBuf in
       guard let base = rawBuf.baseAddress else { return }
@@ -96,13 +144,55 @@ final class ShellLogStore {
       )
     }
 
-    let fileURL = directory.appendingPathComponent("\(logID).log")
-    let (_, data) = try SafeAttachmentReader.readRegularFileBounded(
-      path: fileURL.path,
-      maxBytes: ShellMCPExecutor.maxCaptureBytes + (4 * 1024 * 1024),
-      allowSecretPaths: true,
-      allowEmpty: true
-    )
+    let dirFD = try openVerifiedDirFD(createIfMissing: false)
+    defer { Darwin.close(dirFD) }
+
+    let fileName = "\(logID).log"
+    let fd = Darwin.openat(dirFD, fileName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    guard fd >= 0 else {
+      let err = errno
+      if err == ELOOP {
+        throw Problem("[LOG_SECURITY_ERROR] Log entry symlink refused.")
+      }
+      throw Problem("[LOG_NOT_FOUND] Log entry not found or expired.")
+    }
+    defer { Darwin.close(fd) }
+
+    var st = stat()
+    guard Darwin.fstat(fd, &st) == 0,
+      (st.st_mode & S_IFMT) == S_IFREG,
+      st.st_nlink == 1,
+      st.st_uid == geteuid()
+    else {
+      throw Problem("[LOG_SECURITY_ERROR] Log entry failed safety checks.")
+    }
+    let maxBytes = ShellMCPExecutor.maxCaptureBytes + (4 * 1024 * 1024)
+    guard st.st_size >= 0, Int64(st.st_size) <= Int64(maxBytes) else {
+      throw Problem("[LOG_READ_FAILED] Log entry exceeds maximum readable size.")
+    }
+
+    var data = Data()
+    data.reserveCapacity(max(0, Int(st.st_size)))
+    var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+    while true {
+      let n = buffer.withUnsafeMutableBytes { ptr -> Int in
+        guard let base = ptr.baseAddress else { return -1 }
+        return Darwin.read(fd, base, ptr.count)
+      }
+      if n > 0 {
+        if data.count + n > maxBytes {
+          throw Problem("[LOG_READ_FAILED] Log entry exceeds maximum readable size.")
+        }
+        data.append(contentsOf: buffer.prefix(n))
+      } else if n == 0 {
+        break
+      } else {
+        let err = errno
+        if err == EINTR { continue }
+        throw Problem("[LOG_READ_FAILED] Unable to read shell execution log.")
+      }
+    }
+
     let full = String(decoding: data, as: UTF8.self)
     let scalars = full.unicodeScalars
     let total = scalars.count
@@ -251,18 +341,37 @@ final class ShellAuditLogger {
     lock.lock()
     defer { lock.unlock() }
     let parent = logURL.deletingLastPathComponent()
-    try? FileManager.default.createDirectory(
-      at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-    try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path)
+    let fileName = logURL.lastPathComponent
+    var parentStat = stat()
+    if Darwin.lstat(parent.path, &parentStat) != 0 {
+      try? FileManager.default.createDirectory(
+        at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      guard Darwin.lstat(parent.path, &parentStat) == 0 else { return }
+    }
+    guard (parentStat.st_mode & S_IFMT) == S_IFDIR, parentStat.st_uid == geteuid() else { return }
 
-    let fd = Darwin.open(
-      logURL.path,
-      O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC,
+    let dirFD = Darwin.open(parent.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    guard dirFD >= 0 else { return }
+    defer { Darwin.close(dirFD) }
+    guard Darwin.fchmod(dirFD, 0o700) == 0 else { return }
+
+    let fd = Darwin.openat(
+      dirFD,
+      fileName,
+      O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
       0o600
     )
     guard fd >= 0 else { return }
-    _ = Darwin.fchmod(fd, 0o600)
     defer { Darwin.close(fd) }
+
+    var st = stat()
+    guard Darwin.fstat(fd, &st) == 0,
+      (st.st_mode & S_IFMT) == S_IFREG,
+      st.st_nlink == 1,
+      st.st_uid == geteuid()
+    else { return }
+    guard Darwin.fchmod(fd, 0o600) == 0 else { return }
+
     line.withUnsafeBytes { rawBuf in
       guard let base = rawBuf.baseAddress else { return }
       var written = 0
@@ -309,15 +418,11 @@ final class ShellMCPExecutor {
 
     do {
       try ShellMCPPolicy.requireEnabled(config)
-      try config.validate()
       try ShellMCPPolicy.validateCommand(command)
-      let resolvedCwd = try ShellMCPPolicy.canonicalizeAndAuthorizePath(
-        cwd, allowedRoots: config.allowedRoots, allowCreate: false)
-      var isDir: ObjCBool = false
-      guard FileManager.default.fileExists(atPath: resolvedCwd, isDirectory: &isDir), isDir.boolValue
-      else {
-        throw Problem("[INVALID_CWD] Working directory does not exist or is not a directory.")
-      }
+      // Pin cwd via openat + O_NOFOLLOW walk so ancestor symlink swaps cannot escape allowed_roots.
+      let (cwdFD, resolvedCwd, _) = try ShellMCPPolicy.openVerifiedDirectoryFD(
+        for: cwd, allowedRoots: config.allowedRoots, rejectSecretPaths: true)
+      defer { Darwin.close(cwdFD) }
 
       let effectiveTimeout = timeoutSeconds ?? config.defaultTimeoutSeconds
       guard (1...config.maxTimeoutSeconds).contains(effectiveTimeout) else {
@@ -336,10 +441,12 @@ final class ShellMCPExecutor {
         overridesJSON: envJSON
       )
 
+      // Launch with `-f` (NO_RCS) so user startup files (.zshenv/.zprofile) are never sourced.
       let procResult = ProcessGroupLauncher.runSync(
         executable: "/bin/zsh",
-        arguments: ["-lc", command],
+        arguments: ["-f", "-c", command],
         cwd: resolvedCwd,
+        cwdFD: cwdFD,
         environment: env,
         timeout: TimeInterval(effectiveTimeout),
         maxCaptureBytes: Self.maxCaptureBytes,

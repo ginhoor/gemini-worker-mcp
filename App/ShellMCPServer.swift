@@ -26,7 +26,13 @@ final class ShellMCPServer {
   private let writeLock = NSLock()
   private let cancelLock = NSLock()
   private var inflightTokens: [String: CancelToken] = [:]
-  private let concurrencyGate = DispatchSemaphore(value: 16)
+  private let operationQueue: OperationQueue = {
+    let q = OperationQueue()
+    q.name = "GeminiWorker.shell-mcp"
+    q.maxConcurrentOperationCount = 16
+    q.qualityOfService = .userInitiated
+    return q
+  }()
   private let supportedProtocolVersions = [
     "2025-11-25",
     "2025-06-18",
@@ -71,14 +77,11 @@ final class ShellMCPServer {
   }
 
   func run() {
-    let group = DispatchGroup()
-    let workQueue = DispatchQueue(label: "GeminiWorker.shell-mcp", attributes: .concurrent)
-
     while let line = readLine(strippingNewline: true) {
       let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
       if trimmed.isEmpty { continue }
       guard let data = trimmed.data(using: .utf8),
-        let msg = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let rawObj = try? JSONSerialization.jsonObject(with: data)
       else {
         writeJSON([
           "jsonrpc": "2.0",
@@ -88,42 +91,50 @@ final class ShellMCPServer {
         continue
       }
 
-      let method = msg["method"] as? String ?? ""
-      let params = (msg["params"] as? [String: Any]) ?? [:]
-
-      // Notifications have no "id" and must never receive a JSON-RPC response.
-      guard let id = msg["id"] else {
-        if method == "notifications/cancelled", let reqID = params["requestId"] {
-          cancelRequest(requestID: reqID)
-        }
+      // Valid JSON that is not a JSON object is an Invalid Request (-32600), not Parse Error (-32700).
+      guard let msg = rawObj as? [String: Any] else {
+        writeJSON([
+          "jsonrpc": "2.0",
+          "id": NSNull(),
+          "error": ["code": -32600, "message": "Invalid Request"],
+        ])
         continue
       }
 
-      if method == "tools/call" {
-        let token = registerToken(for: id)
-        group.enter()
-        workQueue.async { [self] in
-          self.concurrencyGate.wait()
-          defer {
-            self.concurrencyGate.signal()
-            self.removeToken(for: id)
-            group.leave()
+      guard let envelopeResp = validateEnvelope(msg) else {
+        let method = msg["method"] as! String
+        let params = (msg["params"] as? [String: Any]) ?? [:]
+
+        // Notifications have no "id" key and must never receive a JSON-RPC response.
+        guard let id = msg["id"] else {
+          if method == "notifications/cancelled", let reqID = params["requestId"] {
+            cancelRequest(requestID: reqID)
           }
-          if token.isCancelled { return }
-          let response = self.handleRequest(
-            id: id,
-            method: method,
-            params: params,
-            isCancelled: { token.isCancelled }
-          )
-          if !token.isCancelled {
-            self.writeJSON(response)
-          }
+          continue
         }
-      } else {
-        let response = handleRequest(id: id, method: method, params: params)
-        writeJSON(response)
+
+        if method == "tools/call" {
+          let token = registerToken(for: id)
+          operationQueue.addOperation { [self] in
+            defer { self.removeToken(for: id) }
+            if token.isCancelled { return }
+            let response = self.handleRequest(
+              id: id,
+              method: method,
+              params: params,
+              isCancelled: { token.isCancelled }
+            )
+            if !token.isCancelled {
+              self.writeJSON(response)
+            }
+          }
+        } else {
+          let response = handleRequest(id: id, method: method, params: params)
+          writeJSON(response)
+        }
+        continue
       }
+      writeJSON(envelopeResp)
     }
 
     // Cancel any lingering calls on EOF so child process groups shut down promptly.
@@ -131,7 +142,50 @@ final class ShellMCPServer {
     let remaining = Array(inflightTokens.values)
     cancelLock.unlock()
     for token in remaining { token.cancel() }
-    group.wait()
+    operationQueue.waitUntilAllOperationsAreFinished()
+  }
+
+  /// Validates a JSON-RPC 2.0 request/notification envelope. Returns an error response dict on
+  /// failure, or `nil` if valid.
+  func validateEnvelope(_ msg: [String: Any]) -> [String: Any]? {
+    let rawID = msg["id"]
+    let responseID: Any
+    if let rawID {
+      if rawID is String || rawID is NSNull || ShellMCPPolicy.exactInt(rawID) != nil {
+        responseID = rawID
+      } else {
+        return [
+          "jsonrpc": "2.0",
+          "id": NSNull(),
+          "error": ["code": -32600, "message": "Invalid Request: invalid id type"],
+        ]
+      }
+    } else {
+      responseID = NSNull()
+    }
+
+    guard let version = msg["jsonrpc"] as? String, version == "2.0" else {
+      return [
+        "jsonrpc": "2.0",
+        "id": responseID,
+        "error": ["code": -32600, "message": "Invalid Request: jsonrpc must be '2.0'"],
+      ]
+    }
+    guard let method = msg["method"] as? String, !method.isEmpty else {
+      return [
+        "jsonrpc": "2.0",
+        "id": responseID,
+        "error": ["code": -32600, "message": "Invalid Request: missing or invalid method"],
+      ]
+    }
+    if let rawParams = msg["params"], !(rawParams is NSNull), !(rawParams is [String: Any]) {
+      return [
+        "jsonrpc": "2.0",
+        "id": responseID,
+        "error": ["code": -32602, "message": "Invalid params: params must be an object"],
+      ]
+    }
+    return nil
   }
 
   static let serverInstructions: String =
@@ -192,7 +246,19 @@ final class ShellMCPServer {
           "error": ["code": -32602, "message": "Missing tool name"],
         ]
       }
-      let args = (params["arguments"] as? [String: Any]) ?? [:]
+      let args: [String: Any]
+      if let rawArgs = params["arguments"], !(rawArgs is NSNull) {
+        guard let dict = rawArgs as? [String: Any] else {
+          return [
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": ["code": -32602, "message": "Invalid params: arguments must be an object"],
+          ]
+        }
+        args = dict
+      } else {
+        args = [:]
+      }
       // Hot-reload shell_mcp configuration on every call so Settings updates apply without restart.
       let config = ShellMCPConfig.load(from: configURL)
       do {
@@ -241,11 +307,6 @@ final class ShellMCPServer {
     }
   }
 
-  /// Strict CFBoolean check to avoid NSNumber bridging (`1 as? Bool == true`).
-  private func isJSONBool(_ val: Any) -> Bool {
-    CFGetTypeID(val as CFTypeRef) == CFBooleanGetTypeID()
-  }
-
   private func validateAllowedKeys(_ args: [String: Any], allowed: Set<String>) throws {
     for key in args.keys where !allowed.contains(key) {
       throw Problem("[INVALID_PARAM] Unknown parameter: \(key)")
@@ -283,14 +344,10 @@ final class ShellMCPServer {
 
   private func optInt(_ args: [String: Any], _ key: String) throws -> Int? {
     guard let val = args[key], !(val is NSNull) else { return nil }
-    guard !isJSONBool(val) else {
+    guard let parsed = ShellMCPPolicy.exactInt(val) else {
       throw Problem("[INVALID_PARAM] Invalid integer parameter: \(key)")
     }
-    if let i = val as? Int { return i }
-    if let d = val as? Double, d.rounded() == d, d >= Double(Int.min), d <= Double(Int.max) {
-      return Int(d)
-    }
-    throw Problem("[INVALID_PARAM] Invalid integer parameter: \(key)")
+    return parsed
   }
 
   private func dispatchTool(
@@ -407,7 +464,7 @@ final class ShellMCPServer {
     [
       "name": "host_exec",
       "description":
-        "Execute a shell command inside an allowlisted workspace directory with process-group timeout cleanup, 20 MiB capture cap, secret redaction, and paginated log retrieval.",
+        "Opt-in workspace command runner executing via /bin/zsh -f -c inside an allowlisted cwd (defense-in-depth policy, not an OS container sandbox) with process-group timeout cleanup, 20 MiB capture cap, secret redaction, and paginated log retrieval.",
       "inputSchema": [
         "type": "object",
         "additionalProperties": false,
