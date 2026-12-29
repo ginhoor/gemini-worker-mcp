@@ -19,3 +19,5 @@ settings.json
 ready.json
 usage.json
 runner.lock
+gateway/bin/
+gateway/gemini-worker-gateway

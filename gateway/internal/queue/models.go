@@ -1,0 +1,529 @@
+package queue
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+var (
+	BusyStates = map[string]struct{}{
+		"queued":   {},
+		"starting": {},
+		"sending":  {},
+		"running":  {},
+	}
+	KnownStates = map[string]struct{}{
+		"queued":      {},
+		"starting":    {},
+		"sending":     {},
+		"running":     {},
+		"done":        {},
+		"error":       {},
+		"canceled":    {},
+		"unconfirmed": {},
+	}
+	NormalRunnerStates = map[string]struct{}{
+		"ready":            {},
+		"busy":             {},
+		"starting":         {},
+		"user_interacting": {},
+	}
+	ComposerWaitStates = map[string]struct{}{
+		"draft_present":       {},
+		"busy_or_draft":       {},
+		"existing_attachment": {},
+	}
+	BuiltInModels = map[string]struct{}{
+		"auto":     {},
+		"hydrogen": {},
+		"neon":     {},
+		"carbon":   {},
+	}
+	builtInModelAliases = map[string]string{
+		"helium":     "hydrogen",
+		"argon":      "neon",
+		"flash-lite": "auto",
+		"flash_lite": "auto",
+		"helium-low": "auto",
+	}
+)
+
+// IsBusyState reports whether a job state is still active/non-terminal.
+func IsBusyState(state string) bool {
+	_, ok := BusyStates[state]
+	return ok
+}
+
+// JobRow mirrors the SQLite schema v2 `jobs` table row.
+type JobRow struct {
+	ID            string
+	Created       float64
+	Changed       float64
+	State         string
+	Request       string
+	Conversation  *string
+	Answer        *string
+	ImageManifest *string
+	VideoManifest *string
+	Error         *string
+	Parent        *string
+	Restored      bool
+	Dedup         *string
+	ActualModel   *string
+	Incomplete    bool
+	OwnerKeyID    string
+}
+
+// ImageManifest matches Swift App/ReplyImages.swift Codable JSON.
+type ImageManifest struct {
+	Entries []ImageManifestEntry `json:"entries"`
+	Error   *string              `json:"error,omitempty"`
+}
+
+type ImageManifestEntry struct {
+	Digest     string  `json:"digest"`
+	Width      int     `json:"width"`
+	Height     int     `json:"height"`
+	Size       int     `json:"size"`
+	ExportPath *string `json:"exportPath,omitempty"`
+}
+
+// VideoManifest matches Swift App/ReplyVideos.swift Codable JSON.
+type VideoManifest struct {
+	Entries []VideoManifestEntry `json:"entries"`
+	Error   *string              `json:"error,omitempty"`
+}
+
+type VideoManifestEntry struct {
+	Digest          string  `json:"digest"`
+	FileExtension   string  `json:"fileExtension"`
+	MimeType        string  `json:"mimeType"`
+	Width           int     `json:"width"`
+	Height          int     `json:"height"`
+	DurationSeconds float64 `json:"durationSeconds"`
+	FPS             float64 `json:"fps"`
+	HasAudio        bool    `json:"hasAudio"`
+	Size            int     `json:"size"`
+	PreviewDigest   *string `json:"previewDigest,omitempty"`
+	ExportPath      *string `json:"exportPath,omitempty"`
+}
+
+// UsageLimitItem matches Swift App/Desktop.swift UsageLimitItem.
+type UsageLimitItem struct {
+	Label            string  `json:"label"`
+	Window           string  `json:"window"`
+	PercentUsed      int     `json:"percent_used"`
+	PercentRemaining int     `json:"percent_remaining"`
+	ResetText        *string `json:"reset_text"`
+}
+
+// UsageSnapshot matches Swift App/Desktop.swift UsageSnapshot (usage.json).
+type UsageSnapshot struct {
+	FetchedAt        float64          `json:"fetched_at"`
+	FetchedAtISO     string           `json:"fetched_at_iso"`
+	Mode             string           `json:"mode"`
+	IntervalS        int              `json:"interval_s"`
+	UpdatedText      *string          `json:"updated_text"`
+	CreditsRemaining *int             `json:"credits_remaining"`
+	Items            []UsageLimitItem `json:"items"`
+	RawTexts         []string         `json:"raw_texts"`
+	Summary          string           `json:"summary"`
+}
+
+// QuotaExhaustionInfo describes an active upstream Gemini quota exhaustion window.
+type QuotaExhaustionInfo struct {
+	Window    string
+	Summary   string
+	ResetText *string
+}
+
+// EvaluateQuotaExhaustion mirrors Swift quotaExhaustionInfo(from:nowTimestamp:maxAgeSeconds:).
+func EvaluateQuotaExhaustion(usage *UsageSnapshot, now time.Time, maxAge time.Duration) *QuotaExhaustionInfo {
+	if usage == nil {
+		return nil
+	}
+	if maxAge > 0 {
+		nowTS := float64(now.UnixNano()) / 1e9
+		if nowTS-usage.FetchedAt > maxAge.Seconds() {
+			return nil
+		}
+	}
+	if usage.CreditsRemaining != nil && *usage.CreditsRemaining > 0 {
+		return nil
+	}
+	var exhausted *UsageLimitItem
+	for i := range usage.Items {
+		it := &usage.Items[i]
+		if it.Window == "weekly" && (it.PercentUsed >= 100 || it.PercentRemaining <= 0) {
+			exhausted = it
+			break
+		}
+	}
+	if exhausted == nil {
+		for i := range usage.Items {
+			it := &usage.Items[i]
+			if it.PercentUsed >= 100 || it.PercentRemaining <= 0 {
+				exhausted = it
+				break
+			}
+		}
+	}
+	if exhausted == nil {
+		return nil
+	}
+	winName := exhausted.Label
+	switch exhausted.Window {
+	case "5h":
+		winName = "Current(5h)"
+	case "weekly":
+		winName = "Weekly limit"
+	}
+	return &QuotaExhaustionInfo{
+		Window:    exhausted.Window,
+		Summary:   winName + " " + intToString(exhausted.PercentUsed) + "%",
+		ResetText: exhausted.ResetText,
+	}
+}
+
+func intToString(v int) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+// ModelSpec maps an OpenAI model ID to Gemini desktop internal model slug.
+type ModelSpec struct {
+	OpenAIID        string
+	InternalModel   string
+	DefaultThinking string
+	TierKey         string
+	IsMedia         bool
+	MediaKind       string // "image" or "video"
+}
+
+// NormalizeModelSlug mirrors Swift Desktop.swift normalizeModelSlug.
+func NormalizeModelSlug(raw string) string {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	stripped := true
+	for stripped {
+		stripped = false
+		for _, prefix := range []string{"gemini-", "gemini ", "4 ", "3 "} {
+			if strings.HasPrefix(v, prefix) {
+				v = strings.TrimSpace(strings.TrimPrefix(v, prefix))
+				stripped = true
+			}
+		}
+	}
+	if alias, ok := builtInModelAliases[v]; ok {
+		return alias
+	}
+	return v
+}
+
+// ReadJSONFileMap safely reads a JSON object file (settings.json / ready.json).
+func ReadJSONFileMap(path string) map[string]any {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var m map[string]any
+	if err := json.Unmarshal(data, &m); err != nil {
+		return nil
+	}
+	return m
+}
+
+// LoadUsageSnapshot reads and parses <dataDir>/usage.json if present.
+func LoadUsageSnapshot(dataDir string) *UsageSnapshot {
+	data, err := os.ReadFile(filepath.Join(dataDir, "usage.json"))
+	if err != nil {
+		return nil
+	}
+	var snap UsageSnapshot
+	if err := json.Unmarshal(data, &snap); err != nil {
+		return nil
+	}
+	return &snap
+}
+
+// ConfiguredExtraModels reads custom_models from settings.json and available_models from ready.json.
+func ConfiguredExtraModels(dataDir, configPath string) []string {
+	var extras []string
+	seen := make(map[string]struct{})
+	addList := func(raw any) {
+		arr, ok := raw.([]any)
+		if !ok {
+			return
+		}
+		for _, item := range arr {
+			s, ok := item.(string)
+			if !ok {
+				continue
+			}
+			slug := NormalizeModelSlug(s)
+			if slug == "" || len(slug) > 64 {
+				continue
+			}
+			if _, builtin := BuiltInModels[slug]; builtin {
+				continue
+			}
+			if _, dup := seen[slug]; !dup {
+				seen[slug] = struct{}{}
+				extras = append(extras, slug)
+			}
+		}
+	}
+	if cfg := ReadJSONFileMap(configPath); cfg != nil {
+		addList(cfg["custom_models"])
+	}
+	if snap := ReadJSONFileMap(filepath.Join(dataDir, "ready.json")); snap != nil {
+		addList(snap["available_models"])
+	}
+	return extras
+}
+
+// ListModels returns the P1 + P2 OpenAI /v1/models catalog.
+func ListModels(dataDir, configPath string) []map[string]any {
+	const createdTS int64 = 1767225600
+	chatCaps := map[string]any{
+		"chat":                true,
+		"vision_input":        true,
+		"streaming_keepalive": true,
+		"pseudo_streaming":    true,
+		"max_prompt_chars":    24000,
+	}
+	items := []map[string]any{
+		{
+			"id":             "gemini-thinking",
+			"object":         "model",
+			"created":        createdTS,
+			"owned_by":       "gemini-worker-mcp",
+			"x_capabilities": chatCaps,
+		},
+		{
+			"id":             "gemini-pro",
+			"object":         "model",
+			"created":        createdTS,
+			"owned_by":       "gemini-worker-mcp",
+			"x_capabilities": chatCaps,
+		},
+		{
+			"id":             "gemini-fast",
+			"object":         "model",
+			"created":        createdTS,
+			"owned_by":       "gemini-worker-mcp",
+			"x_capabilities": chatCaps,
+		},
+		{
+			"id":             "gemini-auto",
+			"object":         "model",
+			"created":        createdTS,
+			"owned_by":       "gemini-worker-mcp",
+			"x_capabilities": chatCaps,
+		},
+		{
+			"id":       "gemini-image",
+			"object":   "model",
+			"created":  createdTS,
+			"owned_by": "gemini-worker-mcp",
+			"x_capabilities": map[string]any{
+				"image_generation": true,
+				"providers":        []string{"auto", "flow", "gemini"},
+			},
+		},
+		{
+			"id":       "gemini-video",
+			"object":   "model",
+			"created":  createdTS,
+			"owned_by": "gemini-worker-mcp",
+			"x_capabilities": map[string]any{
+				"video_generation": true,
+				"providers":        []string{"auto", "flow", "gemini"},
+			},
+		},
+	}
+
+	reserved := map[string]struct{}{
+		"gemini-thinking": {}, "gemini-pro": {}, "gemini-fast": {}, "gemini-auto": {},
+		"gemini-image": {}, "gemini-video": {}, "thinking": {}, "pro": {}, "fast": {},
+	}
+	for _, extra := range ConfiguredExtraModels(dataDir, configPath) {
+		id := extra
+		if !strings.HasPrefix(id, "gemini-") {
+			id = "gemini-" + id
+		}
+		if _, skip := reserved[id]; skip {
+			continue
+		}
+		if _, skip := reserved[extra]; skip {
+			continue
+		}
+		items = append(items, map[string]any{
+			"id":             id,
+			"object":         "model",
+			"created":        createdTS,
+			"owned_by":       "gemini-worker-mcp",
+			"x_capabilities": chatCaps,
+		})
+	}
+	return items
+}
+
+// ResolveModel resolves an OpenAI or alias model name to ModelSpec.
+func ResolveModel(raw, dataDir, configPath string) (ModelSpec, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		trimmed = "gemini-thinking"
+	}
+	lower := strings.ToLower(trimmed)
+
+	extrasList := ConfiguredExtraModels(dataDir, configPath)
+	extras := make(map[string]struct{}, len(extrasList))
+	for _, e := range extrasList {
+		extras[e] = struct{}{}
+	}
+
+	switch lower {
+	case "gemini-image", "image":
+		return ModelSpec{
+			OpenAIID:      "gemini-image",
+			InternalModel: "neon",
+			TierKey:       "image",
+			IsMedia:       true,
+			MediaKind:     "image",
+		}, true
+	case "gemini-video", "video":
+		return ModelSpec{
+			OpenAIID:      "gemini-video",
+			InternalModel: "neon",
+			TierKey:       "video",
+			IsMedia:       true,
+			MediaKind:     "video",
+		}, true
+	case "gemini-thinking", "thinking", "neon", "gemini-neon", "argon", "gemini-argon", "4 neon", "4 argon":
+		internal := "neon"
+		if _, ok := extras["thinking"]; ok {
+			internal = "thinking"
+		}
+		return ModelSpec{OpenAIID: "gemini-thinking", InternalModel: internal, TierKey: "thinking"}, true
+	case "gemini-pro", "pro", "carbon", "gemini-carbon", "4 carbon":
+		internal := "carbon"
+		if _, ok := extras["pro"]; ok {
+			internal = "pro"
+		}
+		return ModelSpec{OpenAIID: "gemini-pro", InternalModel: internal, TierKey: "pro"}, true
+	case "gemini-fast", "fast", "hydrogen", "gemini-hydrogen", "helium", "gemini-helium", "4 hydrogen", "4 helium":
+		internal := "hydrogen"
+		if _, ok := extras["fast"]; ok {
+			internal = "fast"
+		}
+		return ModelSpec{OpenAIID: "gemini-fast", InternalModel: internal, TierKey: "fast"}, true
+	case "gemini-auto", "auto", "flash-lite", "flash_lite", "gemini-flash-lite", "helium-low":
+		return ModelSpec{OpenAIID: "gemini-auto", InternalModel: "auto", TierKey: "auto"}, true
+	default:
+		slug := NormalizeModelSlug(lower)
+		if _, ok := extras[slug]; ok {
+			openAIID := slug
+			if !strings.HasPrefix(openAIID, "gemini-") {
+				openAIID = "gemini-" + slug
+			}
+			return ModelSpec{OpenAIID: openAIID, InternalModel: slug, TierKey: slug}, true
+		}
+		return ModelSpec{}, false
+	}
+}
+
+// ClassifyActualModel determines the reported OpenAI model name and silent-downgrade status.
+func ClassifyActualModel(requestedOpenAI, internalRequested string, actualRaw *string) (actualOpenAI string, downgraded bool) {
+	reqLower := strings.ToLower(strings.TrimSpace(requestedOpenAI))
+	reqTier := canonicalTier(reqLower)
+	if reqTier == "" {
+		reqTier = canonicalTier(internalRequested)
+	}
+	if reqTier == "" {
+		reqTier = reqLower
+	}
+
+	if actualRaw == nil {
+		return requestedOpenAI, false
+	}
+	rawAct := strings.TrimSpace(*actualRaw)
+	if rawAct == "" || strings.EqualFold(rawAct, "unknown") {
+		return requestedOpenAI, false
+	}
+	if strings.HasPrefix(strings.ToLower(rawAct), "google-flow:") {
+		return rawAct, false
+	}
+
+	actTier := canonicalTier(rawAct)
+	if actTier == "" {
+		actTier = NormalizeModelSlug(rawAct)
+	}
+	actOpenAI := openAINameForTier(actTier, rawAct)
+	if reqTier == "auto" || reqTier == "image" || reqTier == "video" {
+		return actOpenAI, false
+	}
+	if actTier == reqTier {
+		return requestedOpenAI, false
+	}
+	return actOpenAI, true
+}
+
+func canonicalTier(raw string) string {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	if lower == "" {
+		return ""
+	}
+	switch lower {
+	case "gemini-thinking", "thinking", "neon", "gemini-neon", "argon", "gemini-argon":
+		return "thinking"
+	case "gemini-pro", "pro", "carbon", "gemini-carbon":
+		return "pro"
+	case "gemini-fast", "fast", "hydrogen", "gemini-hydrogen", "helium", "gemini-helium":
+		return "fast"
+	case "gemini-auto", "auto", "flash-lite", "flash_lite", "gemini-flash-lite", "helium-low":
+		return "auto"
+	case "gemini-image", "image":
+		return "image"
+	case "gemini-video", "video":
+		return "video"
+	default:
+		slug := NormalizeModelSlug(lower)
+		switch slug {
+		case "neon", "thinking":
+			return "thinking"
+		case "carbon", "pro":
+			return "pro"
+		case "hydrogen", "fast":
+			return "fast"
+		case "auto":
+			return "auto"
+		default:
+			return slug
+		}
+	}
+}
+
+func openAINameForTier(tier, fallbackRaw string) string {
+	switch tier {
+	case "thinking":
+		return "gemini-thinking"
+	case "pro":
+		return "gemini-pro"
+	case "fast":
+		return "gemini-fast"
+	case "auto":
+		return "gemini-auto"
+	default:
+		clean := NormalizeModelSlug(fallbackRaw)
+		if clean == "" {
+			return fallbackRaw
+		}
+		if strings.HasPrefix(clean, "gemini-") {
+			return clean
+		}
+		return "gemini-" + clean
+	}
+}
