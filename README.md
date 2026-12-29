@@ -30,7 +30,7 @@
 > 请帮我在本机配置 Gemini Worker MCP（默认纯本地 stdio、零端口监听）：
 > 1. 检查 `/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker` 是否已安装并执行 `doctor` 与 `health`；如尚未安装且当前在本仓库目录，则按 README 运行 `bash scripts/build.sh --ad-hoc && bash scripts/install-app.sh --ad-hoc`。
 > 2. 运行 `"/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker" install-cli` 与 `sync-skills`，并用 `connect <当前客户端> --write` 安全写入 MCP 配置（自动 0600 备份，可用 `--remove` 回滚）。
-> 3. 如果当前是 Antigravity 或 Claude Code，帮我安装极省主会话配额的轻量转发插件：`"/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker" install-plugin --target all`。
+> 3. 如果当前是 Antigravity、Claude Code、Codex 或 DSH，帮我安装极省主会话配额的轻量转发插件：`"/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker" install-plugin --target <antigravity|claude|codex|dsh|all>`。
 > 4. 若 `health` 提示缺少辅助功能权限或 Gemini 窗口未就绪，明确列出需要我手动操作的步骤。
 > ```
 
@@ -73,7 +73,7 @@
   - **SQLite WAL 持久化队列 + 自动保留清理**：启用 `WAL` 并发模式避免多 MCP 进程写锁冲突；默认保留 **30 天内且最多 1000 条**已结束任务（`done` / `error` / `canceled`），每 6 小时队列空闲时自动清理（进行中与 `unconfirmed` 记录永不自动删除），支持在「设置 → 后台运行」图形界面自定义保留天数/条数或一键立即清理，也支持 `history` / `prune` 命令行审计与压缩；
   - **安全默认项与直通审批策略**：高风险的 `# gemini-worker:run` 本机脚本执行**默认关闭**（需在设置中显式开启，且与「全部自动允许」独立解耦；运行时使用独立进程组并在超时时清理整个子进程树）；Gemini 内嵌授权采用纯用户掌控的二元策略——开启「全部自动允许」时直通放行不做二次内容校验，关闭时不自动点击也不弹二次审核窗、全部交由用户在 Gemini 客户端内处理（部分 macOS Accessibility 自动化与本机标记脚本代码直接借鉴/改编并致敬 MIT 开源项目 [`vorojar/gemini-ax`](https://github.com/vorojar/gemini-ax)）。
   - **SEP-1865 MCP App 实时侧栏面板（`ui://gemini-worker/panel.html`）**：内置零依赖交互式 HTML 面板（适配深浅色主题与中英双语），在 Antigravity 侧边栏直接打开即可查看实时并发队列、5 小时/每周额度进度条、近期任务历史，并支持带二次人工确认的「取消任务」与「解除 UI 阻塞」。
-- **极省主会话配额的 `flash_lite` / `haiku` 转发插件 + Hook 自动复用**：内置标准 Antigravity 插件（[extensions/antigravity/](extensions/antigravity/README.md)，通过 `agy plugin validate --strict`）及 Claude Code 一键安装器（`gemini-worker install-plugin`），通过编译态零依赖 `GeminiWorker relay-hook` 将所有 MCP 派单与等待隔离在 ~2K 上下文的轻量 `flash_lite` / `haiku` Subagent 中并跨轮自动唤醒复用，大幅降低主会话大上下文配额消耗；配合 `/gemini-worker-relay` 与 `/gemini-worker-off` 一键开关。
+- **极省主会话配额的轻量 Subagent 转发插件 + 原生 Hook / Cordis 复用**：支持 **Antigravity**（[extensions/antigravity/](extensions/antigravity/README.md)，通过 `agy plugin validate --strict`）、**Claude Code**、**Codex**（[extensions/codex/](extensions/codex/README.md)，自定义 `agents/gemini-worker-relay.toml` + 非破坏合并 `hooks.json`）与 **DSH**（[extensions/dsh/](extensions/dsh/README.md)，原生 Cordis 插件 `systemPrompt.context` + `/gemini-worker-relay` 命令 + Skills），一键 `gemini-worker install-plugin --target <antigravity|claude|codex|dsh|all>` 将 MCP 派单与零 Token `watch` 隔离在轻量/低推理子代理中，大幅降低主会话大上下文配额消耗；配合 `/gemini-worker-relay` 与 `/gemini-worker-off` 随时开关。
 - **可选 Tailscale 加固远程 HTTP MCP（默认关闭）**：通过 `gemini-worker mcp-http` 提供纯 Swift 零依赖 Streamable HTTP MCP，内置 192-bit 隐藏路径、无状态 HMAC-SHA256 短命子令牌（支持 CIDR 绑定、`readonly` 只读沙盒与 JTI 秒级吊销）、滑动窗口 Fail2Ban、Origin 防 CSRF/DNS Rebinding、会话令牌指纹绑定与空闲自动关停，配合 `tailscale serve`（推荐私有 Tailnet）或 `funnel` 实现 Linux/Windows 远程调用家里 Mac 上的官方 Gemini 客户端。
 - **完备的状态契约与锁边界**：所有任务结果附带结构化 `client_action` 字段（明确区分 `recover_or_inspect_do_not_resend`、`ask_user_before_clear_blocker`、`inspect_workspace_before_retry` 等下一步动作），完整状态机、锁与上限规范见 [docs/CONTRACTS_AND_LIMITS.md](docs/CONTRACTS_AND_LIMITS.md)。
 - **一键诊断与统一日志**：新增 `gemini-worker doctor [--ax]` 输出脱敏环境与 AX 结构诊断报告（方便自助排障与提 Issue），运行日志统一输出至 `os.Logger` 与轮转文件 `~/Library/Logs/Gemini Worker/worker.log`。
@@ -364,8 +364,9 @@ WORKER="/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker"
 "$WORKER" sync-skills [--target DIR]            # 将内置 SKILL.md 同步到本机已存在的 Agent 客户端或自定义目录
 "$WORKER" install-cli                           # 创建 ~/.local/bin/gemini-worker 快捷软链
 "$WORKER" connect <agy|codex|claude|cursor|opencode|dsh> [--write|--remove]  # 打印或安全写入/回滚 MCP 配置
-"$WORKER" install-plugin [--target antigravity|claude|all] [--uninstall]     # 安装/卸载极省配额轻量 Subagent 转发插件
-"$WORKER" relay-state <get|set|off|list> [--session KEY]                     # 查看或调整会话级 Subagent 转发状态
+"$WORKER" install-plugin [--target antigravity|claude|codex|dsh|all] [--uninstall]  # 安装/卸载极省配额轻量 Subagent 转发插件
+"$WORKER" relay-state <get|set|off|list> [--session KEY]                           # 查看或调整会话级 Subagent 转发状态
+"$WORKER" relay-hook [--harness antigravity|claude|codex|dsh]                      # 原生 PreInvocation / UserPromptSubmit / DSH 转发 Hook
 "$WORKER" mcp-http <init|token|revoke|serve|serve-ts|funnel>                 # 可选加固远程 HTTP MCP（默认关闭）
 ```
 

@@ -978,6 +978,224 @@ final class GeminiWorkerTests: XCTestCase {
     XCTAssertFalse(fm.fileExists(atPath: standaloneSkill.path))
   }
 
+  func testCodexAndDSHRelayHookAndPluginLifecycle() throws {
+    let dir = try makeTempDir("codex-dsh-relay")
+    let dataDir = dir.appendingPathComponent("data", isDirectory: true)
+    let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+    let fm = FileManager.default
+    try fm.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+
+    // 1. Codex relay-hook: inactive prompt -> {}; $gemini-worker-relay trigger -> context.
+    let codexInactive = Data(
+      #"{"hook_event_name":"UserPromptSubmit","session_id":"codex-s1","turn_id":"t-1","prompt":"check git status"}"#.utf8
+    )
+    XCTAssertTrue(
+      RelayHook.process(stdinData: codexInactive, dataDir: dataDir, harnessOverride: .codex).isEmpty)
+
+    let codexDollarTrigger = Data(
+      #"{"hook_event_name":"UserPromptSubmit","session_id":"codex-s1","turn_id":"t-1","prompt":"$gemini-worker-relay task"}"#.utf8
+    )
+    let triggerOut = RelayHook.process(stdinData: codexDollarTrigger, dataDir: dataDir)
+    let triggerSpec = triggerOut["hookSpecificOutput"] as? [String: Any]
+    XCTAssertEqual(triggerSpec?["hookEventName"] as? String, "UserPromptSubmit")
+    let triggerCtx = triggerSpec?["additionalContext"] as? String ?? ""
+    XCTAssertTrue(triggerCtx.contains("harness=codex"))
+    XCTAssertTrue(triggerCtx.contains("host_session_key='codex-s1'"))
+
+    // Enable Codex relay (first turn: no subagent_id yet -> spawn_agent with fork_turns='none').
+    _ = try RelayStore.update(
+      sessionKey: "codex-s1", in: dataDir, relayEnabled: true, mode: "task", model: "carbon")
+    let codexFirstOut = RelayHook.process(stdinData: codexInactive, dataDir: dataDir)
+    let codexFirstCtx =
+      (codexFirstOut["hookSpecificOutput"] as? [String: Any])?["additionalContext"] as? String ?? ""
+    XCTAssertTrue(codexFirstCtx.contains("spawn_agent(agent_type='gemini-worker-relay', fork_turns='none'"))
+    XCTAssertTrue(codexFirstCtx.contains("recover_answer"))
+
+    // Subsequent turn with bound subagent_id -> followup_task (never send_message alone).
+    _ = try RelayStore.update(
+      sessionKey: "codex-s1",
+      in: dataDir,
+      subagentID: "/root/gemini-worker-relay",
+      lastJobID: "job-c1")
+    let codexReuseOut = RelayHook.process(
+      stdinData: codexInactive, dataDir: dataDir, harnessOverride: .codex)
+    let codexReuseCtx =
+      (codexReuseOut["hookSpecificOutput"] as? [String: Any])?["additionalContext"] as? String ?? ""
+    XCTAssertTrue(codexReuseCtx.contains("followup_task(target='/root/gemini-worker-relay'"))
+    XCTAssertTrue(codexReuseCtx.contains("last_job_id=job-c1"))
+
+    // Subagent recursion guard for Codex (agent_type / parent_thread_id / is_subagent).
+    let codexSubByRole = Data(
+      #"{"hook_event_name":"UserPromptSubmit","session_id":"codex-s1","agent_type":"gemini-worker-relay","prompt":"run watch"}"#.utf8
+    )
+    XCTAssertTrue(
+      RelayHook.process(stdinData: codexSubByRole, dataDir: dataDir, harnessOverride: .codex).isEmpty)
+    let codexSubByParent = Data(
+      #"{"hook_event_name":"UserPromptSubmit","session_id":"codex-s1","parent_thread_id":"root-1","prompt":"run watch"}"#.utf8
+    )
+    XCTAssertTrue(
+      RelayHook.process(stdinData: codexSubByParent, dataDir: dataDir, harnessOverride: .codex).isEmpty)
+
+    // 2. DSH relay-hook: active root emits DSH subagent/send_message guidance; delegation_depth > 0 returns {}.
+    _ = try RelayStore.update(
+      sessionKey: "dsh-s1",
+      in: dataDir,
+      relayEnabled: true,
+      mode: "chat",
+      model: "hydrogen",
+      subagentID: "gemini-worker-relay",
+      lastJobID: "job-d1")
+    let dshActive = Data(
+      #"{"dsh_session_id":"dsh-s1","prompt":"summarize architecture","delegation_depth":0}"#.utf8)
+    let dshOut = RelayHook.process(stdinData: dshActive, dataDir: dataDir)
+    XCTAssertEqual(dshOut["harness"] as? String, "dsh")
+    XCTAssertEqual(dshOut["relay_enabled"] as? Bool, true)
+    let dshCtx = dshOut["additionalContext"] as? String ?? ""
+    XCTAssertTrue(dshCtx.contains("send_message(agent='gemini-worker-relay'"))
+    XCTAssertTrue(dshCtx.contains("last_job_id=job-d1"))
+
+    let dshSub = Data(
+      #"{"dsh_session_id":"dsh-s1","prompt":"subagent step","delegation_depth":1}"#.utf8)
+    XCTAssertTrue(RelayHook.process(stdinData: dshSub, dataDir: dataDir).isEmpty)
+
+    // 3. Codex install-plugin: non-destructive merge into existing hooks.json, idempotency, and clean uninstall.
+    let codexDir = fakeHome.appendingPathComponent(".codex", isDirectory: true)
+    try fm.createDirectory(at: codexDir, withIntermediateDirectories: true)
+    let codexHooksURL = codexDir.appendingPathComponent("hooks.json")
+    let existingHooks: [String: Any] = [
+      "hooks": [
+        "SessionStart": [
+          ["hooks": [["type": "command", "command": "/usr/bin/true", "timeout": 10]]]
+        ],
+        "UserPromptSubmit": [
+          [
+            "hooks": [
+              [
+                "type": "command",
+                "command": "/bin/sh /example/existing-hook.sh",
+                "timeout": 10,
+                "statusMessage": "Existing user hook",
+              ]
+            ]
+          ]
+        ],
+      ]
+    ]
+    let existingHooksData = try JSONSerialization.data(
+      withJSONObject: existingHooks, options: [.prettyPrinted, .sortedKeys])
+    try existingHooksData.write(to: codexHooksURL)
+
+    let codexInstalled = try ClientIntegration.installPlugin(
+      target: "codex", uninstall: false, homeDir: fakeHome, executablePath: "/tmp/TestGeminiWorker")
+    XCTAssertEqual((codexInstalled["codex"] as? [String: Any])?["installed"] as? Bool, true)
+    let codexAgentPath = codexDir.appendingPathComponent("agents/gemini-worker-relay.toml").path
+    let codexRelaySkillPath = codexDir.appendingPathComponent("skills/gemini-worker-relay/SKILL.md").path
+    let codexOffSkillPath = codexDir.appendingPathComponent("skills/gemini-worker-off/SKILL.md").path
+    XCTAssertTrue(fm.fileExists(atPath: codexAgentPath))
+    XCTAssertTrue(fm.fileExists(atPath: codexRelaySkillPath))
+    XCTAssertTrue(fm.fileExists(atPath: codexOffSkillPath))
+    XCTAssertTrue(try String(contentsOfFile: codexAgentPath, encoding: .utf8).contains("/tmp/TestGeminiWorker"))
+
+    // Repeat install must be idempotent (no duplicate hook entries).
+    _ = try ClientIntegration.installPlugin(
+      target: "codex", uninstall: false, homeDir: fakeHome, executablePath: "/tmp/TestGeminiWorker")
+    let mergedHooksObj =
+      try JSONSerialization.jsonObject(with: Data(contentsOf: codexHooksURL)) as? [String: Any]
+    let mergedHooks = mergedHooksObj?["hooks"] as? [String: Any]
+    let upsGroups = mergedHooks?["UserPromptSubmit"] as? [[String: Any]] ?? []
+    XCTAssertEqual(upsGroups.count, 2, "Expected 1 preserved user hook + 1 relay hook")
+    XCTAssertNotNil(mergedHooks?["SessionStart"])
+    let upsCommands = upsGroups.compactMap { ($0["hooks"] as? [[String: Any]])?.first?["command"] as? String }
+    XCTAssertTrue(upsCommands.contains("/bin/sh /example/existing-hook.sh"))
+    XCTAssertTrue(upsCommands.contains("\"/tmp/TestGeminiWorker\" relay-hook --harness codex"))
+
+    // Uninstall removes only Gemini Worker's files & hook while preserving existing hooks.
+    let codexUninstalled = try ClientIntegration.installPlugin(
+      target: "codex", uninstall: true, homeDir: fakeHome, executablePath: "/tmp/TestGeminiWorker")
+    XCTAssertEqual((codexUninstalled["codex"] as? [String: Any])?["uninstalled"] as? Bool, true)
+    XCTAssertFalse(fm.fileExists(atPath: codexAgentPath))
+    XCTAssertFalse(fm.fileExists(atPath: codexRelaySkillPath))
+    XCTAssertFalse(fm.fileExists(atPath: codexOffSkillPath))
+    let postUninstallObj =
+      try JSONSerialization.jsonObject(with: Data(contentsOf: codexHooksURL)) as? [String: Any]
+    let postUpsGroups =
+      ((postUninstallObj?["hooks"] as? [String: Any])?["UserPromptSubmit"] as? [[String: Any]]) ?? []
+    XCTAssertEqual(postUpsGroups.count, 1)
+    XCTAssertEqual(
+      (postUpsGroups.first?["hooks"] as? [[String: Any]])?.first?["command"] as? String,
+      "/bin/sh /example/existing-hook.sh")
+
+    // 4. DSH install-plugin: non-destructive merge into cordis.patch.yml, idempotency, [] handling, and clean uninstall.
+    let dshDir = fakeHome.appendingPathComponent(".dsh", isDirectory: true)
+    try fm.createDirectory(at: dshDir, withIntermediateDirectories: true)
+    let dshPatchURL = dshDir.appendingPathComponent("cordis.patch.yml")
+    let existingPatch = """
+      - insert:
+        - id: existing-user-plugin
+          name: ./local-plugins/existing/index.mjs
+      """
+    try Data((existingPatch + "\n").utf8).write(to: dshPatchURL)
+
+    let dshInstalled = try ClientIntegration.installPlugin(
+      target: "dsh", uninstall: false, homeDir: fakeHome, executablePath: "/tmp/TestGeminiWorker")
+    XCTAssertEqual((dshInstalled["dsh"] as? [String: Any])?["installed"] as? Bool, true)
+    let dshPluginIndex = dshDir.appendingPathComponent("local-plugins/gemini-worker-relay/index.mjs").path
+    let dshPluginCore = dshDir.appendingPathComponent("local-plugins/gemini-worker-relay/relay-core.mjs").path
+    let dshRelaySkill = dshDir.appendingPathComponent("skills/gemini-worker-relay/SKILL.md").path
+    let dshOffSkill = dshDir.appendingPathComponent("skills/gemini-worker-off/SKILL.md").path
+    XCTAssertTrue(fm.fileExists(atPath: dshPluginIndex))
+    XCTAssertTrue(fm.fileExists(atPath: dshPluginCore))
+    XCTAssertTrue(fm.fileExists(atPath: dshRelaySkill))
+    XCTAssertTrue(fm.fileExists(atPath: dshOffSkill))
+
+    // Repeat install must be idempotent (single marker block).
+    _ = try ClientIntegration.installPlugin(
+      target: "dsh", uninstall: false, homeDir: fakeHome, executablePath: "/tmp/TestGeminiWorker")
+    let mergedPatch = try String(contentsOf: dshPatchURL, encoding: .utf8)
+    XCTAssertTrue(mergedPatch.contains("existing-user-plugin"))
+    XCTAssertTrue(mergedPatch.contains("id: gemini-worker-relay"))
+    XCTAssertTrue(mergedPatch.contains("./local-plugins/gemini-worker-relay/index.mjs"))
+    XCTAssertEqual(
+      mergedPatch.components(separatedBy: ClientIntegration.dshRelayStartMarker).count - 1, 1)
+
+    // Clean uninstall preserves existing-user-plugin and removes only our files & marker block.
+    let dshUninstalled = try ClientIntegration.installPlugin(
+      target: "dsh", uninstall: true, homeDir: fakeHome, executablePath: "/tmp/TestGeminiWorker")
+    XCTAssertEqual((dshUninstalled["dsh"] as? [String: Any])?["uninstalled"] as? Bool, true)
+    XCTAssertFalse(fm.fileExists(atPath: dshPluginIndex))
+    XCTAssertFalse(fm.fileExists(atPath: dshRelaySkill))
+    XCTAssertFalse(fm.fileExists(atPath: dshOffSkill))
+    let restoredPatch = try String(contentsOf: dshPatchURL, encoding: .utf8)
+    XCTAssertTrue(restoredPatch.contains("existing-user-plugin"))
+    XCTAssertFalse(restoredPatch.contains("gemini-worker-relay"))
+
+    // Empty array `[]` cordis.patch.yml is replaced cleanly rather than producing invalid YAML.
+    try Data("[]\n".utf8).write(to: dshPatchURL)
+    _ = try ClientIntegration.installPlugin(
+      target: "dsh", uninstall: false, homeDir: fakeHome, executablePath: "/tmp/TestGeminiWorker")
+    let fromEmptyArray = try String(contentsOf: dshPatchURL, encoding: .utf8)
+    XCTAssertFalse(fromEmptyArray.hasPrefix("[]"))
+    XCTAssertTrue(fromEmptyArray.contains("- insert:"))
+    _ = try ClientIntegration.installPlugin(
+      target: "dsh", uninstall: true, homeDir: fakeHome, executablePath: "/tmp/TestGeminiWorker")
+
+    // 5. --target all installs & uninstalls all 4 targets cleanly.
+    let allHome = dir.appendingPathComponent("home-all", isDirectory: true)
+    try fm.createDirectory(at: allHome, withIntermediateDirectories: true)
+    let allIn = try ClientIntegration.installPlugin(
+      target: "all", uninstall: false, homeDir: allHome, executablePath: "/tmp/TestGeminiWorker")
+    XCTAssertEqual((allIn["antigravity"] as? [String: Any])?["installed"] as? Bool, true)
+    XCTAssertEqual((allIn["claude"] as? [String: Any])?["installed"] as? Bool, true)
+    XCTAssertEqual((allIn["codex"] as? [String: Any])?["installed"] as? Bool, true)
+    XCTAssertEqual((allIn["dsh"] as? [String: Any])?["installed"] as? Bool, true)
+    let allOut = try ClientIntegration.installPlugin(
+      target: "all", uninstall: true, homeDir: allHome, executablePath: "/tmp/TestGeminiWorker")
+    XCTAssertEqual((allOut["antigravity"] as? [String: Any])?["uninstalled"] as? Bool, true)
+    XCTAssertEqual((allOut["claude"] as? [String: Any])?["uninstalled"] as? Bool, true)
+    XCTAssertEqual((allOut["codex"] as? [String: Any])?["uninstalled"] as? Bool, true)
+    XCTAssertEqual((allOut["dsh"] as? [String: Any])?["uninstalled"] as? Bool, true)
+  }
+
   // MARK: - Opt-In Hardened Remote HTTP MCP Server
 
   private func sendRawHTTP(port: UInt16, request: String) throws -> (status: Int, headers: [String: String], body: String) {

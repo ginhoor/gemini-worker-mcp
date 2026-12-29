@@ -93,6 +93,15 @@ if [[ -d "extensions/antigravity" ]]; then
     fi
     chmod 0755 "$app/Contents/Resources/extensions/antigravity/scripts/relay-hook.sh"
 fi
+if [[ -d "extensions/codex" ]]; then
+    mkdir -p "$app/Contents/Resources/extensions"
+    cp -R "extensions/codex" "$app/Contents/Resources/extensions/codex"
+fi
+if [[ -d "extensions/dsh" ]]; then
+    mkdir -p "$app/Contents/Resources/extensions"
+    cp -R "extensions/dsh" "$app/Contents/Resources/extensions/dsh"
+    rm -f "$app/Contents/Resources/extensions/dsh/local-plugins/gemini-worker-relay/test_dsh_relay.mjs"
+fi
 
 # Apple's /usr/bin/python3 xcrun shim can inject a CommandLineTools SDKROOT into child processes
 # even when xcode-select points to Xcode.app, breaking SwiftUI macro plugin resolution.
