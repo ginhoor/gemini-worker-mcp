@@ -429,9 +429,10 @@ enum ShellMCPPolicy {
       )
     }
 
-    // Walk component-by-component from "/" using openat + O_NOFOLLOW so neither root ancestors
-    // nor relative descendants can be swapped with symlinks after authorization.
-    var curFD = Darwin.open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    // Walk component-by-component from "/" using openat + O_SEARCH | O_NOFOLLOW so neither root
+    // ancestors nor relative descendants can be swapped with symlinks, while still permitting
+    // traverse-only (0111/0711) ancestor directories and Seatbelt-sandboxed MCP hosts.
+    var curFD = Darwin.open("/", Darwin.O_SEARCH | O_DIRECTORY | O_CLOEXEC)
     guard curFD >= 0 else {
       throw Problem("[INVALID_CWD] Unable to open filesystem root for verification.")
     }
@@ -442,7 +443,7 @@ enum ShellMCPPolicy {
         Darwin.close(curFD)
         throw Problem("[PATH_OUTSIDE_ALLOWED_ROOTS] Invalid path component.")
       }
-      let nextFD = Darwin.openat(curFD, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+      let nextFD = Darwin.openat(curFD, comp, Darwin.O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
       Darwin.close(curFD)
       guard nextFD >= 0 else {
         let err = errno
@@ -564,14 +565,17 @@ enum ShellMCPPolicy {
     let pipedIntoNext: Bool
   }
 
+  private enum SubshellFrame {
+    case paren(outerInDoubleQuote: Bool)
+    case backtick(outerInDoubleQuote: Bool)
+  }
+
   /// Strictly O(n) linear shell-segment tokenizer: splits on command separators (`\n`, `\r`, `;`,
-  /// `|`, `&`, `(`, `)`, `{`, `}`, `` ` ``, `$(`), handles simple quotes/backslashes/line-continuations,
-  /// and strips leading redirections so prefix-based policy checks cannot trigger regex backtracking.
+  /// `|`, `&`, `(`, `)`, `{`, `}`, `` ` ``, `$(`), preserves single-quote literal backslash semantics,
+  /// handles line continuations outside single quotes, tracks quoted command-substitution state,
+  /// and keeps fd-duplication redirections (`2>&1`, `>&2`, `<&0`, `2>&-`) intact as single tokens.
   private static func tokenizeCommandSegments(_ command: String) -> [CommandSegment] {
-    let cleaned = command
-      .replacingOccurrences(of: "\\\r\n", with: "")
-      .replacingOccurrences(of: "\\\n", with: "")
-    let chars = Array(cleaned.unicodeScalars)
+    let chars = Array(command.unicodeScalars)
     let count = chars.count
 
     var segments: [CommandSegment] = []
@@ -580,6 +584,7 @@ enum ShellMCPPolicy {
     var hasWord = false
     var inSingleQuote = false
     var inDoubleQuote = false
+    var subshellStack: [SubshellFrame] = []
     var i = 0
 
     func flushWord() {
@@ -600,16 +605,7 @@ enum ShellMCPPolicy {
 
     while i < count {
       let c = chars[i]
-      if c == "\\" {
-        if i + 1 < count {
-          currentWord.append(chars[i + 1])
-          hasWord = true
-          i += 2
-          continue
-        }
-        i += 1
-        continue
-      }
+      // Inside single quotes, ONLY `'` ends the quote; backslashes and newlines are strictly literal.
       if inSingleQuote {
         if c == "'" {
           inSingleQuote = false
@@ -620,20 +616,46 @@ enum ShellMCPPolicy {
         i += 1
         continue
       }
+
+      // Outside single quotes, backslash handles line continuation (`\<LF>`, `\<CR><LF>`) or escapes next scalar.
+      if c == "\\" {
+        if i + 1 < count {
+          if chars[i + 1] == "\n" {
+            i += 2
+            continue
+          }
+          if chars[i + 1] == "\r" && i + 2 < count && chars[i + 2] == "\n" {
+            i += 3
+            continue
+          }
+          currentWord.append(chars[i + 1])
+          hasWord = true
+          i += 2
+          continue
+        }
+        i += 1
+        continue
+      }
+
       if inDoubleQuote {
         if c == "\"" {
           inDoubleQuote = false
+          i += 1
         } else if c == "`" {
           flushSegment(piped: false)
+          subshellStack.append(.backtick(outerInDoubleQuote: true))
+          inDoubleQuote = false
+          i += 1
         } else if c == "$" && i + 1 < count && chars[i + 1] == "(" {
           flushSegment(piped: false)
+          subshellStack.append(.paren(outerInDoubleQuote: true))
+          inDoubleQuote = false
           i += 2
-          continue
         } else {
           currentWord.append(c)
           hasWord = true
+          i += 1
         }
-        i += 1
         continue
       }
 
@@ -654,14 +676,41 @@ enum ShellMCPPolicy {
         i += 1
         continue
       }
-      if c == "\n" || c == "\r" || c == ";" || c == "(" || c == ")" || c == "{" || c == "}" || c == "`" {
+      if c == "`" {
         flushSegment(piped: false)
+        if case .backtick(let outerDQ) = subshellStack.last {
+          _ = subshellStack.popLast()
+          inDoubleQuote = outerDQ
+        } else {
+          subshellStack.append(.backtick(outerInDoubleQuote: false))
+        }
         i += 1
         continue
       }
       if c == "$" && i + 1 < count && chars[i + 1] == "(" {
         flushSegment(piped: false)
+        subshellStack.append(.paren(outerInDoubleQuote: false))
         i += 2
+        continue
+      }
+      if c == "(" {
+        flushSegment(piped: false)
+        subshellStack.append(.paren(outerInDoubleQuote: false))
+        i += 1
+        continue
+      }
+      if c == ")" {
+        flushSegment(piped: false)
+        if case .paren(let outerDQ) = subshellStack.last {
+          _ = subshellStack.popLast()
+          inDoubleQuote = outerDQ
+        }
+        i += 1
+        continue
+      }
+      if c == "\n" || c == "\r" || c == ";" || c == "{" || c == "}" {
+        flushSegment(piped: false)
+        i += 1
         continue
       }
       if c == "|" {
@@ -693,7 +742,7 @@ enum ShellMCPPolicy {
         i += 1
         continue
       }
-      // Treat unquoted redirection operators (`>`, `>>`, `<`, `2>`, `2>&1`) as separate tokens.
+      // Treat unquoted redirection operators (`>`, `>>`, `<`, `2>`, `2>&1`, `2>&-`, `<&0`) as single tokens.
       if c == ">" || c == "<" {
         let existing = String(currentWord)
         let isFDPrefix = hasWord && !existing.isEmpty && existing.utf8.allSatisfy({ (48...57).contains($0) })
@@ -707,8 +756,13 @@ enum ShellMCPPolicy {
           currentWord.append(chars[i])
           i += 1
         }
-        // Check if target is glued to the redirect (e.g. `>/dev/null`); flush separately so
-        // `stripLeadingPrefixes` skips the redirect operator + target cleanly.
+        // When operator ends with `&` (e.g. `2>&`, `>&`, `<&`), consume trailing fd digits or `-`.
+        if let last = currentWord.last, last == "&" {
+          while i < count && ((chars[i].value >= 48 && chars[i].value <= 57) || chars[i] == "-") {
+            currentWord.append(chars[i])
+            i += 1
+          }
+        }
         if i < count && chars[i] != " " && chars[i] != "\t" && chars[i] != "\n" && chars[i] != "\r" {
           flushWord()
         }
@@ -744,7 +798,11 @@ enum ShellMCPPolicy {
   }
 
   private static func baseCommandName(_ raw: String) -> String {
-    let lower = raw.lowercased()
+    var lower = raw.lowercased()
+    // Handle zsh `=cmd` path expansion (e.g. `=sudo` -> `sudo`).
+    while lower.count > 1 && lower.hasPrefix("=") {
+      lower.removeFirst()
+    }
     if let slash = lower.lastIndex(of: "/") {
       return String(lower[lower.index(after: slash)...])
     }
@@ -761,10 +819,10 @@ enum ShellMCPPolicy {
 
       if isRedirectionToken(w) {
         idx += 1
-        // Only skip a separate target token if this redirection doesn't carry an embedded fd (`>&1`).
-        if !w.contains("&") && idx < words.count {
-          idx += 1
-        } else if w == "&>" && idx < words.count {
+        // Self-contained fd duplications (`2>&1`, `>&2`, `<&0`, `2>&-`) already include their target;
+        // other redirections (`>`, `>>`, `<`, `2>`, `&>`, or dangling `>&`) consume the following filename token.
+        let isSelfContainedDup = w.contains("&") && w != "&>" && !w.hasSuffix("&")
+        if !isSelfContainedDup && idx < words.count {
           idx += 1
         }
         continue

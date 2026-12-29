@@ -441,10 +441,10 @@ final class ShellMCPExecutor {
         overridesJSON: envJSON
       )
 
-      // Launch with `-f` (NO_RCS) so user startup files (.zshenv/.zprofile) are never sourced.
+      // Launch with `-f -o NO_EQUALS` so startup files are skipped and `=cmd` expansion is disabled.
       let procResult = ProcessGroupLauncher.runSync(
         executable: "/bin/zsh",
-        arguments: ["-f", "-c", command],
+        arguments: ["-f", "-o", "NO_EQUALS", "-c", command],
         cwd: resolvedCwd,
         cwdFD: cwdFD,
         environment: env,

@@ -681,62 +681,165 @@ enum ShellMCPFileTools {
     pattern: #"-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"#
   )
 
-  /// Computes 1-based line ranges covered by multiline PEM private key blocks in `resolvedFull`.
-  private static func pemLineRanges(
+  enum PEMCacheEntry {
+    case ranges([ClosedRange<Int>])
+    case unreadable
+  }
+
+  /// Stream-scans `resolvedFull` in 64 KiB chunks (O(1) memory, up to `maxReadableFileBytes` = 20 MiB)
+  /// to compute 1-based line ranges covered by multiline PEM private key blocks.
+  /// Returns `nil` and caches `.unreadable` on any open/type/size/read error so callers fail closed.
+  static func pemLineRanges(
     for resolvedFull: String,
     allowedRoots: [String],
-    cache: inout [String: [ClosedRange<Int>]]
-  ) -> [ClosedRange<Int>] {
+    cache: inout [String: PEMCacheEntry]
+  ) -> [ClosedRange<Int>]? {
     if let cached = cache[resolvedFull] {
-      return cached
-    }
-    var ranges: [ClosedRange<Int>] = []
-    if let (parentFD, leafName, _) = try? ShellMCPPolicy.openVerifiedParentFDForFile(
-      resolvedFull, allowedRoots: allowedRoots)
-    {
-      let readTuple = try? openAndReadRegularFile(
-        parentFD: parentFD, leafName: leafName, maxBytes: maxFallbackFileBytes)
-      Darwin.close(parentFD)
-      if let (fileData, _, _, _) = readTuple {
-        let text = String(decoding: fileData, as: UTF8.self)
-        if text.contains("PRIVATE KEY-----") {
-          let fileLines = text.split(separator: "\n", omittingEmptySubsequences: false)
-          var blockStart: Int? = nil
-          for (idx, sub) in fileLines.enumerated() {
-            let lineNum = idx + 1
-            let s = String(sub)
-            let range = NSRange(s.startIndex..<s.endIndex, in: s)
-            if blockStart == nil {
-              if pemBeginRegex.firstMatch(in: s, options: [], range: range) != nil {
-                blockStart = lineNum
-                if pemEndRegex.firstMatch(in: s, options: [], range: range) != nil {
-                  ranges.append(lineNum...lineNum)
-                  blockStart = nil
-                }
-              }
-            } else if pemEndRegex.firstMatch(in: s, options: [], range: range) != nil {
-              ranges.append(blockStart!...lineNum)
-              blockStart = nil
-            }
-          }
-          if let openStart = blockStart {
-            ranges.append(openStart...max(openStart, fileLines.count))
-          }
-        }
+      switch cached {
+      case .ranges(let r): return r
+      case .unreadable: return nil
       }
     }
-    cache[resolvedFull] = ranges
+
+    guard
+      let (parentFD, leafName, _) = try? ShellMCPPolicy.openVerifiedParentFDForFile(
+        resolvedFull, allowedRoots: allowedRoots)
+    else {
+      cache[resolvedFull] = .unreadable
+      return nil
+    }
+    defer { Darwin.close(parentFD) }
+
+    let fd = Darwin.openat(parentFD, leafName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    guard fd >= 0 else {
+      cache[resolvedFull] = .unreadable
+      return nil
+    }
+    defer { Darwin.close(fd) }
+
+    var st = stat()
+    guard Darwin.fstat(fd, &st) == 0,
+      (st.st_mode & S_IFMT) == S_IFREG,
+      st.st_size >= 0,
+      Int64(st.st_size) <= Int64(maxReadableFileBytes)
+    else {
+      cache[resolvedFull] = .unreadable
+      return nil
+    }
+
+    var ranges: [ClosedRange<Int>] = []
+    var blockStart: Int? = nil
+    var lineNum = 1
+    var totalRead = 0
+    var lineHasBegin = false
+    var lineHasEnd = false
+    var carry = [UInt8]()
+    carry.reserveCapacity(256)
+    var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+    let markerCap = 128
+
+    func inspectChunkForPEMMarker(_ bytes: ArraySlice<UInt8>) {
+      if bytes.isEmpty { return }
+      let s = String(decoding: bytes, as: UTF8.self)
+      guard s.contains("PRIVATE KEY-----") else { return }
+      let range = NSRange(s.startIndex..<s.endIndex, in: s)
+      if pemBeginRegex.firstMatch(in: s, options: [], range: range) != nil {
+        lineHasBegin = true
+      }
+      if pemEndRegex.firstMatch(in: s, options: [], range: range) != nil {
+        lineHasEnd = true
+      }
+    }
+
+    func finishLine() {
+      if !carry.isEmpty {
+        inspectChunkForPEMMarker(carry[...])
+        carry.removeAll(keepingCapacity: true)
+      }
+      if blockStart == nil {
+        if lineHasBegin {
+          if lineHasEnd {
+            ranges.append(lineNum...lineNum)
+          } else {
+            blockStart = lineNum
+          }
+        }
+      } else if lineHasEnd {
+        ranges.append(blockStart!...lineNum)
+        blockStart = nil
+      }
+      lineHasBegin = false
+      lineHasEnd = false
+    }
+
+    while true {
+      let n = buffer.withUnsafeMutableBytes { ptr -> Int in
+        guard let base = ptr.baseAddress else { return -1 }
+        return Darwin.read(fd, base, ptr.count)
+      }
+      if n > 0 {
+        totalRead += n
+        if totalRead > maxReadableFileBytes {
+          cache[resolvedFull] = .unreadable
+          return nil
+        }
+        var sliceStart = 0
+        while sliceStart < n {
+          if let nlIdx = buffer[sliceStart..<n].firstIndex(of: 0x0A) {
+            let segment = buffer[sliceStart..<nlIdx]
+            if carry.count + segment.count <= 4096 {
+              carry.append(contentsOf: segment)
+            } else {
+              // Keep bounded rolling overlap so markers spanning arbitrary offsets are never missed.
+              let combined = carry + segment
+              inspectChunkForPEMMarker(combined[...])
+              carry = Array(combined.suffix(markerCap))
+            }
+            finishLine()
+            lineNum += 1
+            sliceStart = nlIdx + 1
+          } else {
+            let segment = buffer[sliceStart..<n]
+            if carry.count + segment.count <= 4096 {
+              carry.append(contentsOf: segment)
+            } else {
+              let combined = carry + segment
+              inspectChunkForPEMMarker(combined[...])
+              carry = Array(combined.suffix(markerCap))
+            }
+            break
+          }
+        }
+      } else if n == 0 {
+        break
+      } else {
+        let err = errno
+        if err == EINTR { continue }
+        cache[resolvedFull] = .unreadable
+        return nil
+      }
+    }
+
+    if !carry.isEmpty || lineHasBegin || lineHasEnd {
+      finishLine()
+    }
+    if let openStart = blockStart {
+      ranges.append(openStart...max(openStart, lineNum))
+    }
+
+    cache[resolvedFull] = .ranges(ranges)
     return ranges
   }
 
   /// Verifies matched path against `allowed_roots`, `lstat` non-symlink, and secret policy,
   /// then redacts both single-line secrets and multiline PEM private-key bodies before truncation.
+  /// Fails closed (suppresses the match) if PEM context cannot be verified safely.
   private static func authorizeAndFormatMatch(
     record: ParsedSearchRecord,
     searchRoot: String,
     canonicalRoots: [String],
     allowedRoots: [String],
-    pemCache: inout [String: [ClosedRange<Int>]]
+    pemCache: inout [String: PEMCacheEntry]
   ) -> String? {
     let cleanedRel =
       record.rawFilename.hasPrefix("./")
@@ -769,7 +872,11 @@ enum ShellMCPFileTools {
       return nil
     }
 
-    let pemRanges = pemLineRanges(for: resolvedFull, allowedRoots: allowedRoots, cache: &pemCache)
+    // Fail closed if PEM line ranges cannot be inspected safely (e.g. >20 MiB or unreadable).
+    guard let pemRanges = pemLineRanges(for: resolvedFull, allowedRoots: allowedRoots, cache: &pemCache)
+    else {
+      return nil
+    }
     let redactedContent: String
     if pemRanges.contains(where: { $0.contains(record.lineNumber) }) {
       redactedContent = "[REDACTED:private_key]"
@@ -825,7 +932,7 @@ enum ShellMCPFileTools {
       var timedOut = false
       var cancelled = false
 
-      var pemCache: [String: [ClosedRange<Int>]] = [:]
+      var pemCache: [String: PEMCacheEntry] = [:]
 
       func collectFromData(_ rawData: Data, gitDualNul: Bool) {
         let records = parseSearchRecords(data: rawData, gitDualNul: gitDualNul)

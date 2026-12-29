@@ -1053,6 +1053,15 @@ final class ShellMCPTests: XCTestCase {
       "2> err.log sudo id",
       "echo ok | xargs echo && ! sudo id",
       "if sudo -n true; then echo hi; fi",
+      // R3 edge cases:
+      "echo \"$(sudo -n true)\"",
+      "echo '\\' ; sudo id",
+      "echo \\\\\nsudo id",
+      "2>&1 sudo -n true",
+      ">&2 sudo id",
+      "<&0 git push",
+      "2>&- sudo id",
+      "=sudo id",
     ]
     for cmd in r2Bypasses {
       XCTAssertThrowsError(
@@ -1190,5 +1199,102 @@ final class ShellMCPTests: XCTestCase {
     XCTAssertEqual(page2["truncated"] as? Bool, false)
     let out2 = try XCTUnwrap(page2["output"] as? String)
     XCTAssertTrue(out2.contains("_TAIL"), "Second intra-line page must reach tail marker")
+  }
+
+  // R3-1: Traverse-only (0111) parent directory succeeds with Darwin.O_SEARCH
+  func testTraverseOnly0111ParentDirectoryWithOSearch() throws {
+    let traverseParent = tmpDir.appendingPathComponent("traverse0111", isDirectory: true)
+    let nestedRoot = traverseParent.appendingPathComponent("root", isDirectory: true)
+    let fm = FileManager.default
+    try fm.createDirectory(at: nestedRoot, withIntermediateDirectories: true)
+    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: nestedRoot.path)
+    try fm.setAttributes([.posixPermissions: 0o111], ofItemAtPath: traverseParent.path)
+    defer {
+      try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: traverseParent.path)
+    }
+
+    let (fd, verifiedPath, _) = try ShellMCPPolicy.openVerifiedDirectoryFD(
+      for: nestedRoot.path, allowedRoots: [nestedRoot.path])
+    Darwin.close(fd)
+    XCTAssertEqual(verifiedPath, ShellMCPPolicy.posixRealpath(nestedRoot.path))
+  }
+
+  // R3-2: Streaming PEM range check works >4 MiB and fails closed (returns nil) on oversized/unreadable files
+  func testStreamingPEMOver4MiBAndFailClosedUnreadable() throws {
+    let cfg = makeEnabledConfig()
+    let bigPEMDir = workspaceDir.appendingPathComponent("bigpem", isDirectory: true)
+    try FileManager.default.createDirectory(at: bigPEMDir, withIntermediateDirectories: true)
+
+    let largeFile = bigPEMDir.appendingPathComponent("huge.log")
+    let pemBody = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwHUGETESTBODY"
+    let paddingLine = String(repeating: "P", count: 100) + "\n"
+    var chunk = Data()
+    for _ in 0..<47_000 { // ~4.7 MiB > 4 MiB old cap
+      chunk.append(contentsOf: paddingLine.utf8)
+    }
+    let pemBlock = [
+      "-----BEGIN RSA PRIVATE KEY-----",
+      pemBody,
+      "-----END RSA PRIVATE KEY-----",
+      "done",
+    ].joined(separator: "\n") + "\n"
+    chunk.append(contentsOf: pemBlock.utf8)
+    try chunk.write(to: largeFile)
+    XCTAssertGreaterThanOrEqual(chunk.count, 4 * 1024 * 1024)
+
+    // Initialize a temporary git repo so external `git_grep` backend (not swift_fallback) runs
+    // on the >4 MiB file and exercises streaming `pemLineRanges` end-to-end.
+    let initRes = ProcessGroupLauncher.runSync(
+      executable: "/usr/bin/git",
+      arguments: ["init", "-q"],
+      cwd: bigPEMDir.path,
+      environment: ["PATH": "/usr/bin:/bin", "HOME": tmpDir.path],
+      timeout: 10,
+      maxCaptureBytes: 4096
+    )
+    XCTAssertEqual(initRes.exitCode, 0)
+    let addRes = ProcessGroupLauncher.runSync(
+      executable: "/usr/bin/git",
+      arguments: ["add", "huge.log"],
+      cwd: bigPEMDir.path,
+      environment: ["PATH": "/usr/bin:/bin", "HOME": tmpDir.path],
+      timeout: 10,
+      maxCaptureBytes: 4096
+    )
+    XCTAssertEqual(addRes.exitCode, 0)
+
+    let searchRes = try ShellMCPFileTools.rgSearch(
+      pattern: "HUGETESTBODY",
+      cwd: bigPEMDir.path,
+      glob: nil,
+      maxMatches: 10,
+      config: cfg,
+      forcedBackend: .gitGrep
+    )
+    XCTAssertEqual(searchRes["backend"] as? String, "git_grep")
+    let searchOut = try XCTUnwrap(searchRes["output"] as? String)
+    XCTAssertFalse(searchOut.contains(pemBody), "PEM body in >4 MiB file must be redacted: \(searchOut)")
+    XCTAssertTrue(searchOut.contains("[REDACTED:private_key]"), searchOut)
+
+    // Unreadable / missing path fails closed (nil)
+    var cache: [String: ShellMCPFileTools.PEMCacheEntry] = [:]
+    let missing = bigPEMDir.appendingPathComponent("missing.log").path
+    XCTAssertNil(
+      ShellMCPFileTools.pemLineRanges(for: missing, allowedRoots: cfg.allowedRoots, cache: &cache)
+    )
+
+    // Sparse file >20 MiB fails closed (nil) without allocating 21 MiB on disk
+    let sparseFile = bigPEMDir.appendingPathComponent("sparse21m.log")
+    let sfd = Darwin.open(sparseFile.path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600)
+    XCTAssertGreaterThanOrEqual(sfd, 0)
+    XCTAssertEqual(Darwin.ftruncate(sfd, Int64(ShellMCPFileTools.maxReadableFileBytes + 1024)), 0)
+    Darwin.close(sfd)
+    XCTAssertNil(
+      ShellMCPFileTools.pemLineRanges(
+        for: ShellMCPPolicy.posixRealpath(sparseFile.path) ?? sparseFile.path,
+        allowedRoots: cfg.allowedRoots,
+        cache: &cache
+      )
+    )
   }
 }
