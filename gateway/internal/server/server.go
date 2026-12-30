@@ -227,6 +227,9 @@ func (s *Server) Start() error {
 	s.gcDone = make(chan struct{})
 	go s.runStagingGC(gcCtx)
 
+	// Recover any interrupted gateway-owned Flow UDS jobs/exports from prior crash or restart.
+	s.RecoverInflightFlowJobs(s.bgCtx)
+
 	go func() {
 		_ = s.httpServer.Serve(ln)
 	}()
@@ -605,13 +608,7 @@ func isLongRunningRoute(r *http.Request) bool {
 		return true
 	}
 	if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/jobs/") && strings.HasSuffix(r.URL.Path, "/export") {
-		q := r.URL.Query()
-		if v, err := strconv.Atoi(q.Get("wait_seconds")); err == nil && v > 0 {
-			return true
-		}
-		if v, err := strconv.Atoi(q.Get("wait")); err == nil && v > 0 {
-			return true
-		}
+		return true
 	}
 	if (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.HasPrefix(r.URL.Path, "/v1/jobs/") {
 		if strings.Contains(r.URL.Path, "/media/") {

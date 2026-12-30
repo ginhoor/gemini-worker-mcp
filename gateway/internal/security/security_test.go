@@ -167,6 +167,32 @@ func TestRedactorAndDirectiveGuard(t *testing.T) {
 	}
 }
 
+func TestRedactorAuthSchemesAndQueryParamParity(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		input  string
+		secret string
+	}{
+		{"auth_basic", "Authorization: Basic dXNlcjpzZWNyZXRwYXNz", "dXNlcjpzZWNyZXRwYXNz"},
+		{"auth_digest", "authorization: Digest username_secret_nonce", "username_secret_nonce"},
+		{"auth_token", "Authorization: Token ghp_supersecretvalue12345", "ghp_supersecretvalue12345"},
+		{"auth_raw", "Authorization: rawsecretval999", "rawsecretval999"},
+		{"query_api_key", "https://example.test/v1?api_key=sk_live_secret123&ok=1", "sk_live_secret123"},
+		{"query_apikey", "https://example.test/v1?apikey=mysecretapikey456", "mysecretapikey456"},
+		{"query_refresh_token", "https://example.test/cb?refresh_token=rt_secret_789&state=ok", "rt_secret_789"},
+		{"query_id_token", "https://example.test/cb?id_token=eyJhbGciOiJSUzI1NiJ9.secret", "eyJhbGciOiJSUzI1NiJ9"},
+		{"query_client_secret", "https://example.test/oauth?client_secret=cs_topsecret_xyz", "cs_topsecret_xyz"},
+	}
+	for _, tc := range cases {
+		got := SanitizeText(tc.input)
+		if strings.Contains(got, tc.secret) {
+			t.Fatalf("%s: failed to redact %q from %q -> %q", tc.name, tc.secret, tc.input, got)
+		}
+	}
+}
+
 func TestAuditLoggerPermissionsControlCharsAndRotation(t *testing.T) {
 	t.Parallel()
 

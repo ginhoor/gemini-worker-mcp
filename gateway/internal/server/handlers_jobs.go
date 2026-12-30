@@ -186,7 +186,8 @@ func (s *Server) serializeSanitizedJob(ctx context.Context, row *queue.JobRow, o
 		} else {
 			out["poll_after_seconds"] = 4
 		}
-		if s.queueStore.HasCancelMarker(row.ID) {
+		flowMeta := queue.ExtractFlowJobMetadata(row.Request)
+		if s.queueStore.HasCancelMarker(row.ID) || (flowMeta != nil && flowMeta.CancelRequested) {
 			out["cancel_requested"] = true
 		}
 	}
@@ -259,19 +260,58 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request, key key
 		return
 	}
 
-	rawPrompt, ok := body["prompt"].(string)
-	if !ok {
-		s.writeAPIError(w, errBadRequest("invalid_parameter", "prompt", "Parameter 'prompt' is required and must be a string."))
-		return
+	var (
+		startFrame  *media.DecodedImage
+		endFrame    *media.DecodedImage
+		decodedRefs []media.DecodedImage
+	)
+	if kind == "generate_video" {
+		startFrame, endFrame, decodedRefs, apiErr = decodeVideoMediaInputs(body)
+		if apiErr != nil {
+			s.writeAPIError(w, apiErr)
+			return
+		}
+	} else {
+		// Optional inline base64 reference images (never local paths or external URLs).
+		refEntries, apiErr := extractInlineImageEntries(body["reference_images"], "reference_images")
+		if apiErr != nil {
+			s.writeAPIError(w, apiErr)
+			return
+		}
+		if len(refEntries) > 0 {
+			var err error
+			decodedRefs, err = media.DecodeInlineImageBatch(refEntries)
+			if err != nil {
+				s.writeAPIError(w, mapInlineImageError(err, "reference_images"))
+				return
+			}
+		}
 	}
-	if apiErr := validatePromptSafety(rawPrompt, "prompt"); apiErr != nil {
-		s.writeAPIError(w, apiErr)
-		return
+
+	var cleanedPrompt string
+	if rawPromptVal, hasPrompt := body["prompt"]; hasPrompt && rawPromptVal != nil {
+		rawPrompt, ok := rawPromptVal.(string)
+		if !ok {
+			s.writeAPIError(w, errBadRequest("invalid_parameter", "prompt", "Parameter 'prompt' must be a string."))
+			return
+		}
+		if apiErr := validatePromptSafety(rawPrompt, "prompt"); apiErr != nil {
+			s.writeAPIError(w, apiErr)
+			return
+		}
+		cleanedPrompt = strings.TrimSpace(strings.ReplaceAll(rawPrompt, "\r\n", "\n"))
 	}
-	cleanedPrompt := strings.TrimSpace(strings.ReplaceAll(rawPrompt, "\r\n", "\n"))
 	if cleanedPrompt == "" {
-		s.writeAPIError(w, errBadRequest("invalid_prompt", "prompt", "Parameter 'prompt' must be non-empty."))
-		return
+		if kind == "generate_video" && startFrame != nil {
+			cleanedPrompt = flow.DefaultAnimatePrompt
+		} else {
+			if _, hasPrompt := body["prompt"]; !hasPrompt || body["prompt"] == nil {
+				s.writeAPIError(w, errBadRequest("invalid_parameter", "prompt", "Parameter 'prompt' is required and must be a string."))
+			} else {
+				s.writeAPIError(w, errBadRequest("invalid_prompt", "prompt", "Parameter 'prompt' must be non-empty."))
+			}
+			return
+		}
 	}
 	if len([]rune(cleanedPrompt)) > queue.MaxPromptChars {
 		s.writeAPIError(w, errBadRequest("context_length_exceeded", "prompt", fmt.Sprintf("Prompt length (%d) exceeds the 24000-character limit.", len([]rune(cleanedPrompt)))))
@@ -306,34 +346,6 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request, key key
 	if parentJobID != "" && kind != "ask" {
 		s.writeAPIError(w, errBadRequest("invalid_parameter", "parent_job_id", "parent_job_id is only supported for kind='ask'."))
 		return
-	}
-
-	var (
-		startFrame  *media.DecodedImage
-		endFrame    *media.DecodedImage
-		decodedRefs []media.DecodedImage
-	)
-	if kind == "generate_video" {
-		startFrame, endFrame, decodedRefs, apiErr = decodeVideoMediaInputs(body)
-		if apiErr != nil {
-			s.writeAPIError(w, apiErr)
-			return
-		}
-	} else {
-		// Optional inline base64 reference images (never local paths or external URLs).
-		refEntries, apiErr := extractInlineImageEntries(body["reference_images"], "reference_images")
-		if apiErr != nil {
-			s.writeAPIError(w, apiErr)
-			return
-		}
-		if len(refEntries) > 0 {
-			var err error
-			decodedRefs, err = media.DecodeInlineImageBatch(refEntries)
-			if err != nil {
-				s.writeAPIError(w, mapInlineImageError(err, "reference_images"))
-				return
-			}
-		}
 	}
 
 	var (
@@ -404,6 +416,11 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request, key key
 			s.writeAPIError(w, apiErr)
 			return
 		}
+		if useFlow && !explicitFlow {
+			if _, ok := flow.ImageAspectRatios[aspectRatio]; !ok {
+				useFlow = false
+			}
+		}
 		reqPayload = buildImageQueueRequest(cleanedPrompt, provider, aspectRatio, timeoutSec)
 		canonicalObj = map[string]any{
 			"endpoint":        "jobs.create",
@@ -454,9 +471,12 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request, key key
 			s.writeAPIError(w, apiErr)
 			return
 		}
-		if startFrame != nil && len(decodedRefs) > 0 && explicitFlow {
-			s.writeAPIError(w, errUnprocessable("invalid_parameter", "reference_images", "Google Flow /animate accepts start_frame and optional end_frame without extra reference_images.", nil))
-			return
+		if startFrame != nil && len(decodedRefs) > 0 {
+			if explicitFlow {
+				s.writeAPIError(w, errUnprocessable("invalid_parameter", "reference_images", "Google Flow /animate accepts start_frame and optional end_frame without extra reference_images.", nil))
+				return
+			}
+			useFlow = false
 		}
 		duration, apiErr := parseVideoDuration(body["duration"], provider, format)
 		if apiErr != nil {
@@ -701,18 +721,26 @@ func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request, jobID s
 		s.writeAPIError(w, errNotFound("job_not_found", "Job not found."))
 		return
 	}
-	if queue.IsBusyState(existing.State) && existing.Conversation != nil && strings.HasPrefix(*existing.Conversation, queue.FlowGatewayConversationPrefix) {
-		if updatedFlow, handled := s.cancelGatewayFlowJob(r.Context(), existing, key.KeyID); handled && updatedFlow != nil {
-			payload, err := s.serializeSanitizedJob(r.Context(), updatedFlow, key.KeyID, true)
-			if err != nil {
-				s.writeAPIError(w, errInternal("Failed to serialize canceled job."))
-				return
-			}
-			s.audit.Log("job_cancel_flow ip=%s key=%s job=%s state=%s", clientIP, key.KeyID, jobID, updatedFlow.State)
-			w.Header().Set("X-Gemini-Job-Id", updatedFlow.ID)
-			s.writeJSON(w, http.StatusOK, payload)
+	// Gateway-managed Flow UDS jobs are NEVER canceled via Swift .cancel files.
+	if existing.Conversation != nil && strings.HasPrefix(*existing.Conversation, queue.FlowGatewayConversationPrefix) {
+		if !queue.IsBusyState(existing.State) {
+			s.writeAPIError(w, errConflict("job_not_cancellable", "", fmt.Sprintf("Job '%s' is already in terminal state '%s' and cannot be canceled.", jobID, existing.State)))
 			return
 		}
+		updatedFlow, apiErr := s.cancelGatewayFlowJob(r.Context(), existing, key.KeyID)
+		if apiErr != nil {
+			s.writeAPIError(w, apiErr)
+			return
+		}
+		payload, err := s.serializeSanitizedJob(r.Context(), updatedFlow, key.KeyID, true)
+		if err != nil {
+			s.writeAPIError(w, errInternal("Failed to serialize canceled job."))
+			return
+		}
+		s.audit.Log("job_cancel_flow ip=%s key=%s job=%s state=%s", clientIP, key.KeyID, jobID, updatedFlow.State)
+		w.Header().Set("X-Gemini-Job-Id", updatedFlow.ID)
+		s.writeJSON(w, http.StatusOK, payload)
+		return
 	}
 
 	updated, signaled, err := s.queueStore.CancelOwnedJob(r.Context(), jobID, key.KeyID)

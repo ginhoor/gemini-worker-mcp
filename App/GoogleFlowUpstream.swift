@@ -844,6 +844,32 @@ enum FlowUDSEnsureResult: Equatable {
   case failed(String)
 }
 
+private final class BoundedPipeAccumulator: @unchecked Sendable {
+  private let lock = NSLock()
+  private var buffer = Data()
+  private let maxBytes: Int
+
+  init(maxBytes: Int = 65536) {
+    self.maxBytes = max(1, maxBytes)
+  }
+
+  func append(_ chunk: Data) {
+    guard !chunk.isEmpty else { return }
+    lock.lock()
+    defer { lock.unlock() }
+    if buffer.count < maxBytes {
+      let remaining = maxBytes - buffer.count
+      buffer.append(chunk.prefix(remaining))
+    }
+  }
+
+  func snapshot() -> Data {
+    lock.lock()
+    defer { lock.unlock() }
+    return buffer
+  }
+}
+
 final class FlowUDSClient {
   let socketPath: String
   let workerHome: String
@@ -1078,6 +1104,33 @@ final class FlowUDSClient {
     proc.standardOutput = stdoutPipe
     proc.standardError = stderrPipe
 
+    let outAcc = BoundedPipeAccumulator(maxBytes: 65536)
+    let errAcc = BoundedPipeAccumulator(maxBytes: 65536)
+    let outFH = stdoutPipe.fileHandleForReading
+    let errFH = stderrPipe.fileHandleForReading
+
+    // Drain stdout/stderr asynchronously before proc.run() so >64 KiB output can never deadlock the pipe.
+    outFH.readabilityHandler = { fh in
+      let chunk = fh.availableData
+      if chunk.isEmpty {
+        fh.readabilityHandler = nil
+        return
+      }
+      outAcc.append(chunk)
+    }
+    errFH.readabilityHandler = { fh in
+      let chunk = fh.availableData
+      if chunk.isEmpty {
+        fh.readabilityHandler = nil
+        return
+      }
+      errAcc.append(chunk)
+    }
+    defer {
+      outFH.readabilityHandler = nil
+      errFH.readabilityHandler = nil
+    }
+
     do {
       try proc.run()
     } catch {
@@ -1097,8 +1150,21 @@ final class FlowUDSClient {
       Thread.sleep(forTimeInterval: 0.03)
     }
 
-    let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-    let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+    proc.waitUntilExit()
+    outFH.readabilityHandler = nil
+    errFH.readabilityHandler = nil
+    while true {
+      let chunk = outFH.availableData
+      if chunk.isEmpty { break }
+      outAcc.append(chunk)
+    }
+    while true {
+      let chunk = errFH.availableData
+      if chunk.isEmpty { break }
+      errAcc.append(chunk)
+    }
+    let outData = outAcc.snapshot()
+    let errData = errAcc.snapshot()
     let outText = String(decoding: outData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     let errText = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -1136,6 +1202,43 @@ final class FlowUDSClient {
 }
 
 enum GoogleFlowUpstream {
+  static func isValidFlowJobID(_ id: String) -> Bool {
+    let bytes = Array(id.utf8)
+    guard !bytes.isEmpty && bytes.count <= 96 else { return false }
+    if id.contains("..") { return false }
+    for b in bytes {
+      let isUpper = b >= 65 && b <= 90
+      let isLower = b >= 97 && b <= 122
+      let isDigit = b >= 48 && b <= 57
+      let isAllowedPunct = b == 46 || b == 95 || b == 58 || b == 45 // . _ : -
+      if !(isUpper || isLower || isDigit || isAllowedPunct) {
+        return false
+      }
+    }
+    return true
+  }
+
+  private static func isPreConnectUDSError(_ message: String) -> Bool {
+    return message.hasPrefix("flow_uds_not_listening")
+      || message.hasPrefix("flow_uds_connect_error")
+      || message.hasPrefix("flow_uds_socket_error")
+      || message == "flow_uds_socket_path_too_long"
+  }
+
+  private static func isSocketDisconnectUDSError(_ message: String) -> Bool {
+    return message.hasPrefix("flow_uds_not_listening")
+      || message.hasPrefix("flow_uds_connect_error")
+  }
+
+  private static func sleepInterruptible(_ seconds: Double, isCancelled: () -> Bool) -> Bool {
+    let until = Date().addingTimeInterval(max(0.0, seconds))
+    while Date() < until {
+      if isCancelled() { return false }
+      Thread.sleep(forTimeInterval: min(0.025, max(0.005, until.timeIntervalSinceNow)))
+    }
+    return !isCancelled()
+  }
+
   /// Execute a single media generation attempt against Google Flow (zero retries to prevent double billing).
   /// Primary transport: resident UDS HTTP IPC v1 (`worker.sock` + on-demand `ensure-worker`, zero cold MCP subprocess).
   /// Graceful legacy fallback: falls back to stdio MCP ONLY when an older pre-UDS `google-flow-mcp` binary is detected.
@@ -1144,7 +1247,8 @@ enum GoogleFlowUpstream {
     jobID: String,
     config: GoogleFlowConfig,
     serverSpec: GoogleFlowServerSpec,
-    isCancelled: () -> Bool
+    isCancelled: () -> Bool,
+    pollTimeoutOverride: Double? = nil
   ) throws -> CollectedReply {
     let udsClient = FlowUDSClient(serverSpec: serverSpec)
     switch udsClient.ensureWorker(isCancelled: isCancelled) {
@@ -1154,7 +1258,8 @@ enum GoogleFlowUpstream {
         request: request,
         jobID: jobID,
         config: config,
-        isCancelled: isCancelled
+        isCancelled: isCancelled,
+        pollTimeoutOverride: pollTimeoutOverride
       )
     case .unsupportedLegacy:
       if request.flowStartFrame != nil {
@@ -1195,7 +1300,8 @@ enum GoogleFlowUpstream {
     request: Request,
     jobID: String,
     config: GoogleFlowConfig,
-    isCancelled: () -> Bool
+    isCancelled: () -> Bool,
+    pollTimeoutOverride: Double? = nil
   ) throws -> CollectedReply {
     let plan: GoogleFlowUDSPlan
     switch GoogleFlowRouter.buildUDSPlan(request: request, jobID: jobID, config: config) {
@@ -1218,30 +1324,50 @@ enum GoogleFlowUpstream {
       throw Problem(blockReason)
     }
 
-    // Enqueue job over UDS.
-    let submitResp = try client.request(
-      method: "POST",
-      path: plan.endpoint,
-      body: plan.body,
-      timeoutSeconds: 15.0,
-      isCancelled: isCancelled
-    )
+    // Enqueue job over UDS. Pre-connect dial errors are safe for provider=auto fallback;
+    // post-connect write/read/timeout/malformed errors are marked flow_unconfirmed so
+    // DesktopQueue never double-executes on Gemini App after Flow may have accepted the job.
+    let submitResp: FlowUDSHTTPResponse
+    do {
+      submitResp = try client.request(
+        method: "POST",
+        path: plan.endpoint,
+        body: plan.body,
+        timeoutSeconds: 15.0,
+        isCancelled: isCancelled
+      )
+    } catch let p as Problem {
+      if p.message == "canceled_by_user" || isPreConnectUDSError(p.message) {
+        throw p
+      }
+      throw Problem("flow_unconfirmed:submit_\(p.message)")
+    }
     guard submitResp.statusCode == 202 || submitResp.statusCode == 200 else {
       throw mapUDSErrorProblem(submitResp)
     }
-    guard let flowJobID = submitResp.json["job_id"] as? String, !flowJobID.isEmpty else {
-      throw Problem("flow_missing_job_id")
+    guard let flowJobID = submitResp.json["job_id"] as? String,
+      Self.isValidFlowJobID(flowJobID)
+    else {
+      throw Problem("flow_unconfirmed:invalid_job_id")
     }
 
-    let totalTimeout = Double(min(max((request.timeout ?? 300) + 120, 120), 780))
+    let totalTimeout =
+      pollTimeoutOverride ?? Double(min(max((request.timeout ?? 300) + 120, 120), 780))
     let deadline = Date().addingTimeInterval(totalTimeout)
     var current = submitResp.json
+    var consecutivePollErrors = 0
+    let maxPollRetries = 3
 
     while true {
       let state = (current["state"] as? String) ?? ""
       switch state {
       case "done":
-        return try GoogleFlowRouter.ingestFlowOutput(kind: plan.kind, payload: current)
+        do {
+          return try GoogleFlowRouter.ingestFlowOutput(kind: plan.kind, payload: current)
+        } catch let p as Problem {
+          // Flow already completed and may have billed credits; never trigger Gemini App fallback.
+          throw Problem("flow_unconfirmed:ingest_\(p.message)")
+        }
       case "canceled":
         throw Problem("canceled_by_user")
       case "unconfirmed":
@@ -1272,7 +1398,7 @@ enum GoogleFlowUpstream {
       }
       let remaining = deadline.timeIntervalSinceNow
       if remaining <= 0 {
-        throw Problem("flow_timeout")
+        throw Problem("flow_unconfirmed:flow_timeout")
       }
 
       let waitSec = min(25, max(1, Int(ceil(remaining))))
@@ -1280,13 +1406,32 @@ enum GoogleFlowUpstream {
         let pollResp = try client.request(
           method: "GET",
           path: "/v1/jobs/\(flowJobID)?wait_seconds=\(waitSec)",
-          timeoutSeconds: Double(waitSec) + 10.0,
+          timeoutSeconds: min(Double(waitSec) + 10.0, max(1.0, remaining + 1.0)),
           isCancelled: isCancelled
         )
-        guard pollResp.statusCode == 200 else {
-          throw mapUDSErrorProblem(pollResp)
+        if pollResp.statusCode == 200 {
+          consecutivePollErrors = 0
+          current = pollResp.json
+        } else if pollResp.statusCode >= 500 {
+          consecutivePollErrors += 1
+          if consecutivePollErrors > maxPollRetries {
+            throw Problem("flow_unconfirmed:poll_http_\(pollResp.statusCode)")
+          }
+          let backoff = min(0.15 * Double(consecutivePollErrors), max(0.05, deadline.timeIntervalSinceNow))
+          if !sleepInterruptible(backoff, isCancelled: isCancelled) {
+            _ = try? client.request(
+              method: "POST",
+              path: "/v1/jobs/\(flowJobID)/cancel",
+              body: ["force": false],
+              timeoutSeconds: 5.0
+            )
+            throw Problem("canceled_by_user")
+          }
+        } else {
+          // Non-200 4xx after POST 202 (e.g. 404): never fall back to Gemini App.
+          let mapped = mapUDSErrorProblem(pollResp).message
+          throw Problem("flow_unconfirmed:poll_\(mapped)")
         }
-        current = pollResp.json
       } catch let p as Problem where p.message == "canceled_by_user" {
         _ = try? client.request(
           method: "POST",
@@ -1295,6 +1440,28 @@ enum GoogleFlowUpstream {
           timeoutSeconds: 5.0
         )
         throw p
+      } catch let p as Problem where p.message.hasPrefix("flow_unconfirmed:") {
+        throw p
+      } catch let p as Problem {
+        consecutivePollErrors += 1
+        if consecutivePollErrors > maxPollRetries {
+          throw Problem("flow_unconfirmed:poll_\(p.message)")
+        }
+        if isSocketDisconnectUDSError(p.message) {
+          _ = client.ensureWorker(isCancelled: isCancelled)
+        }
+        let backoff = min(0.15 * Double(consecutivePollErrors), max(0.05, deadline.timeIntervalSinceNow))
+        if !sleepInterruptible(backoff, isCancelled: isCancelled) {
+          _ = try? client.request(
+            method: "POST",
+            path: "/v1/jobs/\(flowJobID)/cancel",
+            body: ["force": false],
+            timeoutSeconds: 5.0
+          )
+          throw Problem("canceled_by_user")
+        }
+      } catch {
+        throw Problem("flow_unconfirmed:poll_\(error.localizedDescription)")
       }
     }
   }

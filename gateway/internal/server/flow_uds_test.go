@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/config"
+	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/keystore"
 	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/media"
 	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/queue"
 )
@@ -36,11 +38,20 @@ type mockFlowUDS struct {
 	credits            int
 	creditsResetText   string
 	planTier           string
-	submitErrStatus    int
-	submitErrCode      string
-	submitErrMsg       string
-	submitErrDetails   map[string]any
-	completeDelay      time.Duration
+	submitErrStatus          int
+	submitErrCode            string
+	submitErrMsg             string
+	submitErrDetails         map[string]any
+	submitErrRetryable       *bool
+	healthDelay              time.Duration
+	healthEntered            chan struct{}
+	submitDelay              time.Duration
+	submitPersisted          chan struct{}
+	submitPersistBeforeDelay bool
+	submitDropConnection     bool
+	customModelName          string
+	cancelCooperative        bool
+	completeDelay            time.Duration
 	completeState      string // default "done"
 	completeError      string
 	completeErrorCode  string
@@ -135,6 +146,23 @@ func (m *mockFlowUDS) handle(w http.ResponseWriter, r *http.Request) {
 	m.mu.Lock()
 
 	if r.Method == http.MethodGet && r.URL.Path == "/v1/health" {
+		hDelay := m.healthDelay
+		hCh := m.healthEntered
+		if hDelay > 0 {
+			m.mu.Unlock()
+			if hCh != nil {
+				select {
+				case hCh <- struct{}{}:
+				default:
+				}
+			}
+			select {
+			case <-time.After(hDelay):
+			case <-r.Context().Done():
+				return
+			}
+			m.mu.Lock()
+		}
 		var blocked any
 		if m.blockedReason != "" {
 			blocked = m.blockedReason
@@ -160,6 +188,17 @@ func (m *mockFlowUDS) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if r.Method == http.MethodGet && r.URL.Path == "/v1/jobs" {
+		list := make([]map[string]any, 0, len(m.jobs))
+		for _, j := range m.jobs {
+			list = append(list, j)
+		}
+		b, _ := json.Marshal(map[string]any{"ok": true, "jobs": list})
+		m.mu.Unlock()
+		_, _ = w.Write(b)
+		return
+	}
+
 	if r.Method == http.MethodPost && (r.URL.Path == "/v1/jobs/video" || r.URL.Path == "/v1/jobs/image" || r.URL.Path == "/v1/jobs/animate") {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
@@ -171,6 +210,10 @@ func (m *mockFlowUDS) handle(w http.ResponseWriter, r *http.Request) {
 			code := m.submitErrCode
 			msg := m.submitErrMsg
 			det := m.submitErrDetails
+			retryable := false
+			if m.submitErrRetryable != nil {
+				retryable = *m.submitErrRetryable
+			}
 			m.mu.Unlock()
 			w.WriteHeader(st)
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -178,11 +221,33 @@ func (m *mockFlowUDS) handle(w http.ResponseWriter, r *http.Request) {
 				"error": map[string]any{
 					"code":      code,
 					"message":   msg,
-					"retryable": false,
+					"retryable": retryable,
 					"details":   det,
 				},
 			})
 			return
+		}
+
+		if m.submitDropConnection && !m.submitPersistBeforeDelay {
+			m.mu.Unlock()
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, hErr := hj.Hijack(); hErr == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			return
+		}
+
+		if m.submitDelay > 0 && !m.submitPersistBeforeDelay {
+			sd := m.submitDelay
+			m.mu.Unlock()
+			select {
+			case <-time.After(sd):
+			case <-r.Context().Done():
+				return
+			}
+			m.mu.Lock()
 		}
 
 		kind := strings.TrimPrefix(r.URL.Path, "/v1/jobs/")
@@ -203,10 +268,15 @@ func (m *mockFlowUDS) handle(w http.ResponseWriter, r *http.Request) {
 		if mv, ok := body["model"].(string); ok && mv != "" {
 			modelName = mv
 		}
+		if m.customModelName != "" {
+			modelName = m.customModelName
+		}
+		reqIDStr, _ := body["request_id"].(string)
 		jobObj := map[string]any{
 			"ok":                 true,
 			"idempotent_replay":  false,
 			"job_id":             fid,
+			"request_id":         reqIDStr,
 			"kind":               kind,
 			"state":              "running",
 			"progress":           "35%",
@@ -234,6 +304,13 @@ func (m *mockFlowUDS) handle(w http.ResponseWriter, r *http.Request) {
 		targetState := m.completeState
 		targetErr := m.completeError
 		targetErrCode := m.completeErrorCode
+		dropAfterPersist := m.submitDropConnection && m.submitPersistBeforeDelay
+		delayAfterPersist := time.Duration(0)
+		var subCh chan struct{}
+		if m.submitDelay > 0 && m.submitPersistBeforeDelay {
+			delayAfterPersist = m.submitDelay
+			subCh = m.submitPersisted
+		}
 		m.mu.Unlock()
 
 		if delay >= 0 {
@@ -308,6 +385,29 @@ func (m *mockFlowUDS) handle(w http.ResponseWriter, r *http.Request) {
 				j["images"] = imgs
 				j["previews"] = prevs
 			}()
+		}
+
+		if dropAfterPersist {
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, hErr := hj.Hijack(); hErr == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+			return
+		}
+		if delayAfterPersist > 0 {
+			if subCh != nil {
+				select {
+				case subCh <- struct{}{}:
+				default:
+				}
+			}
+			select {
+			case <-time.After(delayAfterPersist):
+			case <-r.Context().Done():
+				return
+			}
 		}
 
 		w.WriteHeader(http.StatusAccepted)
@@ -465,8 +565,12 @@ func (m *mockFlowUDS) handle(w http.ResponseWriter, r *http.Request) {
 		if len(parts) == 2 && parts[1] == "cancel" && r.Method == http.MethodPost {
 			m.canceledIDs = append(m.canceledIDs, fid)
 			if j, ok := m.jobs[fid]; ok {
-				j["state"] = "canceled"
-				j["error"] = "canceled_by_user"
+				if m.cancelCooperative {
+					j["cancel_requested"] = true
+				} else {
+					j["state"] = "canceled"
+					j["error"] = "canceled_by_user"
+				}
 				b, _ := json.Marshal(j)
 				m.mu.Unlock()
 				_, _ = w.Write(b)
@@ -1033,5 +1137,729 @@ func TestFlowExportTenantRequestIDIsolationScopeAndParamValidation(t *testing.T)
 	rBusy := env.doReq(http.MethodPost, "/v1/videos/generations", env.keyA.APIKey, map[string]any{"prompt": "busy check", "provider": "flow"}, nil, "")
 	if rBusy.Code != http.StatusConflict || decodeJSON(t, rBusy)["error"].(map[string]any)["code"] != "busy" {
 		t.Fatalf("expected 409 busy, got %d body=%s", rBusy.Code, rBusy.Body.String())
+	}
+}
+
+func TestFlowP1_1ExportQuotasTerminalNonRegressionAndReplayPreservation(t *testing.T) {
+	t.Parallel()
+	mock := newMockFlowUDS(t)
+	env := newTestEnv(t, func(o *config.Options) {
+		o.FlowHomeDir = mock.homeDir
+		o.FlowSocketPath = mock.sockPath
+	})
+
+	// Mint a constrained key: max_concurrent_jobs=1, daily_media_quota=2.
+	dm2 := 2
+	keyTight, err := env.srv.KeyStore().CreateKey(keystore.CreateOptions{
+		KeyID:             "tight-key",
+		Label:             "Tight Quota Tenant",
+		Scopes:            []string{"chat", "images", "videos", "jobs:read", "usage:read"},
+		AllowedCIDRs:      []string{"127.0.0.1/32"},
+		RPMLimit:          500,
+		MaxConcurrentJobs: 1,
+		DailyJobQuota:     100,
+		DailyMediaQuota:   &dm2,
+	})
+	if err != nil {
+		t.Fatalf("create tight-key: %v", err)
+	}
+
+	// Mint a zero-media-quota key: daily_media_quota=0.
+	dm0 := 0
+	keyZeroMedia, err := env.srv.KeyStore().CreateKey(keystore.CreateOptions{
+		KeyID:             "zero-media-key",
+		Label:             "Zero Media Quota",
+		Scopes:            []string{"videos", "jobs:read"},
+		AllowedCIDRs:      []string{"127.0.0.1/32"},
+		RPMLimit:          500,
+		MaxConcurrentJobs: 5,
+		DailyJobQuota:     100,
+		DailyMediaQuota:   &dm0,
+	})
+	if err != nil {
+		t.Fatalf("create zero-media-key: %v", err)
+	}
+
+	// 1. Video #1 succeeds -> media_jobs_used_today = 1.
+	rVid := env.doReq(http.MethodPost, "/v1/videos/generations", keyTight.APIKey, map[string]any{
+		"prompt":   "quota video",
+		"provider": "flow",
+	}, nil, "")
+	if rVid.Code != http.StatusAccepted {
+		t.Fatalf("video submit failed: %d body=%s", rVid.Code, rVid.Body.String())
+	}
+	vidID := decodeJSON(t, rVid)["job_id"].(string)
+	if decodeJSON(t, env.doReq(http.MethodGet, "/v1/jobs/"+vidID+"?wait_seconds=5", keyTight.APIKey, nil, nil, ""))["state"] != "done" {
+		t.Fatal("video job did not complete")
+	}
+
+	// 2. Failed upstream export (422) rolls back reservation and does NOT burn daily_media_quota.
+	mock.mu.Lock()
+	mock.exportErrStatus = http.StatusUnprocessableEntity
+	mock.exportErrCode = "unsupported_export"
+	mock.exportErrMsg = "clip unavailable"
+	mock.mu.Unlock()
+	rExpFail := env.doReq(http.MethodPost, "/v1/jobs/"+vidID+"/export", keyTight.APIKey, map[string]any{
+		"quality":    "720p",
+		"request_id": "exp-failed-rollback",
+	}, nil, "")
+	if rExpFail.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 on mock export failure, got %d body=%s", rExpFail.Code, rExpFail.Body.String())
+	}
+	mock.mu.Lock()
+	mock.exportErrStatus = 0
+	mock.exportDelay = 250 * time.Millisecond
+	mock.mu.Unlock()
+
+	// 3. In-flight export consumes max_concurrent_jobs=1 (concurrent export & new video rejected with 429 concurrency_limit_exceeded).
+	rExp1 := env.doReq(http.MethodPost, "/v1/jobs/"+vidID+"/export", keyTight.APIKey, map[string]any{
+		"quality":    "720p",
+		"request_id": "exp-quota-1",
+	}, nil, "")
+	if rExp1.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 async export #1, got %d body=%s", rExp1.Code, rExp1.Body.String())
+	}
+	rExpConcurrent := env.doReq(http.MethodPost, "/v1/jobs/"+vidID+"/export", keyTight.APIKey, map[string]any{
+		"quality":    "1080p",
+		"request_id": "exp-concurrent-blocked",
+	}, nil, "")
+	if rExpConcurrent.Code != http.StatusTooManyRequests || decodeJSON(t, rExpConcurrent)["error"].(map[string]any)["x_limit_kind"] != "max_concurrent_jobs" {
+		t.Fatalf("expected 429 max_concurrent_jobs while export in-flight, got %d body=%s", rExpConcurrent.Code, rExpConcurrent.Body.String())
+	}
+
+	// Wait for export #1 to finish via idempotent replay with wait_seconds=5 (does NOT consume extra quota).
+	rExp1Done := env.doReq(http.MethodPost, "/v1/jobs/"+vidID+"/export?wait_seconds=5", keyTight.APIKey, map[string]any{
+		"quality":    "720p",
+		"request_id": "exp-quota-1",
+	}, nil, "")
+	if rExp1Done.Code != http.StatusOK {
+		t.Fatalf("export #1 replay wait failed: %d body=%s", rExp1Done.Code, rExp1Done.Body.String())
+	}
+	exp1Obj := decodeJSON(t, rExp1Done)
+	if exp1Obj["state"] != "done" || exp1Obj["idempotent_replay"] != true {
+		t.Fatalf("expected completed replayed export #1, got %+v", exp1Obj)
+	}
+	exp1DL := exp1Obj["download_url"].(string)
+	exp1SHA := exp1Obj["sha256"].(string)
+	exp1ID := exp1Obj["export_job_id"].(string)
+
+	// 4. daily_media_quota=2 is now saturated (1 video + 1 export = 2) -> new export MUST fail 429 daily_media_quota!
+	rExpQuota := env.doReq(http.MethodPost, "/v1/jobs/"+vidID+"/export", keyTight.APIKey, map[string]any{
+		"quality":    "1080p",
+		"request_id": "exp-quota-2-over-limit",
+	}, nil, "")
+	if rExpQuota.Code != http.StatusTooManyRequests || decodeJSON(t, rExpQuota)["error"].(map[string]any)["x_limit_kind"] != "daily_media_quota" {
+		t.Fatalf("expected 429 daily_media_quota on 2nd export, got %d body=%s", rExpQuota.Code, rExpQuota.Body.String())
+	}
+
+	// 5. Delete Flow's source download directory, then replay exp-quota-1 -> MUST preserve local done asset (200 OK, NOT overwrite to error!).
+	if err := os.RemoveAll(mock.dlDir); err != nil {
+		t.Fatalf("remove mock dlDir: %v", err)
+	}
+	rExpReplayAfterDelete := env.doReq(http.MethodPost, "/v1/jobs/"+vidID+"/export", keyTight.APIKey, map[string]any{
+		"quality":    "720p",
+		"request_id": "exp-quota-1",
+	}, nil, "")
+	if rExpReplayAfterDelete.Code != http.StatusOK {
+		t.Fatalf("replay after Flow downloads cleanup must still return 200 OK, got %d body=%s", rExpReplayAfterDelete.Code, rExpReplayAfterDelete.Body.String())
+	}
+	replayedObj := decodeJSON(t, rExpReplayAfterDelete)
+	if replayedObj["state"] != "done" || replayedObj["download_url"] != exp1DL || replayedObj["sha256"] != exp1SHA {
+		t.Fatalf("replay clobbered completed export record: %+v", replayedObj)
+	}
+	rServeAfterDelete := env.doReq(http.MethodGet, exp1DL, keyTight.APIKey, nil, nil, "")
+	if rServeAfterDelete.Code != http.StatusOK {
+		t.Fatalf("local whitelisted export media should still stream 200 OK, got %d", rServeAfterDelete.Code)
+	}
+
+	// 6. Direct UpsertFlowExport terminal non-regression guard: stale 'queued' or failed replay 'error' CANNOT overwrite 'done'.
+	_, keptQueued, err := env.srv.QueueStore().UpsertFlowExport(context.Background(), vidID, "tight-key", queue.FlowExportRecord{
+		ExportJobID:     exp1ID,
+		FlowExportJobID: exp1ID,
+		RequestID:       "exp-quota-1",
+		ClipIndex:       0,
+		Quality:         "720p",
+		State:           "queued",
+	}, "", nil, nil)
+	if err != nil || keptQueued.State != "done" || keptQueued.DownloadURL != exp1DL {
+		t.Fatalf("UpsertFlowExport regressed terminal done->queued: rec=%+v err=%v", keptQueued, err)
+	}
+	badErr := "export_ingest_failed"
+	_, keptErr, err := env.srv.QueueStore().UpsertFlowExport(context.Background(), vidID, "tight-key", queue.FlowExportRecord{
+		ExportJobID:     exp1ID,
+		FlowExportJobID: exp1ID,
+		RequestID:       "exp-quota-1",
+		ClipIndex:       0,
+		Quality:         "720p",
+		State:           "error",
+		Error:           &badErr,
+	}, "", nil, nil)
+	if err != nil || keptErr.State != "done" || keptErr.DownloadURL != exp1DL || keptErr.SHA256 != exp1SHA {
+		t.Fatalf("UpsertFlowExport clobbered completed export with error: rec=%+v err=%v", keptErr, err)
+	}
+
+	// 7. Zero daily_media_quota key attempting export on a seeded owned Flow job -> 429 daily_media_quota_exceeded.
+	seededZero, err := env.srv.QueueStore().ReserveFlowJob(context.Background(), queue.EnqueueParams{
+		OwnerKeyID:        "zero-media-key",
+		RequestPayload:    map[string]any{"op": "submit", "expectVideo": true, "mediaProvider": "flow", "gateway_flow": map[string]any{"flow_job_id": "flowjob00000001"}},
+		IsMedia:           false, // bypass initial creation quota to test export gate directly
+		MaxConcurrentJobs: 5,
+		DailyJobQuota:     100,
+		DailyMediaQuota:   0,
+	})
+	if err != nil {
+		t.Fatalf("seed zero-media job: %v", err)
+	}
+	_ = env.srv.QueueStore().UpdateJobForTest(context.Background(), seededZero.Row.ID, "done", strPtr("ok"), nil, strPtr("google-flow:omni"), strPtr("google-flow:gw:flowjob00000001"), nil, nil, false)
+	rZeroExp := env.doReq(http.MethodPost, "/v1/jobs/"+seededZero.Row.ID+"/export", keyZeroMedia.APIKey, map[string]any{"quality": "720p"}, nil, "")
+	if rZeroExp.Code != http.StatusTooManyRequests || decodeJSON(t, rZeroExp)["error"].(map[string]any)["x_limit_kind"] != "daily_media_quota" {
+		t.Fatalf("expected 429 daily_media_quota for zero-media key, got %d body=%s", rZeroExp.Code, rZeroExp.Body.String())
+	}
+
+	// 8. MaxExportsPerJob (16) cap returns 429 key_quota_exceeded (x_limit_kind: max_exports_per_job).
+	dm50 := 50
+	keyBig, err := env.srv.KeyStore().CreateKey(keystore.CreateOptions{
+		KeyID:             "big-quota-key",
+		Label:             "High Quota",
+		Scopes:            []string{"videos", "jobs:read"},
+		AllowedCIDRs:      []string{"127.0.0.1/32"},
+		RPMLimit:          500,
+		MaxConcurrentJobs: 15,
+		DailyJobQuota:     500,
+		DailyMediaQuota:   &dm50,
+	})
+	if err != nil {
+		t.Fatalf("create big-quota-key: %v", err)
+	}
+	existingExps := make([]queue.FlowExportRecord, 0, queue.MaxExportsPerJob)
+	for i := 0; i < queue.MaxExportsPerJob; i++ {
+		existingExps = append(existingExps, queue.FlowExportRecord{
+			ExportJobID: fmt.Sprintf("done-exp-%02d", i),
+			ClipIndex:   0,
+			Quality:     "720p",
+			State:       "done",
+			CreatedAt:   time.Now().Unix(),
+		})
+	}
+	seededCap, err := env.srv.QueueStore().ReserveFlowJob(context.Background(), queue.EnqueueParams{
+		OwnerKeyID: "big-quota-key",
+		RequestPayload: map[string]any{
+			"op":            "submit",
+			"expectVideo":   true,
+			"mediaProvider": "flow",
+			"gateway_flow": map[string]any{
+				"flow_job_id": "flowjob00000001",
+				"exports":     existingExps,
+			},
+		},
+		IsMedia:           true,
+		MaxConcurrentJobs: 15,
+		DailyJobQuota:     500,
+		DailyMediaQuota:   50,
+	})
+	if err != nil {
+		t.Fatalf("seed max-exports job: %v", err)
+	}
+	_ = env.srv.QueueStore().UpdateJobForTest(context.Background(), seededCap.Row.ID, "done", strPtr("ok"), nil, strPtr("google-flow:omni"), strPtr("google-flow:gw:flowjob00000001"), nil, nil, false)
+	rCapExp := env.doReq(http.MethodPost, "/v1/jobs/"+seededCap.Row.ID+"/export", keyBig.APIKey, map[string]any{"quality": "4k"}, nil, "")
+	if rCapExp.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 on MaxExportsPerJob cap, got %d body=%s", rCapExp.Code, rCapExp.Body.String())
+	}
+	capErr := decodeJSON(t, rCapExp)["error"].(map[string]any)
+	if capErr["x_limit_kind"] != "max_exports_per_job" {
+		t.Fatalf("expected x_limit_kind=max_exports_per_job, got %+v", capErr)
+	}
+}
+
+func TestFlowP1_2AutoFallbackDisconnectAndAmbiguousSubmitSafety(t *testing.T) {
+	t.Parallel()
+	mock := newMockFlowUDS(t)
+	env := newTestEnv(t, func(o *config.Options) {
+		o.FlowHomeDir = mock.homeDir
+		o.FlowSocketPath = mock.sockPath
+	})
+
+	doCtxReq := func(ctx context.Context, body map[string]any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, "/v1/videos/generations", bytes.NewReader(raw)).WithContext(ctx)
+		req.RemoteAddr = "127.0.0.1:45678"
+		req.Header.Set("Authorization", "Bearer "+env.keyA.APIKey)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		env.srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Client disconnects during Flow Health under provider=auto -> MUST NOT fall back to Gemini App queue!
+	healthCh := make(chan struct{}, 1)
+	mock.mu.Lock()
+	mock.healthDelay = 2 * time.Second
+	mock.healthEntered = healthCh
+	mock.mu.Unlock()
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	go func() {
+		<-healthCh
+		cancel1()
+	}()
+	rec1 := doCtxReq(ctx1, map[string]any{"prompt": "cancel during health", "provider": "auto"})
+	if rec1.Code == http.StatusAccepted {
+		t.Fatalf("client cancel during Flow health must not enqueue fallback job: %d body=%s", rec1.Code, rec1.Body.String())
+	}
+	jobsAfter1, _ := env.srv.QueueStore().ListOwnedJobs(context.Background(), "key-a", "", 50)
+	if len(jobsAfter1) != 0 {
+		t.Fatalf("expected 0 jobs after client disconnect during Flow health, got %d (%+v)", len(jobsAfter1), jobsAfter1)
+	}
+
+	// 2. Client disconnects during Flow Submit AFTER Flow persisted the job -> reconciles via FindJobByRequestID,
+	//    cancels upstream on Flow, and creates ZERO Gemini App fallback jobs!
+	subCh := make(chan struct{}, 1)
+	mock.mu.Lock()
+	mock.healthDelay = 0
+	mock.healthEntered = nil
+	mock.submitDelay = 2 * time.Second
+	mock.submitPersisted = subCh
+	mock.submitPersistBeforeDelay = true
+	mock.completeDelay = 10 * time.Second
+	mock.mu.Unlock()
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	go func() {
+		<-subCh
+		cancel2()
+	}()
+	rec2 := doCtxReq(ctx2, map[string]any{"prompt": "cancel after flow persist", "provider": "auto"})
+	if rec2.Code == http.StatusAccepted {
+		t.Fatalf("client cancel during submit should not return 202: %d body=%s", rec2.Code, rec2.Body.String())
+	}
+	jobsAfter2, _ := env.srv.QueueStore().ListOwnedJobs(context.Background(), "key-a", "", 50)
+	for _, j := range jobsAfter2 {
+		if j.State == "queued" {
+			t.Fatalf("client disconnect during Flow submit must NEVER fall back to Gemini App queue: %+v", j)
+		}
+	}
+	mock.mu.Lock()
+	canceledLen := len(mock.canceledIDs)
+	mock.mu.Unlock()
+	if canceledLen == 0 {
+		t.Fatal("expected reconciled cancel forwarded to Flow UDS after client disconnect")
+	}
+
+	// 3. Post-dial EOF after Flow persisted the job under provider=auto -> reconciles & binds Flow job (ZERO Gemini fallback)!
+	mock.mu.Lock()
+	mock.submitDelay = 0
+	mock.submitDropConnection = true
+	mock.submitPersistBeforeDelay = true
+	mock.completeDelay = 30 * time.Millisecond
+	mock.mu.Unlock()
+	rec3 := env.doReq(http.MethodPost, "/v1/videos/generations", env.keyA.APIKey, map[string]any{
+		"prompt":   "eof after flow persist",
+		"provider": "auto",
+	}, nil, "")
+	if rec3.Code != http.StatusAccepted {
+		t.Fatalf("expected reconciled 202 when Flow persisted job before EOF, got %d body=%s", rec3.Code, rec3.Body.String())
+	}
+	rec3ID := decodeJSON(t, rec3)["job_id"].(string)
+	r3Done := env.doReq(http.MethodGet, "/v1/jobs/"+rec3ID+"?wait_seconds=5", env.keyA.APIKey, nil, nil, "")
+	r3Obj := decodeJSON(t, r3Done)
+	if r3Obj["state"] != "done" || r3Obj["provider"] != "google_flow" {
+		t.Fatalf("expected reconciled job to finish on google_flow (no Gemini double-execution), got %+v", r3Obj)
+	}
+
+	// 4. Post-dial EOF when Flow UDS dies immediately after POST (probe also fails) -> marks unconfirmed, NEVER falls back to Gemini!
+	mockDead := newMockFlowUDS(t)
+	envDead := newTestEnv(t, func(o *config.Options) {
+		o.FlowHomeDir = mockDead.homeDir
+		o.FlowSocketPath = mockDead.sockPath
+	})
+	mockDead.mu.Lock()
+	mockDead.submitDropConnection = true
+	mockDead.submitPersistBeforeDelay = false
+	mockDead.mu.Unlock()
+	// Wrap mockDead server to close listener synchronously on first POST before dropping conn so probe also fails.
+	origHandler := mockDead.server.Handler
+	mockDead.server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/v1/jobs/video" {
+			_ = mockDead.ln.Close()
+			_ = os.Remove(mockDead.sockPath)
+		}
+		origHandler.ServeHTTP(w, r)
+	})
+	rec4 := envDead.doReq(http.MethodPost, "/v1/videos/generations", envDead.keyA.APIKey, map[string]any{
+		"prompt":   "uds died mid submit",
+		"provider": "auto",
+	}, nil, "")
+	if rec4.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 unconfirmed_send when Flow UDS dies mid-submit, got %d body=%s", rec4.Code, rec4.Body.String())
+	}
+	deadJobs, _ := envDead.srv.QueueStore().ListOwnedJobs(context.Background(), "key-a", "", 10)
+	if len(deadJobs) != 1 || deadJobs[0].State != "unconfirmed" {
+		t.Fatalf("expected single unconfirmed job (no blind delete, no Gemini fallback), got %+v", deadJobs)
+	}
+}
+
+func TestFlowP1_3StartupRecoveryAndZombieSubmittingCancellation(t *testing.T) {
+	t.Parallel()
+	mock := newMockFlowUDS(t)
+	env := newTestEnv(t, func(o *config.Options) {
+		o.FlowHomeDir = mock.homeDir
+		o.FlowSocketPath = mock.sockPath
+	})
+
+	// Seed 1: Interrupted google-flow:gw:submitting zombie with staged file (absent from Flow UDS).
+	subRes, err := env.srv.QueueStore().ReserveFlowJob(context.Background(), queue.EnqueueParams{
+		OwnerKeyID:        "key-a",
+		RequestPayload:    map[string]any{"op": "submit", "expectVideo": true, "mediaProvider": "flow"},
+		IsMedia:           true,
+		MaxConcurrentJobs: 5,
+		DailyJobQuota:     200,
+		DailyMediaQuota:   5,
+	})
+	if err != nil {
+		t.Fatalf("seed submitting row: %v", err)
+	}
+	subID := subRes.Row.ID
+	_, _, err = media.StageReferenceImages(env.dataDir, subID, []media.DecodedImage{{Bytes: []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}, MimeType: "image/png", Ext: "png"}})
+	if err != nil {
+		t.Fatalf("stage for submitting row: %v", err)
+	}
+
+	// Seed 2: Bound running google-flow:gw:<flowJobID> row whose upstream job already completed on mock Flow UDS.
+	mp4Path, mp4Bytes := mock.writeSampleMP4("recover_0.mp4", 0x33)
+	mp4Sum := sha256.Sum256(mp4Bytes)
+	mock.mu.Lock()
+	mock.jobs["flowrecover01"] = map[string]any{
+		"ok":                true,
+		"job_id":            "flowrecover01",
+		"kind":              "video",
+		"state":             "done",
+		"progress":          "100%",
+		"estimated_credits": 24,
+		"credits_after":     2476,
+		"provider_meta":     map[string]any{"model": "Omni 1.2 Flash"},
+		"outputs": []any{map[string]any{
+			"index": 0, "kind": "video", "path": mp4Path, "filename": filepath.Base(mp4Path),
+			"mime_type": "video/mp4", "bytes": len(mp4Bytes), "sha256": hex.EncodeToString(mp4Sum[:]),
+			"width": 640, "height": 360, "duration_s": 6.0, "quality": "360p",
+		}},
+		"videos": []any{map[string]any{
+			"index": 0, "kind": "video", "path": mp4Path, "filename": filepath.Base(mp4Path),
+			"mime_type": "video/mp4", "bytes": len(mp4Bytes), "sha256": hex.EncodeToString(mp4Sum[:]),
+			"width": 640, "height": 360, "duration_s": 6.0, "quality": "360p",
+		}},
+	}
+	mock.jobs["flowexp_rec01"] = map[string]any{
+		"ok":     true,
+		"job_id": "flowexp_rec01",
+		"kind":   "export",
+		"state":  "done",
+		"outputs": []any{map[string]any{
+			"index": 0, "kind": "video", "path": mp4Path, "filename": filepath.Base(mp4Path),
+			"mime_type": "video/mp4", "bytes": len(mp4Bytes), "sha256": hex.EncodeToString(mp4Sum[:]),
+			"width": 3840, "height": 2160, "duration_s": 6.0, "quality": "4k",
+		}},
+	}
+	mock.mu.Unlock()
+
+	runRes, err := env.srv.QueueStore().ReserveFlowJob(context.Background(), queue.EnqueueParams{
+		OwnerKeyID:        "key-a",
+		RequestPayload:    map[string]any{"op": "submit", "expectVideo": true, "mediaProvider": "flow"},
+		IsMedia:           true,
+		MaxConcurrentJobs: 5,
+		DailyJobQuota:     200,
+		DailyMediaQuota:   5,
+	})
+	if err != nil {
+		t.Fatalf("seed running row: %v", err)
+	}
+	runID := runRes.Row.ID
+	_, err = env.srv.QueueStore().BindFlowJob(context.Background(), runID, "flowrecover01", "google-flow:Omni 1.2 Flash", queue.FlowJobMetadata{
+		FlowJobID: "flowrecover01",
+		FlowKind:  "video",
+		FlowState: "running",
+	})
+	if err != nil {
+		t.Fatalf("bind running row: %v", err)
+	}
+
+	// Seed 3: Completed Flow job with BOTH a 'submitting' export placeholder AND a bound 'running' export.
+	expSrcRes, err := env.srv.QueueStore().ReserveFlowJob(context.Background(), queue.EnqueueParams{
+		OwnerKeyID: "key-a",
+		RequestPayload: map[string]any{
+			"op":            "submit",
+			"expectVideo":   true,
+			"mediaProvider": "flow",
+			"gateway_flow": map[string]any{
+				"flow_job_id": "flowrecover01",
+				"exports": []queue.FlowExportRecord{
+					{ExportJobID: "pending-dead1111", ClipIndex: 0, Quality: "720p", State: "submitting", CreatedAt: time.Now().Unix()},
+					{ExportJobID: "flowexp_rec01", FlowExportJobID: "flowexp_rec01", ClipIndex: 0, Quality: "4k", State: "running", CreatedAt: time.Now().Unix()},
+				},
+			},
+		},
+		IsMedia:           true,
+		MaxConcurrentJobs: 5,
+		DailyJobQuota:     200,
+		DailyMediaQuota:   5,
+	})
+	if err != nil {
+		t.Fatalf("seed export recovery row: %v", err)
+	}
+	expSrcID := expSrcRes.Row.ID
+	_ = env.srv.QueueStore().UpdateJobForTest(context.Background(), expSrcID, "done", strPtr("ok"), nil, strPtr("google-flow:omni"), strPtr("google-flow:gw:flowrecover01"), nil, nil, false)
+
+	// Trigger startup recovery WITHOUT any client GET /v1/jobs/{id} calls!
+	env.srv.RecoverInflightFlowJobs(context.Background())
+
+	// Verify Seed 1 ('submitting') immediately became 'unconfirmed' and staging cleaned up.
+	subAfter, _ := env.srv.QueueStore().GetOwnedJob(context.Background(), subID, "key-a")
+	if subAfter == nil || subAfter.State != "unconfirmed" {
+		t.Fatalf("expected interrupted submitting job to recover to unconfirmed, got %+v", subAfter)
+	}
+	if _, err := os.Stat(filepath.Join(env.dataDir, media.StagingDirName, subID)); !os.IsNotExist(err) {
+		t.Fatal("expected submitting zombie staging directory cleaned up on startup recovery")
+	}
+
+	// Verify Seed 2 (bound running job) and Seed 3 (pending exports) drain automatically via resumed syncers!
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		rRow, _ := env.srv.QueueStore().GetOwnedJob(context.Background(), runID, "key-a")
+		eRow, _ := env.srv.QueueStore().GetOwnedJob(context.Background(), expSrcID, "key-a")
+		if rRow != nil && rRow.State == "done" && eRow != nil {
+			meta := queue.ExtractFlowJobMetadata(eRow.Request)
+			if meta != nil && len(meta.Exports) == 2 && meta.Exports[0].State == "unconfirmed" && meta.Exports[1].State == "done" {
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	rRow, _ := env.srv.QueueStore().GetOwnedJob(context.Background(), runID, "key-a")
+	if rRow == nil || rRow.State != "done" {
+		t.Fatalf("expected bound Flow job to auto-complete via startup recovery without GET polling, got %+v", rRow)
+	}
+	eRow, _ := env.srv.QueueStore().GetOwnedJob(context.Background(), expSrcID, "key-a")
+	eMeta := queue.ExtractFlowJobMetadata(eRow.Request)
+	if eMeta == nil || len(eMeta.Exports) != 2 || eMeta.Exports[0].State != "unconfirmed" || eMeta.Exports[1].State != "done" {
+		t.Fatalf("expected submitting export=unconfirmed & bound export=done, got %+v", eMeta)
+	}
+	activeCount, _ := env.srv.QueueStore().CountActiveOwnedJobs(context.Background(), "key-a")
+	if activeCount != 0 {
+		t.Fatalf("expected 0 leaked active concurrency slots after recovery, got %d", activeCount)
+	}
+
+	// 2. DELETE /v1/jobs/{id} on a stuck google-flow:gw:submitting row cancels cleanly (200, state=canceled, cleans staging, no .cancel file).
+	zombieRes, err := env.srv.QueueStore().ReserveFlowJob(context.Background(), queue.EnqueueParams{
+		OwnerKeyID:        "key-b",
+		RequestPayload:    map[string]any{"op": "submit", "expectVideo": true, "mediaProvider": "flow"},
+		IsMedia:           true,
+		MaxConcurrentJobs: 5,
+		DailyJobQuota:     200,
+		DailyMediaQuota:   5,
+	})
+	if err != nil {
+		t.Fatalf("seed zombie row: %v", err)
+	}
+	zombieID := zombieRes.Row.ID
+	_, _, _ = media.StageReferenceImages(env.dataDir, zombieID, []media.DecodedImage{{Bytes: []byte{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A}, MimeType: "image/png", Ext: "png"}})
+	rCanZombie := env.doReq(http.MethodDelete, "/v1/jobs/"+zombieID, env.keyB.APIKey, nil, nil, "")
+	if rCanZombie.Code != http.StatusOK || decodeJSON(t, rCanZombie)["state"] != "canceled" {
+		t.Fatalf("expected 200 canceled on submitting zombie DELETE, got %d body=%s", rCanZombie.Code, rCanZombie.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(env.dataDir, media.StagingDirName, zombieID)); !os.IsNotExist(err) {
+		t.Fatal("expected canceled zombie staging dir removed")
+	}
+	if _, err := os.Stat(filepath.Join(env.dataDir, zombieID+".cancel")); !os.IsNotExist(err) {
+		t.Fatal("must NOT write orphan .cancel file for gateway Flow job")
+	}
+
+	// 3. Cooperative cancel sets cancel_requested=true and preserves it in GET /v1/jobs/{id}.
+	mock.mu.Lock()
+	mock.completeDelay = 10 * time.Second
+	mock.cancelCooperative = true
+	mock.mu.Unlock()
+	rCoop := env.doReq(http.MethodPost, "/v1/videos/generations", env.keyB.APIKey, map[string]any{"prompt": "coop cancel", "provider": "flow"}, nil, "")
+	if rCoop.Code != http.StatusAccepted {
+		t.Fatalf("submit coop job: %d body=%s", rCoop.Code, rCoop.Body.String())
+	}
+	coopID := decodeJSON(t, rCoop)["job_id"].(string)
+	rCoopDel := env.doReq(http.MethodDelete, "/v1/jobs/"+coopID, env.keyB.APIKey, nil, nil, "")
+	if rCoopDel.Code != http.StatusOK {
+		t.Fatalf("cooperative cancel failed: %d body=%s", rCoopDel.Code, rCoopDel.Body.String())
+	}
+	coopDelObj := decodeJSON(t, rCoopDel)
+	if coopDelObj["state"] != "running" || coopDelObj["cancel_requested"] != true {
+		t.Fatalf("expected state=running, cancel_requested=true on cooperative cancel, got %+v", coopDelObj)
+	}
+	rCoopGet := env.doReq(http.MethodGet, "/v1/jobs/"+coopID, env.keyB.APIKey, nil, nil, "")
+	if decodeJSON(t, rCoopGet)["cancel_requested"] != true {
+		t.Fatalf("expected GET /v1/jobs to preserve cancel_requested=true, got %s", rCoopGet.Body.String())
+	}
+
+	// 4. DELETE /v1/jobs/{id} on bound Flow job when UDS is unreachable returns 503 flow_unavailable (NEVER writes .cancel file!).
+	envDown := newTestEnv(t, nil) // UDS disabled/unreachable
+	downRes, err := envDown.srv.QueueStore().ReserveFlowJob(context.Background(), queue.EnqueueParams{
+		OwnerKeyID:        "key-a",
+		RequestPayload:    map[string]any{"op": "submit", "expectVideo": true, "mediaProvider": "flow"},
+		IsMedia:           true,
+		MaxConcurrentJobs: 5,
+		DailyJobQuota:     200,
+		DailyMediaQuota:   5,
+	})
+	if err != nil {
+		t.Fatalf("seed down row: %v", err)
+	}
+	_, _ = envDown.srv.QueueStore().BindFlowJob(context.Background(), downRes.Row.ID, "flowbound999", "google-flow:omni", queue.FlowJobMetadata{FlowJobID: "flowbound999", FlowState: "running"})
+	rCanDown := envDown.doReq(http.MethodDelete, "/v1/jobs/"+downRes.Row.ID, envDown.keyA.APIKey, nil, nil, "")
+	if rCanDown.Code != http.StatusServiceUnavailable || decodeJSON(t, rCanDown)["error"].(map[string]any)["code"] != "flow_unavailable" {
+		t.Fatalf("expected 503 flow_unavailable when UDS unreachable on cancel, got %d body=%s", rCanDown.Code, rCanDown.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(envDown.dataDir, downRes.Row.ID+".cancel")); !os.IsNotExist(err) {
+		t.Fatal("must NOT fall back to writing .cancel file when Flow UDS is unreachable")
+	}
+}
+
+func TestFlowP2HardeningExportGateContractsAndModelSanitization(t *testing.T) {
+	t.Parallel()
+	mock := newMockFlowUDS(t)
+	env := newTestEnv(t, func(o *config.Options) {
+		o.FlowHomeDir = mock.homeDir
+		o.FlowSocketPath = mock.sockPath
+	})
+
+	// P2-1: POST /v1/jobs/{id}/export is ALWAYS routed to longGate (even without query wait_seconds),
+	// so body wait_seconds cannot starve shortGate!
+	reqNoQuery := httptest.NewRequest(http.MethodPost, "/v1/jobs/0123456789abcdef0123456789abcdef/export", strings.NewReader(`{"quality":"4k","wait_seconds":30}`))
+	if !isLongRunningRoute(reqNoQuery) {
+		t.Fatal("expected POST /v1/jobs/{id}/export without query params to use longGate")
+	}
+	// Verify shortGate remains free during an in-flight body wait_seconds export even with shortGate capacity = 1.
+	envGate := newTestEnv(t, func(o *config.Options) {
+		o.FlowHomeDir = mock.homeDir
+		o.FlowSocketPath = mock.sockPath
+		o.MaxShortRequests = 1
+		o.MaxLongConns = 4
+	})
+	mock.mu.Lock()
+	mock.completeDelay = 10 * time.Millisecond
+	mock.exportDelay = 300 * time.Millisecond
+	mock.mu.Unlock()
+	rSrc := envGate.doReq(http.MethodPost, "/v1/videos/generations", envGate.keyA.APIKey, map[string]any{"prompt": "gate test", "provider": "flow"}, nil, "")
+	srcID := decodeJSON(t, rSrc)["job_id"].(string)
+	if decodeJSON(t, envGate.doReq(http.MethodGet, "/v1/jobs/"+srcID+"?wait_seconds=5", envGate.keyA.APIKey, nil, nil, ""))["state"] != "done" {
+		t.Fatal("gate source job failed to complete")
+	}
+	exportDone := make(chan int, 1)
+	go func() {
+		rec := envGate.doReq(http.MethodPost, "/v1/jobs/"+srcID+"/export", envGate.keyA.APIKey, map[string]any{
+			"quality":      "720p",
+			"wait_seconds": 3,
+		}, nil, "")
+		exportDone <- rec.Code
+	}()
+	time.Sleep(50 * time.Millisecond)
+	rHealthWhileExport := envGate.doReq(http.MethodGet, "/v1/health", envGate.keyA.APIKey, nil, nil, "")
+	if rHealthWhileExport.Code != http.StatusOK {
+		t.Fatalf("shortGate starved by body wait_seconds export: /v1/health got %d", rHealthWhileExport.Code)
+	}
+	if code := <-exportDone; code != http.StatusOK {
+		t.Fatalf("body wait_seconds export failed: %d", code)
+	}
+
+	// P2-3.1: 409 busy exposes retryable=true + sanitized worker_state/active_count/queued_count;
+	// 409 idempotency_conflict exposes retryable=false.
+	retryTrue := true
+	mock.mu.Lock()
+	mock.submitErrStatus = http.StatusConflict
+	mock.submitErrCode = "busy"
+	mock.submitErrMsg = "Worker busy"
+	mock.submitErrRetryable = &retryTrue
+	mock.submitErrDetails = map[string]any{
+		"worker_state": "busy",
+		"active_count": 2,
+		"queued_count": 1,
+	}
+	mock.mu.Unlock()
+	rBusy := env.doReq(http.MethodPost, "/v1/videos/generations", env.keyA.APIKey, map[string]any{"prompt": "busy details", "provider": "flow"}, nil, "")
+	if rBusy.Code != http.StatusConflict {
+		t.Fatalf("expected 409 busy, got %d", rBusy.Code)
+	}
+	busyErr := decodeJSON(t, rBusy)["error"].(map[string]any)
+	if busyErr["retryable"] != true || busyErr["worker_state"] != "busy" || int(busyErr["active_count"].(float64)) != 2 {
+		t.Fatalf("409 busy missing retryable/details: %+v", busyErr)
+	}
+
+	retryFalse := false
+	mock.mu.Lock()
+	mock.submitErrStatus = http.StatusConflict
+	mock.submitErrCode = "idempotency_conflict"
+	mock.submitErrMsg = "conflict"
+	mock.submitErrRetryable = &retryFalse
+	mock.submitErrDetails = nil
+	mock.mu.Unlock()
+	rIdem := env.doReq(http.MethodPost, "/v1/videos/generations", env.keyA.APIKey, map[string]any{"prompt": "idem conflict", "provider": "flow"}, nil, "")
+	if rIdem.Code != http.StatusConflict || decodeJSON(t, rIdem)["error"].(map[string]any)["retryable"] != false {
+		t.Fatalf("expected 409 idempotency_conflict with retryable=false, got %d body=%s", rIdem.Code, rIdem.Body.String())
+	}
+
+	// Reset mock errors + inject sensitive upstream model string to verify P2-4 resolveFlowActualModel sanitization.
+	mock.mu.Lock()
+	mock.submitErrStatus = 0
+	mock.submitErrRetryable = nil
+	mock.completeDelay = 10 * time.Millisecond
+	mock.customModelName = "Omni /Users/alice/secret.key alice@example.com"
+	mock.mu.Unlock()
+
+	// P2-3.2: POST /v1/jobs (kind=generate_video) with start_frame and OMITTED prompt succeeds and routes to /v1/jobs/animate!
+	rAnimViaJobs := env.doReq(http.MethodPost, "/v1/jobs", env.keyA.APIKey, map[string]any{
+		"kind":        "generate_video",
+		"provider":    "flow",
+		"start_frame": samplePNGDataURI(),
+	}, nil, "")
+	if rAnimViaJobs.Code != http.StatusAccepted {
+		t.Fatalf("POST /v1/jobs generate_video with start_frame and omitted prompt failed: %d body=%s", rAnimViaJobs.Code, rAnimViaJobs.Body.String())
+	}
+	animJobsID := decodeJSON(t, rAnimViaJobs)["job_id"].(string)
+	rAnimJobsDone := env.doReq(http.MethodGet, "/v1/jobs/"+animJobsID+"?wait_seconds=5", env.keyA.APIKey, nil, nil, "")
+	if strings.Contains(rAnimJobsDone.Body.String(), "/Users/alice") || strings.Contains(rAnimJobsDone.Body.String(), "alice@example.com") {
+		t.Fatalf("actual_model leaked sensitive path/email from upstream Flow model name: %s", rAnimJobsDone.Body.String())
+	}
+
+	mock.mu.Lock()
+	mock.customModelName = ""
+	mock.mu.Unlock()
+
+	// P2-3.3: POST /v1/images/generations with provider=auto + non-Flow aspect_ratio ("5:7") falls back to Gemini App queue cleanly!
+	rImgAutoRatio := env.doReq(http.MethodPost, "/v1/images/generations", env.keyA.APIKey, map[string]any{
+		"prompt":       "custom aspect ratio",
+		"provider":     "auto",
+		"aspect_ratio": "5:7",
+		"async":        true,
+	}, nil, "")
+	if rImgAutoRatio.Code != http.StatusAccepted {
+		t.Fatalf("expected provider=auto non-Flow aspect_ratio 5:7 to route to Gemini App (202), got %d body=%s", rImgAutoRatio.Code, rImgAutoRatio.Body.String())
+	}
+	imgAutoID := decodeJSON(t, rImgAutoRatio)["job_id"].(string)
+	imgAutoRow, _ := env.srv.QueueStore().GetOwnedJob(context.Background(), imgAutoID, "key-a")
+	if imgAutoRow == nil || imgAutoRow.State != "queued" || (imgAutoRow.Conversation != nil && strings.HasPrefix(*imgAutoRow.Conversation, "google-flow:")) {
+		t.Fatalf("expected non-Flow image aspect_ratio under provider=auto to queue for Gemini App, got %+v", imgAutoRow)
+	}
+
+	// P2-3.4: POST /v1/videos/generations with provider=auto + start_frame AND reference_images routes to Gemini App preserving all attachments!
+	rVidBoth := env.doReq(http.MethodPost, "/v1/videos/generations", env.keyA.APIKey, map[string]any{
+		"prompt":           "animate with style ref",
+		"provider":         "auto",
+		"start_frame":      samplePNGDataURI(),
+		"reference_images": []string{sampleJPEGDataURI()},
+	}, nil, "")
+	if rVidBoth.Code != http.StatusAccepted {
+		t.Fatalf("expected provider=auto start_frame+reference_images to queue for Gemini App (202), got %d body=%s", rVidBoth.Code, rVidBoth.Body.String())
+	}
+	vidBothID := decodeJSON(t, rVidBoth)["job_id"].(string)
+	vidBothRow, _ := env.srv.QueueStore().GetOwnedJob(context.Background(), vidBothID, "key-a")
+	if vidBothRow == nil || vidBothRow.State != "queued" {
+		t.Fatalf("expected start_frame+reference_images under provider=auto to queue for Gemini App, got %+v", vidBothRow)
+	}
+	vidBothReq := queue.DecodeRequestMap(vidBothRow.Request)
+	atts, _ := vidBothReq["attachments"].([]any)
+	if len(atts) != 2 {
+		t.Fatalf("expected BOTH start_frame and reference_image preserved as attachments (2), got %d (%+v)", len(atts), atts)
 	}
 }

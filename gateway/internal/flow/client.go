@@ -584,6 +584,30 @@ func (c *Client) CancelJob(ctx context.Context, flowJobID string, force bool) (*
 	return &out, nil
 }
 
+// FindJobByRequestID probes recent jobs via GET /v1/jobs?limit=50 (without invoking ensure-worker)
+// to reconcile an ambiguous submit timeout/disconnect using the deterministic gateway request_id.
+func (c *Client) FindJobByRequestID(ctx context.Context, requestID string) (*JobResponse, error) {
+	if strings.TrimSpace(requestID) == "" {
+		return nil, nil
+	}
+	callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var out struct {
+		OK   bool          `json:"ok"`
+		Jobs []JobResponse `json:"jobs"`
+	}
+	if err := c.doJSON(callCtx, http.MethodGet, "/v1/jobs?limit=50", nil, &out, false); err != nil {
+		return nil, err
+	}
+	for i := range out.Jobs {
+		if out.Jobs[i].RequestID != nil && *out.Jobs[i].RequestID == requestID {
+			match := out.Jobs[i]
+			return &match, nil
+		}
+	}
+	return nil, nil
+}
+
 // ReadOnlySnapshot reads Flow status & credits strictly read-only without EVER invoking ensure-worker
 // or launching Chrome:
 //  1. If worker.sock exists and responds to GET /v1/health (<800ms), uses live UDS health.

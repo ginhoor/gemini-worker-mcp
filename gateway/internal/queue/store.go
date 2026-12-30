@@ -27,6 +27,7 @@ const (
 	DefaultMaxRunning            = 5
 	MaxRunningLowerBound         = 1
 	MaxRunningUpperBound         = 15
+	MaxExportsPerJob             = 16
 )
 
 var (
@@ -37,6 +38,7 @@ var (
 	ErrConcurrencyLimit      = errors.New("max_concurrent_jobs_exceeded")
 	ErrDailyJobQuota         = errors.New("daily_job_quota_exceeded")
 	ErrDailyMediaQuota       = errors.New("daily_media_quota_exceeded")
+	ErrMaxExportsPerJob      = errors.New("max_exports_per_job_exceeded")
 	ErrJobNotCancellable     = errors.New("job_not_cancellable")
 	ErrContextLengthExceeded = errors.New("context_length_exceeded")
 )
@@ -545,18 +547,89 @@ func (s *Store) ListOwnedJobs(ctx context.Context, ownerKeyID, stateFilter strin
 	return out, rows.Err()
 }
 
-// CountActiveOwnedJobs counts queued/starting/sending/running jobs for ownerKeyID (read-only).
+// CountActiveOwnedJobs counts queued/starting/sending/running jobs plus in-flight Flow exports for ownerKeyID (read-only).
 func (s *Store) CountActiveOwnedJobs(ctx context.Context, ownerKeyID string) (int, error) {
+	return countActiveOwnedWorkQuery(ctx, s.readDB, ownerKeyID)
+}
+
+func countActiveOwnedWorkQuery(ctx context.Context, q querier, ownerKeyID string) (int, error) {
 	var c int
-	err := s.readDB.QueryRowContext(
+	if err := q.QueryRowContext(
 		ctx,
 		"SELECT COUNT(*) FROM jobs WHERE owner_key_id=? AND state IN ('queued','starting','sending','running')",
 		ownerKeyID,
-	).Scan(&c)
-	return c, err
+	).Scan(&c); err != nil {
+		return 0, err
+	}
+	activeExports, err := countActiveOwnedExportsQuery(ctx, q, ownerKeyID)
+	if err != nil {
+		return 0, err
+	}
+	return c + activeExports, nil
 }
 
-// CountDailyOwnedJobs counts jobs created by ownerKeyID since UTC day start (read-only).
+func countActiveOwnedExportsQuery(ctx context.Context, q querier, ownerKeyID string) (int, error) {
+	rows, err := q.QueryContext(
+		ctx,
+		`SELECT request FROM jobs WHERE owner_key_id=? AND request LIKE '%"exports":%'`,
+		ownerKeyID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		var reqText sql.NullString
+		if err := rows.Scan(&reqText); err != nil {
+			return 0, err
+		}
+		if !reqText.Valid {
+			continue
+		}
+		if meta := ExtractFlowJobMetadata(reqText.String); meta != nil {
+			for _, exp := range meta.Exports {
+				if !IsFlowTerminalState(exp.State) {
+					count++
+				}
+			}
+		}
+	}
+	return count, rows.Err()
+}
+
+func countDailyOwnedExportsQuery(ctx context.Context, q querier, ownerKeyID string, sinceUTCStart float64) (int, error) {
+	rows, err := q.QueryContext(
+		ctx,
+		`SELECT request FROM jobs WHERE owner_key_id=? AND request LIKE '%"exports":%'`,
+		ownerKeyID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	sinceSec := int64(sinceUTCStart)
+	count := 0
+	for rows.Next() {
+		var reqText sql.NullString
+		if err := rows.Scan(&reqText); err != nil {
+			return 0, err
+		}
+		if !reqText.Valid {
+			continue
+		}
+		if meta := ExtractFlowJobMetadata(reqText.String); meta != nil {
+			for _, exp := range meta.Exports {
+				if exp.CreatedAt >= sinceSec {
+					count++
+				}
+			}
+		}
+	}
+	return count, rows.Err()
+}
+
+// CountDailyOwnedJobs counts jobs (and Flow exports) created by ownerKeyID since UTC day start (read-only).
 func (s *Store) CountDailyOwnedJobs(ctx context.Context, ownerKeyID string, sinceUTCStart float64, mediaOnly bool) (int, error) {
 	return countDailyOwnedJobsQuery(ctx, s.readDB, ownerKeyID, sinceUTCStart, mediaOnly)
 }
@@ -567,6 +640,10 @@ type querier interface {
 }
 
 func countDailyOwnedJobsQuery(ctx context.Context, q querier, ownerKeyID string, sinceUTCStart float64, mediaOnly bool) (int, error) {
+	exportsToday, err := countDailyOwnedExportsQuery(ctx, q, ownerKeyID, sinceUTCStart)
+	if err != nil {
+		return 0, err
+	}
 	if !mediaOnly {
 		var c int
 		err := q.QueryRowContext(
@@ -574,7 +651,7 @@ func countDailyOwnedJobsQuery(ctx context.Context, q querier, ownerKeyID string,
 			"SELECT COUNT(*) FROM jobs WHERE owner_key_id=? AND created>=?",
 			ownerKeyID, sinceUTCStart,
 		).Scan(&c)
-		return c, err
+		return c + exportsToday, err
 	}
 	rows, err := q.QueryContext(
 		ctx,
@@ -596,7 +673,10 @@ func countDailyOwnedJobsQuery(ctx context.Context, q querier, ownerKeyID string,
 			count++
 		}
 	}
-	return count, rows.Err()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	return count + exportsToday, nil
 }
 
 func isMediaRequestJSON(raw string) bool {
@@ -824,14 +904,10 @@ func (s *Store) EnqueueJob(ctx context.Context, params EnqueueParams) (EnqueueRe
 		finalReq = merged
 	}
 
-	// Enforce per-key active concurrency limit atomically.
+	// Enforce per-key active concurrency limit atomically (includes active Flow exports).
 	if params.MaxConcurrentJobs > 0 {
-		var active int
-		if err := conn.QueryRowContext(
-			ctx,
-			"SELECT COUNT(*) FROM jobs WHERE owner_key_id=? AND state IN ('queued','starting','sending','running')",
-			params.OwnerKeyID,
-		).Scan(&active); err != nil {
+		active, err := countActiveOwnedWorkQuery(ctx, conn, params.OwnerKeyID)
+		if err != nil {
 			return EnqueueResult{UTCDay: utc}, err
 		}
 		if active >= params.MaxConcurrentJobs {
@@ -1121,12 +1197,8 @@ func (s *Store) ReserveFlowJob(ctx context.Context, params EnqueueParams) (Enque
 	}
 
 	if params.MaxConcurrentJobs > 0 {
-		var active int
-		if err := conn.QueryRowContext(
-			ctx,
-			"SELECT COUNT(*) FROM jobs WHERE owner_key_id=? AND state IN ('queued','starting','sending','running')",
-			params.OwnerKeyID,
-		).Scan(&active); err != nil {
+		active, err := countActiveOwnedWorkQuery(ctx, conn, params.OwnerKeyID)
+		if err != nil {
 			return EnqueueResult{UTCDay: utc}, err
 		}
 		if active >= params.MaxConcurrentJobs {
@@ -1189,7 +1261,10 @@ func (s *Store) ReserveFlowJob(ctx context.Context, params EnqueueParams) (Enque
 	if err != nil {
 		return EnqueueResult{UTCDay: utc}, err
 	}
-	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+	if err := ctx.Err(); err != nil {
+		return EnqueueResult{UTCDay: utc}, err
+	}
+	if _, err := conn.ExecContext(context.Background(), "COMMIT"); err != nil {
 		return EnqueueResult{UTCDay: utc}, err
 	}
 	committed = true
@@ -1385,6 +1460,9 @@ func (s *Store) UpdateFlowJobState(
 		if meta.DownloadQuality == "" {
 			meta.DownloadQuality = existingMeta.DownloadQuality
 		}
+		if existingMeta.CancelRequested && IsBusyState(state) {
+			meta.CancelRequested = true
+		}
 	}
 	reqMap["gateway_flow"] = meta
 	reqBytes, err := json.Marshal(reqMap)
@@ -1414,24 +1492,187 @@ func (s *Store) UpdateFlowJobState(
 	return nil
 }
 
-// UpsertFlowExport atomically records or updates a secondary Flow export on a completed source job,
-// and optionally registers the exported asset into image_manifest or video_manifest.
-func (s *Store) UpsertFlowExport(
-	ctx context.Context,
-	sourceJobID string,
-	ownerKeyID string,
-	exp FlowExportRecord,
-	appendImage *ImageManifestEntry,
-	appendVideo *VideoManifestEntry,
-) (*JobRow, error) {
+// ReserveFlowExportParams defines atomic quota, concurrency, and per-job export cap parameters.
+type ReserveFlowExportParams struct {
+	SourceJobID       string
+	OwnerKeyID        string
+	ClipIndex         int
+	Quality           string
+	CallerRequestID   string
+	MaxConcurrentJobs int
+	DailyJobQuota     int
+	DailyMediaQuota   int
+	MaxExportsPerJob  int
+}
+
+// ReserveFlowExportResult describes either an atomic export reservation or an existing idempotent replay.
+type ReserveFlowExportResult struct {
+	ReservationID string
+	Replayed      bool
+	Existing      *FlowExportRecord
+	UTCDay        UTCDayBounds
+}
+
+// ReserveFlowExport atomically checks idempotent replay/conflict, per-job export cap,
+// per-key concurrency, daily job quota, and daily media quota, and inserts a 'submitting'
+// export placeholder inside a single BEGIN IMMEDIATE transaction.
+func (s *Store) ReserveFlowExport(ctx context.Context, params ReserveFlowExportParams) (ReserveFlowExportResult, error) {
+	now := s.now()
+	utc := ComputeUTCDayBounds(now)
+	maxPerJob := params.MaxExportsPerJob
+	if maxPerJob <= 0 {
+		maxPerJob = MaxExportsPerJob
+	}
+
 	conn, err := s.writeDB.Conn(ctx)
 	if err != nil {
-		return nil, err
+		return ReserveFlowExportResult{UTCDay: utc}, err
 	}
 	defer conn.Close()
 
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
-		return nil, err
+		return ReserveFlowExportResult{UTCDay: utc}, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
+
+	cur, err := scanJobRow(conn.QueryRowContext(
+		ctx,
+		"SELECT "+jobSelectCols+" FROM jobs WHERE id=? AND owner_key_id=?",
+		params.SourceJobID, params.OwnerKeyID,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return ReserveFlowExportResult{UTCDay: utc}, ErrJobNotFound
+	}
+	if err != nil {
+		return ReserveFlowExportResult{UTCDay: utc}, err
+	}
+
+	reqMap := DecodeRequestMap(cur.Request)
+	meta := ExtractFlowJobMetadata(cur.Request)
+	if meta == nil {
+		meta = &FlowJobMetadata{}
+	}
+
+	// 1. Check idempotent replay / conflict by caller request_id BEFORE consuming quotas.
+	if params.CallerRequestID != "" {
+		for i := range meta.Exports {
+			ex := meta.Exports[i]
+			if ex.RequestID == params.CallerRequestID {
+				if ex.ClipIndex != params.ClipIndex || !strings.EqualFold(ex.Quality, params.Quality) {
+					return ReserveFlowExportResult{UTCDay: utc}, ErrIdempotencyConflict
+				}
+				if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+					return ReserveFlowExportResult{UTCDay: utc}, err
+				}
+				committed = true
+				exCopy := ex
+				return ReserveFlowExportResult{
+					Replayed: true,
+					Existing: &exCopy,
+					UTCDay:   utc,
+				}, nil
+			}
+		}
+	}
+
+	// 2. Per-job export cap prevents unbounded SQLite request JSON & media directory growth.
+	if len(meta.Exports) >= maxPerJob {
+		return ReserveFlowExportResult{UTCDay: utc}, ErrMaxExportsPerJob
+	}
+
+	// 3. Enforce per-key active concurrency limit (active jobs + active in-flight exports).
+	if params.MaxConcurrentJobs > 0 {
+		active, err := countActiveOwnedWorkQuery(ctx, conn, params.OwnerKeyID)
+		if err != nil {
+			return ReserveFlowExportResult{UTCDay: utc}, err
+		}
+		if active >= params.MaxConcurrentJobs {
+			return ReserveFlowExportResult{UTCDay: utc}, ErrConcurrencyLimit
+		}
+	}
+
+	// 4. Enforce per-key daily total job quota.
+	if params.DailyJobQuota > 0 {
+		usedToday, err := countDailyOwnedJobsQuery(ctx, conn, params.OwnerKeyID, utc.StartTS, false)
+		if err != nil {
+			return ReserveFlowExportResult{UTCDay: utc}, err
+		}
+		if usedToday >= params.DailyJobQuota {
+			return ReserveFlowExportResult{UTCDay: utc}, ErrDailyJobQuota
+		}
+	}
+
+	// 5. Enforce per-key daily media quota (explicit 0 blocks all exports too).
+	if params.DailyMediaQuota <= 0 {
+		return ReserveFlowExportResult{UTCDay: utc}, ErrDailyMediaQuota
+	}
+	mediaUsedToday, err := countDailyOwnedJobsQuery(ctx, conn, params.OwnerKeyID, utc.StartTS, true)
+	if err != nil {
+		return ReserveFlowExportResult{UTCDay: utc}, err
+	}
+	if mediaUsedToday >= params.DailyMediaQuota {
+		return ReserveFlowExportResult{UTCDay: utc}, ErrDailyMediaQuota
+	}
+
+	rawID, err := NewJobID()
+	if err != nil {
+		return ReserveFlowExportResult{UTCDay: utc}, err
+	}
+	resID := "pending-" + rawID[:16]
+	meta.Exports = append(meta.Exports, FlowExportRecord{
+		ExportJobID: resID,
+		RequestID:   params.CallerRequestID,
+		ClipIndex:   params.ClipIndex,
+		Quality:     params.Quality,
+		State:       "submitting",
+		CreatedAt:   now.Unix(),
+	})
+	reqMap["gateway_flow"] = meta
+	reqBytes, err := json.Marshal(reqMap)
+	if err != nil {
+		return ReserveFlowExportResult{UTCDay: utc}, err
+	}
+
+	nowTS := float64(now.UnixNano()) / 1e9
+	if _, err := conn.ExecContext(
+		ctx,
+		`UPDATE jobs SET changed=?, request=? WHERE id=? AND owner_key_id=?`,
+		nowTS, string(reqBytes), params.SourceJobID, params.OwnerKeyID,
+	); err != nil {
+		return ReserveFlowExportResult{UTCDay: utc}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return ReserveFlowExportResult{UTCDay: utc}, err
+	}
+	if _, err := conn.ExecContext(context.Background(), "COMMIT"); err != nil {
+		return ReserveFlowExportResult{UTCDay: utc}, err
+	}
+	committed = true
+	return ReserveFlowExportResult{
+		ReservationID: resID,
+		Replayed:      false,
+		UTCDay:        utc,
+	}, nil
+}
+
+// DeletePendingFlowExport removes a 'submitting' export placeholder when Flow UDS rejects pre-enqueue.
+func (s *Store) DeletePendingFlowExport(ctx context.Context, sourceJobID, ownerKeyID, reservationID string) error {
+	if reservationID == "" {
+		return nil
+	}
+	conn, err := s.writeDB.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return err
 	}
 	committed := false
 	defer func() {
@@ -1446,10 +1687,94 @@ func (s *Store) UpsertFlowExport(
 		sourceJobID, ownerKeyID,
 	))
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrJobNotFound
+		return nil
 	}
 	if err != nil {
-		return nil, err
+		return err
+	}
+	meta := ExtractFlowJobMetadata(cur.Request)
+	if meta == nil {
+		return nil
+	}
+	filtered := make([]FlowExportRecord, 0, len(meta.Exports))
+	removed := false
+	for _, ex := range meta.Exports {
+		if ex.ExportJobID == reservationID && ex.State == "submitting" {
+			removed = true
+			continue
+		}
+		filtered = append(filtered, ex)
+	}
+	if !removed {
+		if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+			return err
+		}
+		committed = true
+		return nil
+	}
+	reqMap := DecodeRequestMap(cur.Request)
+	meta.Exports = filtered
+	reqMap["gateway_flow"] = meta
+	reqBytes, err := json.Marshal(reqMap)
+	if err != nil {
+		return err
+	}
+	nowTS := float64(s.now().UnixNano()) / 1e9
+	if _, err := conn.ExecContext(
+		ctx,
+		`UPDATE jobs SET changed=?, request=? WHERE id=? AND owner_key_id=?`,
+		nowTS, string(reqBytes), sourceJobID, ownerKeyID,
+	); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+// UpsertFlowExport atomically records or updates a secondary Flow export on a completed source job,
+// optionally replacing a 'submitting' reservation placeholder and registering the exported asset into
+// image_manifest or video_manifest.
+// Guarantees:
+//   - Never regresses a terminal export state (done/error/canceled/unconfirmed) back to a non-terminal state.
+//   - Never overwrites an already-completed (state=done with DownloadURL & SHA256) export with a failed/empty replay.
+func (s *Store) UpsertFlowExport(
+	ctx context.Context,
+	sourceJobID string,
+	ownerKeyID string,
+	exp FlowExportRecord,
+	replacePendingID string,
+	appendImage *ImageManifestEntry,
+	appendVideo *VideoManifestEntry,
+) (*JobRow, FlowExportRecord, error) {
+	conn, err := s.writeDB.Conn(ctx)
+	if err != nil {
+		return nil, exp, err
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return nil, exp, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
+
+	cur, err := scanJobRow(conn.QueryRowContext(
+		ctx,
+		"SELECT "+jobSelectCols+" FROM jobs WHERE id=? AND owner_key_id=?",
+		sourceJobID, ownerKeyID,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, exp, ErrJobNotFound
+	}
+	if err != nil {
+		return nil, exp, err
 	}
 
 	reqMap := DecodeRequestMap(cur.Request)
@@ -1458,25 +1783,62 @@ func (s *Store) UpsertFlowExport(
 		meta = &FlowJobMetadata{}
 	}
 
-	replaced := false
+	// Find any existing record matching ExportJobID / FlowExportJobID, and separately locate any pending placeholder.
+	matchIdx := -1
+	pendingIdx := -1
 	for i := range meta.Exports {
-		if meta.Exports[i].ExportJobID == exp.ExportJobID ||
-			(exp.FlowExportJobID != "" && meta.Exports[i].FlowExportJobID == exp.FlowExportJobID) {
-			if exp.CreatedAt == 0 {
-				exp.CreatedAt = meta.Exports[i].CreatedAt
-			}
-			meta.Exports[i] = exp
-			replaced = true
-			break
+		curExp := meta.Exports[i]
+		if curExp.ExportJobID == exp.ExportJobID ||
+			(exp.FlowExportJobID != "" && curExp.FlowExportJobID == exp.FlowExportJobID) {
+			matchIdx = i
+		}
+		if replacePendingID != "" && curExp.ExportJobID == replacePendingID {
+			pendingIdx = i
 		}
 	}
-	if !replaced {
-		meta.Exports = append(meta.Exports, exp)
+
+	// If both a canonical entry AND a duplicate pending reservation exist (concurrent replay race),
+	// drop the redundant pending placeholder cleanly.
+	if matchIdx >= 0 && pendingIdx >= 0 && matchIdx != pendingIdx {
+		meta.Exports = append(meta.Exports[:pendingIdx], meta.Exports[pendingIdx+1:]...)
+		if pendingIdx < matchIdx {
+			matchIdx--
+		}
+		pendingIdx = -1
 	}
+
+	targetIdx := matchIdx
+	if targetIdx < 0 && pendingIdx >= 0 {
+		targetIdx = pendingIdx
+	}
+
+	finalExp := exp
+	if targetIdx >= 0 {
+		existing := meta.Exports[targetIdx]
+		if finalExp.CreatedAt == 0 {
+			finalExp.CreatedAt = existing.CreatedAt
+		}
+		if finalExp.RequestID == "" {
+			finalExp.RequestID = existing.RequestID
+		}
+		// Guard #1: Never regress a terminal export back to a non-terminal state.
+		if IsFlowTerminalState(existing.State) && !IsFlowTerminalState(finalExp.State) {
+			finalExp = existing
+		} else if existing.State == "done" && existing.DownloadURL != "" && existing.SHA256 != "" &&
+			(finalExp.State != "done" || finalExp.DownloadURL == "") {
+			// Guard #2: Never clobber a completed whitelisted export with an error or empty replay.
+			finalExp = existing
+		} else {
+			meta.Exports[targetIdx] = finalExp
+		}
+	} else {
+		meta.Exports = append(meta.Exports, finalExp)
+	}
+
 	reqMap["gateway_flow"] = meta
 	reqBytes, err := json.Marshal(reqMap)
 	if err != nil {
-		return nil, err
+		return nil, finalExp, err
 	}
 
 	imgManifestVal := cur.ImageManifest
@@ -1501,7 +1863,7 @@ func (s *Store) UpsertFlowExport(
 		}
 		b, mErr := json.Marshal(man)
 		if mErr != nil {
-			return nil, mErr
+			return nil, finalExp, mErr
 		}
 		sVal := string(b)
 		imgManifestVal = &sVal
@@ -1529,7 +1891,7 @@ func (s *Store) UpsertFlowExport(
 		}
 		b, mErr := json.Marshal(man)
 		if mErr != nil {
-			return nil, mErr
+			return nil, finalExp, mErr
 		}
 		sVal := string(b)
 		vidManifestVal = &sVal
@@ -1541,12 +1903,219 @@ func (s *Store) UpsertFlowExport(
 		`UPDATE jobs SET changed=?, request=?, image_manifest=?, video_manifest=? WHERE id=? AND owner_key_id=?`,
 		nowTS, string(reqBytes), imgManifestVal, vidManifestVal, sourceJobID, ownerKeyID,
 	); err != nil {
-		return nil, err
+		return nil, finalExp, err
 	}
 	updated, err := scanJobRow(conn.QueryRowContext(
 		ctx,
 		"SELECT "+jobSelectCols+" FROM jobs WHERE id=? AND owner_key_id=?",
 		sourceJobID, ownerKeyID,
+	))
+	if err != nil {
+		return nil, finalExp, err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return nil, finalExp, err
+	}
+	committed = true
+	return &updated, finalExp, nil
+}
+
+// ListSubmittingGatewayFlowJobs returns all gateway Flow rows left in 'google-flow:gw:submitting' (read-only).
+func (s *Store) ListSubmittingGatewayFlowJobs(ctx context.Context) ([]JobRow, error) {
+	rows, err := s.readDB.QueryContext(
+		ctx,
+		"SELECT "+jobSelectCols+" FROM jobs WHERE state='running' AND conversation=?",
+		FlowSubmittingConversation,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []JobRow
+	for rows.Next() {
+		r, err := scanJobRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ListRunningGatewayFlowJobs returns all bound in-flight gateway Flow UDS rows for startup syncer recovery (read-only).
+func (s *Store) ListRunningGatewayFlowJobs(ctx context.Context) ([]JobRow, error) {
+	rows, err := s.readDB.QueryContext(
+		ctx,
+		"SELECT "+jobSelectCols+" FROM jobs WHERE state='running' AND conversation LIKE 'google-flow:gw:%' AND conversation != ?",
+		FlowSubmittingConversation,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []JobRow
+	for rows.Next() {
+		r, err := scanJobRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ListJobsWithPendingFlowExports returns completed jobs that still have non-terminal Flow exports (read-only).
+func (s *Store) ListJobsWithPendingFlowExports(ctx context.Context) ([]JobRow, error) {
+	rows, err := s.readDB.QueryContext(
+		ctx,
+		`SELECT `+jobSelectCols+` FROM jobs WHERE state='done' AND request LIKE '%"exports":%'`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []JobRow
+	for rows.Next() {
+		r, err := scanJobRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		meta := ExtractFlowJobMetadata(r.Request)
+		if meta == nil {
+			continue
+		}
+		for _, exp := range meta.Exports {
+			if !IsFlowTerminalState(exp.State) {
+				out = append(out, r)
+				break
+			}
+		}
+	}
+	return out, rows.Err()
+}
+
+// MarkSubmittingFlowExportsUnconfirmed transitions any interrupted 'submitting' export placeholders on a job to 'unconfirmed'.
+func (s *Store) MarkSubmittingFlowExportsUnconfirmed(ctx context.Context, sourceJobID, ownerKeyID, reason string) error {
+	conn, err := s.writeDB.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
+
+	cur, err := scanJobRow(conn.QueryRowContext(
+		ctx,
+		"SELECT "+jobSelectCols+" FROM jobs WHERE id=? AND owner_key_id=?",
+		sourceJobID, ownerKeyID,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	meta := ExtractFlowJobMetadata(cur.Request)
+	if meta == nil {
+		return nil
+	}
+	changed := false
+	nowSec := s.now().Unix()
+	errCode := "export_interrupted_unconfirmed"
+	for i := range meta.Exports {
+		if meta.Exports[i].State == "submitting" {
+			meta.Exports[i].State = "unconfirmed"
+			meta.Exports[i].Error = &reason
+			meta.Exports[i].ErrorCode = &errCode
+			meta.Exports[i].CompletedAt = &nowSec
+			changed = true
+		}
+	}
+	if !changed {
+		if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+			return err
+		}
+		committed = true
+		return nil
+	}
+	reqMap := DecodeRequestMap(cur.Request)
+	reqMap["gateway_flow"] = meta
+	reqBytes, err := json.Marshal(reqMap)
+	if err != nil {
+		return err
+	}
+	nowTS := float64(s.now().UnixNano()) / 1e9
+	if _, err := conn.ExecContext(
+		ctx,
+		`UPDATE jobs SET changed=?, request=? WHERE id=? AND owner_key_id=?`,
+		nowTS, string(reqBytes), sourceJobID, ownerKeyID,
+	); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+// CancelGatewayFlowJobLocally atomically marks an in-flight gateway Flow job (including 'submitting')
+// as 'canceled' so zombie rows can always be canceled cleanly and never fall back to Swift .cancel files.
+func (s *Store) CancelGatewayFlowJobLocally(ctx context.Context, jobID, ownerKeyID, errMsg string) (*JobRow, error) {
+	conn, err := s.writeDB.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return nil, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
+
+	cur, err := scanJobRow(conn.QueryRowContext(
+		ctx,
+		"SELECT "+jobSelectCols+" FROM jobs WHERE id=? AND owner_key_id=?",
+		jobID, ownerKeyID,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrJobNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !IsBusyState(cur.State) {
+		return &cur, ErrJobNotCancellable
+	}
+	nowTS := float64(s.now().UnixNano()) / 1e9
+	var errVal any
+	if strings.TrimSpace(errMsg) != "" {
+		errVal = errMsg
+	}
+	if _, err := conn.ExecContext(
+		ctx,
+		`UPDATE jobs SET state='canceled', error=?, changed=?, parent=NULL WHERE id=? AND owner_key_id=? AND state IN ('queued','starting','sending','running')`,
+		errVal, nowTS, jobID, ownerKeyID,
+	); err != nil {
+		return nil, err
+	}
+	updated, err := scanJobRow(conn.QueryRowContext(
+		ctx,
+		"SELECT "+jobSelectCols+" FROM jobs WHERE id=? AND owner_key_id=?",
+		jobID, ownerKeyID,
 	))
 	if err != nil {
 		return nil, err

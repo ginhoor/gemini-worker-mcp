@@ -178,6 +178,7 @@ type FlowJobMetadata struct {
 	CreditsAfter     *int               `json:"credits_after,omitempty"`
 	CreditsRemaining *int               `json:"credits_remaining,omitempty"`
 	CreditsResetText *string            `json:"credits_reset_text,omitempty"`
+	CancelRequested  bool               `json:"cancel_requested,omitempty"`
 	BlockedReason    *string            `json:"blocked_reason,omitempty"`
 	ErrorCode        *string            `json:"error_code,omitempty"`
 	ClientAction     string             `json:"client_action,omitempty"`
@@ -186,6 +187,16 @@ type FlowJobMetadata struct {
 	DownloadQuality  string             `json:"download_quality,omitempty"`
 	ClipCount        int                `json:"clip_count,omitempty"`
 	Exports          []FlowExportRecord `json:"exports,omitempty"`
+}
+
+// IsFlowTerminalState reports whether a Google Flow job or export state is terminal.
+func IsFlowTerminalState(state string) bool {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "done", "error", "canceled", "unconfirmed":
+		return true
+	default:
+		return false
+	}
 }
 
 // ExtractFlowJobMetadata decodes gateway_flow metadata from a job's request JSON if present.

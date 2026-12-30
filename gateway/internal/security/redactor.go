@@ -37,7 +37,7 @@ var (
 		},
 		{
 			label:               "bearer_header",
-			rx:                  regexp.MustCompile(`(?i)authorization\s*:\s*bearer\s+\S+`),
+			rx:                  regexp.MustCompile(`(?i)authorization\s*:\s*(?:(?:bearer|basic|digest|token)\s+)?\S+`),
 			blockOutboundPrompt: false,
 		},
 		{
@@ -92,7 +92,7 @@ var (
 	spacedWorkerPathRx     = regexp.MustCompile(`(?:~/|/(?:Users|home|Library|Applications|Volumes|private|var|tmp)/)[^\r\n"'` + "`" + `<>()\[\]{}:;,]*?(?:(?:Gemini(?: Desktop)?|Google Flow) Worker(?:\.app)?)(?:/[^\s"'` + "`" + `<>()\[\]{}:;,]*)?`)
 	knownSpacedSegmentRx   = regexp.MustCompile(`(?:Application Support/(?:Gemini(?: Desktop)?|Google Flow) Worker|Gemini Worker\.app)(?:/[^\s"'` + "`" + `<>()\[\]{}:;,]*)*`)
 	hostPathRx             = regexp.MustCompile(`(?:~/|/(?:Users|home|private|var|tmp|Applications|Volumes|etc|opt|Library)/)[^\s"'` + "`" + `<>()\[\]{}]*`)
-	sensitiveQueryParamRx  = regexp.MustCompile(`(?i)([?&](?:token|key|sig|signature|auth|cookie|session|secret|access_token)=)[^&\s]+`)
+	sensitiveQueryParamRx  = regexp.MustCompile(`(?i)([?&](?:token|key|api_key|apikey|sig|signature|auth|cookie|session|secret|access_token|refresh_token|id_token|client_secret)=)[^&\s]+`)
 	stackTraceTailRx       = regexp.MustCompile(`(?s)(?:\r?\n\s+at\s+.*|\r?\ngoroutine\s+\d+\s+\[.*)$`)
 )
 

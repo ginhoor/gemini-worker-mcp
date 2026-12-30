@@ -275,6 +275,11 @@ func (s *Server) handleImagesGenerations(w http.ResponseWriter, r *http.Request,
 		s.writeAPIError(w, apiErr)
 		return
 	}
+	if useFlow && !explicitFlow {
+		if _, ok := flow.ImageAspectRatios[aspectRatio]; !ok {
+			useFlow = false
+		}
+	}
 
 	timeoutSec := 600
 	if rawTimeout, ok := body["timeout_seconds"]; ok && rawTimeout != nil {
@@ -435,7 +440,8 @@ func (s *Server) handleImagesGenerations(w http.ResponseWriter, r *http.Request,
 			select {
 			case <-r.Context().Done():
 				if cancelOnDisconnect {
-					if _, handled := s.cancelGatewayFlowJob(context.Background(), current, key.KeyID); handled {
+					if current.Conversation != nil && strings.HasPrefix(*current.Conversation, queue.FlowGatewayConversationPrefix) {
+						_, _ = s.cancelGatewayFlowJob(context.Background(), current, key.KeyID)
 						s.audit.Log("image_disconnect_flow_canceled key=%s job=%s", key.KeyID, current.ID)
 						return
 					}
@@ -739,9 +745,13 @@ func (s *Server) handleVideosGenerations(w http.ResponseWriter, r *http.Request,
 		s.writeAPIError(w, apiErr)
 		return
 	}
-	if startFrame != nil && len(extraRefs) > 0 && explicitFlow {
-		s.writeAPIError(w, errUnprocessable("invalid_parameter", "reference_images", "Google Flow /animate accepts start_frame and optional end_frame without extra reference_images.", nil))
-		return
+	if startFrame != nil && len(extraRefs) > 0 {
+		if explicitFlow {
+			s.writeAPIError(w, errUnprocessable("invalid_parameter", "reference_images", "Google Flow /animate accepts start_frame and optional end_frame without extra reference_images.", nil))
+			return
+		}
+		// Under provider=auto, preserve all user-supplied reference images via Gemini App instead of dropping extraRefs on Flow /animate.
+		useFlow = false
 	}
 	duration, apiErr := parseVideoDuration(body["duration"], provider, format)
 	if apiErr != nil {

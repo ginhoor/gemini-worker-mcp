@@ -4446,6 +4446,206 @@ final class GeminiWorkerTests: XCTestCase {
     XCTAssertEqual(try db.getJob("88887777666655554444333322221111").state, "unconfirmed")
   }
 
+  func testGoogleFlowUpstreamP1_2AndP2_3_5ResilienceAndValidation() throws {
+    // 1. P2-3.5(b): flowJobID character allowlist rejects traversal/query injection cleanly.
+    XCTAssertTrue(GoogleFlowUpstream.isValidFlowJobID("uds-img-1"))
+    XCTAssertTrue(GoogleFlowUpstream.isValidFlowJobID("job_550e8400-e29b-41d4-a716-446655440000"))
+    XCTAssertTrue(GoogleFlowUpstream.isValidFlowJobID("a.b:c_d-1"))
+    XCTAssertFalse(GoogleFlowUpstream.isValidFlowJobID(""))
+    XCTAssertFalse(GoogleFlowUpstream.isValidFlowJobID("../evil/path"))
+    XCTAssertFalse(GoogleFlowUpstream.isValidFlowJobID("job..1"))
+    XCTAssertFalse(GoogleFlowUpstream.isValidFlowJobID("job?foo=bar"))
+    XCTAssertFalse(GoogleFlowUpstream.isValidFlowJobID("job/sub"))
+    XCTAssertFalse(GoogleFlowUpstream.isValidFlowJobID("job with space"))
+    XCTAssertFalse(GoogleFlowUpstream.isValidFlowJobID(String(repeating: "a", count: 97)))
+
+    // 2. P2-3.5(a): FlowUDSClient.ensureWorker asynchronously drains >100 KiB stderr/stdout without pipe deadlock.
+    let sockDir = URL(fileURLWithPath: "/tmp/gf-sw2-\(UUID().uuidString.prefix(8))", isDirectory: true)
+    try FileManager.default.createDirectory(at: sockDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: sockDir) }
+
+    let noisyScript = sockDir.appendingPathComponent("noisy-ensure.py")
+    let noisyPy = """
+      #!/usr/bin/env python3
+      import json, sys
+      # Emit >128 KiB to stderr (exceeds macOS 64 KiB pipe buffer) then valid ready JSON to stdout.
+      sys.stderr.write("E" * 131072 + "\\n")
+      sys.stderr.flush()
+      sys.stdout.write(json.dumps({"ok": True, "ready": True, "ipc_version": "1"}) + "\\n")
+      sys.stdout.flush()
+      """
+    try noisyPy.write(to: noisyScript, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: noisyScript.path)
+
+    let noisySpec = GoogleFlowServerSpec(
+      command: noisyScript.path,
+      args: ["mcp"],
+      env: ["GOOGLE_FLOW_WORKER_SOCK": sockDir.appendingPathComponent("unused.sock").path, "GOOGLE_FLOW_WORKER_HOME": sockDir.path],
+      source: "test"
+    )
+    let noisyClient = FlowUDSClient(serverSpec: noisySpec)
+    let tStart = Date()
+    XCTAssertEqual(noisyClient.ensureWorker(), .ready)
+    XCTAssertLessThan(Date().timeIntervalSince(tStart), 3.0)
+
+    // 3. P1-2 (Swift): Post-202 transient poll retries, exhausted poll -> flow_unconfirmed,
+    //    overall timeout -> flow_unconfirmed:flow_timeout, post-connect submit drop -> flow_unconfirmed,
+    //    and invalid job_id -> flow_unconfirmed:invalid_job_id.
+    let sockPath = sockDir.appendingPathComponent("w.sock").path
+    let outPNG = sockDir.appendingPathComponent("uds-retry.png")
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let ctx = try XCTUnwrap(
+      CGContext(
+        data: nil, width: 4, height: 4, bitsPerComponent: 8, bytesPerRow: 0,
+        space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    ctx.setFillColor(CGColor(red: 0.9, green: 0.3, blue: 0.2, alpha: 1.0))
+    ctx.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
+    let cgImg = try XCTUnwrap(ctx.makeImage())
+    let pngBuf = NSMutableData()
+    let pngDest = try XCTUnwrap(CGImageDestinationCreateWithData(pngBuf, "public.png" as CFString, 1, nil))
+    CGImageDestinationAddImage(pngDest, cgImg, nil)
+    XCTAssertTrue(CGImageDestinationFinalize(pngDest))
+    try (pngBuf as Data).write(to: outPNG)
+
+    let serverPy = sockDir.appendingPathComponent("mock_uds_resilience.py")
+    let pyCode = """
+      import http.server, json, os, socketserver, sys
+      sock_path = sys.argv[1]
+      out_png = sys.argv[2]
+      poll_counts = {}
+      class H(http.server.BaseHTTPRequestHandler):
+          def log_message(self, *args): pass
+          def _send(self, code, obj):
+              raw = (json.dumps(obj) + "\\n").encode()
+              self.send_response(code)
+              self.send_header("Content-Type", "application/json")
+              self.send_header("Content-Length", str(len(raw)))
+              self.end_headers()
+              self.wfile.write(raw)
+          def do_GET(self):
+              if self.path == "/v1/health":
+                  self._send(200, {"ok": True, "ipc_version": "1", "state": "idle", "credits": 1000, "credits_exhausted": False})
+              elif self.path.startswith("/v1/jobs/uds-retry-1"):
+                  c = poll_counts.get("uds-retry-1", 0) + 1
+                  poll_counts["uds-retry-1"] = c
+                  if c == 1:
+                      self._send(500, {"ok": False, "error": {"code": "internal_error", "message": "transient 500"}})
+                  elif c == 2:
+                      # Abrupt EOF / malformed response -> tests retry recovery.
+                      self.connection.close()
+                  else:
+                      self._send(200, {"ok": True, "job_id": "uds-retry-1", "kind": "image", "state": "done", "provider_meta": {"model": "Nano Banana 3"}, "outputs": [{"path": out_png}]})
+              elif self.path.startswith("/v1/jobs/uds-failpoll-1"):
+                  self._send(503, {"ok": False, "error": {"code": "internal_error", "message": "persistent 503"}})
+              elif self.path.startswith("/v1/jobs/uds-slow-1"):
+                  self._send(200, {"ok": True, "job_id": "uds-slow-1", "kind": "image", "state": "running"})
+              else:
+                  self._send(404, {"ok": False, "error": {"code": "not_found", "message": "not found"}})
+          def do_POST(self):
+              n = int(self.headers.get("Content-Length", "0"))
+              body = json.loads(self.rfile.read(n).decode() or "{}")
+              prompt = body.get("prompt", "")
+              if prompt == "trigger_retry_recover":
+                  self._send(202, {"ok": True, "job_id": "uds-retry-1", "kind": "image", "state": "queued"})
+              elif prompt == "trigger_poll_exhaust":
+                  self._send(202, {"ok": True, "job_id": "uds-failpoll-1", "kind": "image", "state": "queued"})
+              elif prompt == "trigger_poll_timeout":
+                  self._send(202, {"ok": True, "job_id": "uds-slow-1", "kind": "image", "state": "queued"})
+              elif prompt == "trigger_bad_id":
+                  self._send(202, {"ok": True, "job_id": "../evil/path", "kind": "image", "state": "queued"})
+              elif prompt == "trigger_submit_drop":
+                  self.connection.close()
+              else:
+                  self._send(404, {"ok": False, "error": {"code": "not_found", "message": "unknown"}})
+      class S(socketserver.UnixStreamServer): pass
+      srv = S(sock_path, H)
+      os.chmod(sock_path, 0o600)
+      srv.serve_forever()
+      """
+    try pyCode.write(to: serverPy, atomically: true, encoding: .utf8)
+
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+    proc.arguments = [serverPy.path, sockPath, outPNG.path]
+    proc.standardOutput = FileHandle.nullDevice
+    proc.standardError = FileHandle.nullDevice
+    try proc.run()
+    defer {
+      if proc.isRunning { proc.terminate() }
+      proc.waitUntilExit()
+    }
+    let bindDeadline = Date().addingTimeInterval(3.0)
+    while !FileManager.default.fileExists(atPath: sockPath) && Date() < bindDeadline {
+      Thread.sleep(forTimeInterval: 0.02)
+    }
+    XCTAssertTrue(FileManager.default.fileExists(atPath: sockPath))
+
+    let udsSpec = GoogleFlowServerSpec(
+      command: noisyScript.path,
+      args: ["mcp"],
+      env: ["GOOGLE_FLOW_WORKER_SOCK": sockPath, "GOOGLE_FLOW_WORKER_HOME": sockDir.path],
+      source: "test"
+    )
+
+    // 3a. Transient poll 500 + abrupt EOF recovers cleanly on poll #3.
+    let retryReq = Request(
+      op: "submit", prompt: "trigger_retry_recover", expectImage: true, imageAspectRatio: "1:1",
+      mediaRawPrompt: "trigger_retry_recover", mediaProvider: "auto")
+    let retryReply = try GoogleFlowUpstream.execute(
+      request: retryReq, jobID: "1111aaaa1111aaaa1111aaaa1111aaaa",
+      config: GoogleFlowConfig(), serverSpec: udsSpec, isCancelled: { false })
+    XCTAssertEqual(retryReply.images.count, 1)
+
+    // 3b. Exhausted poll 503 throws flow_unconfirmed: (never triggers provider=auto Gemini fallback!).
+    let failPollReq = Request(
+      op: "submit", prompt: "trigger_poll_exhaust", expectImage: true, imageAspectRatio: "1:1",
+      mediaRawPrompt: "trigger_poll_exhaust", mediaProvider: "auto")
+    XCTAssertThrowsError(
+      try GoogleFlowUpstream.execute(
+        request: failPollReq, jobID: "2222bbbb2222bbbb2222bbbb2222bbbb",
+        config: GoogleFlowConfig(), serverSpec: udsSpec, isCancelled: { false })
+    ) { err in
+      XCTAssertTrue(((err as? Problem)?.message ?? "").hasPrefix("flow_unconfirmed:poll_"))
+    }
+
+    // 3c. Post-202 timeout throws flow_unconfirmed:flow_timeout (never raw flow_timeout fallback!).
+    let slowReq = Request(
+      op: "submit", prompt: "trigger_poll_timeout", expectImage: true, imageAspectRatio: "1:1",
+      mediaRawPrompt: "trigger_poll_timeout", mediaProvider: "auto")
+    XCTAssertThrowsError(
+      try GoogleFlowUpstream.execute(
+        request: slowReq, jobID: "3333cccc3333cccc3333cccc3333cccc",
+        config: GoogleFlowConfig(), serverSpec: udsSpec, isCancelled: { false },
+        pollTimeoutOverride: 0.35)
+    ) { err in
+      XCTAssertEqual((err as? Problem)?.message, "flow_unconfirmed:flow_timeout")
+    }
+
+    // 3d. Malicious job_id in 202 response throws flow_unconfirmed:invalid_job_id.
+    let badIDReq = Request(
+      op: "submit", prompt: "trigger_bad_id", expectImage: true, imageAspectRatio: "1:1",
+      mediaRawPrompt: "trigger_bad_id", mediaProvider: "auto")
+    XCTAssertThrowsError(
+      try GoogleFlowUpstream.execute(
+        request: badIDReq, jobID: "4444dddd4444dddd4444dddd4444dddd",
+        config: GoogleFlowConfig(), serverSpec: udsSpec, isCancelled: { false })
+    ) { err in
+      XCTAssertEqual((err as? Problem)?.message, "flow_unconfirmed:invalid_job_id")
+    }
+
+    // 3e. Post-connect EOF during POST submit throws flow_unconfirmed:submit_... (prevents double-execution).
+    let dropReq = Request(
+      op: "submit", prompt: "trigger_submit_drop", expectImage: true, imageAspectRatio: "1:1",
+      mediaRawPrompt: "trigger_submit_drop", mediaProvider: "auto")
+    XCTAssertThrowsError(
+      try GoogleFlowUpstream.execute(
+        request: dropReq, jobID: "5555eeee5555eeee5555eeee5555eeee",
+        config: GoogleFlowConfig(), serverSpec: udsSpec, isCancelled: { false })
+    ) { err in
+      XCTAssertTrue(((err as? Problem)?.message ?? "").hasPrefix("flow_unconfirmed:submit_"))
+    }
+  }
+
   func testV400SecurityGuardrailsSecretRedactionAnchoringKillSwitchAndDryRun() throws {
     // 1. User-owned pass-through approval policy: zero secondary path blocking on Gemini inline cards.
     var rules = ApprovalRules()

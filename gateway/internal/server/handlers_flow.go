@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -270,7 +271,7 @@ func (s *Server) mapFlowIPCError(err error) *apiError {
 
 	switch ipcErr.Code {
 	case "credits_exhausted":
-		extra := map[string]any{"x_limit_kind": "upstream_flow"}
+		extra := map[string]any{"x_limit_kind": "upstream_flow", "retryable": ipcErr.Retryable}
 		if rt, ok := ipcErr.Details["credits_reset_text"].(string); ok && strings.TrimSpace(rt) != "" {
 			extra["credits_reset_text"] = s.sanitize(rt)
 		}
@@ -283,7 +284,7 @@ func (s *Server) mapFlowIPCError(err error) *apiError {
 		return errRateLimited("credits_exhausted", safeMsg, 0, extra)
 
 	case "flow_blocked":
-		extra := map[string]any{}
+		extra := map[string]any{"retryable": ipcErr.Retryable}
 		if br, ok := ipcErr.Details["blocked_reason"].(string); ok && strings.TrimSpace(br) != "" {
 			extra["blocked_reason"] = s.sanitize(br)
 		}
@@ -293,7 +294,7 @@ func (s *Server) mapFlowIPCError(err error) *apiError {
 		return errServiceUnavailableExtra("flow_blocked", safeMsg, extra)
 
 	case "credit_cap_exceeded":
-		extra := map[string]any{}
+		extra := map[string]any{"retryable": ipcErr.Retryable}
 		if est, ok := asStrictInt(ipcErr.Details["estimated_credits"]); ok {
 			extra["estimated_credits"] = est
 		}
@@ -303,7 +304,7 @@ func (s *Server) mapFlowIPCError(err error) *apiError {
 		return errUnprocessable("credit_cap_exceeded", "max_credits", safeMsg, extra)
 
 	case "unsupported_export":
-		extra := map[string]any{}
+		extra := map[string]any{"retryable": ipcErr.Retryable}
 		if allowed, ok := ipcErr.Details["allowed_qualities"]; ok {
 			extra["allowed_qualities"] = allowed
 		}
@@ -319,13 +320,23 @@ func (s *Server) mapFlowIPCError(err error) *apiError {
 		return errUnprocessable("unsupported_export", "", safeMsg, extra)
 
 	case "invalid_request", "invalid_json":
-		return errUnprocessable(ipcErr.Code, "", safeMsg, nil)
+		return errUnprocessable(ipcErr.Code, "", safeMsg, map[string]any{"retryable": ipcErr.Retryable})
 
 	case "idempotency_conflict":
-		return errConflictExtra("idempotency_conflict", "request_id", safeMsg, nil)
+		return errConflictExtra("idempotency_conflict", "request_id", safeMsg, map[string]any{"retryable": false})
 
 	case "busy":
-		return errConflictExtra("busy", "", safeMsg, nil)
+		extra := map[string]any{"retryable": true}
+		if ws, ok := ipcErr.Details["worker_state"].(string); ok && strings.TrimSpace(ws) != "" {
+			extra["worker_state"] = s.sanitize(ws)
+		}
+		if ac, ok := asStrictInt(ipcErr.Details["active_count"]); ok {
+			extra["active_count"] = ac
+		}
+		if qc, ok := asStrictInt(ipcErr.Details["queued_count"]); ok {
+			extra["queued_count"] = qc
+		}
+		return errConflictExtra("busy", "", safeMsg, extra)
 
 	case "job_not_found":
 		return errNotFound("job_not_found", "Upstream Google Flow job not found.")
@@ -337,24 +348,32 @@ func (s *Server) mapFlowIPCError(err error) *apiError {
 		return errRequestTimeout(safeMsg)
 
 	default:
+		extra := map[string]any{"retryable": ipcErr.Retryable}
 		if ipcErr.StatusCode == http.StatusTooManyRequests {
-			return errRateLimited("credits_exhausted", safeMsg, 0, map[string]any{"x_limit_kind": "upstream_flow"})
+			extra["x_limit_kind"] = "upstream_flow"
+			return errRateLimited("credits_exhausted", safeMsg, 0, extra)
 		}
 		if ipcErr.StatusCode == http.StatusUnprocessableEntity {
-			return errUnprocessable(ipcErr.Code, "", safeMsg, nil)
+			return errUnprocessable(ipcErr.Code, "", safeMsg, extra)
 		}
 		if ipcErr.StatusCode == http.StatusConflict {
-			return errConflict(ipcErr.Code, "", safeMsg)
+			return errConflictExtra(ipcErr.Code, "", safeMsg, extra)
 		}
 		if ipcErr.StatusCode == http.StatusServiceUnavailable {
-			return errServiceUnavailable(ipcErr.Code, safeMsg)
+			return errServiceUnavailableExtra(ipcErr.Code, safeMsg, extra)
 		}
 		return errBadGateway("flow_upstream_error", "", safeMsg)
 	}
 }
 
+// isFlowErrorAutoFallbackEligible returns true ONLY when it is guaranteed that Google Flow
+// did NOT accept or bill the job (dial-only unavailability or explicit pre-enqueue rejection).
+// Never returns true for context.Canceled, context.DeadlineExceeded, EOF, or other ambiguous post-dial errors.
 func isFlowErrorAutoFallbackEligible(err error, explicitMaxCredits bool) bool {
 	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
 	if errors.Is(err, flow.ErrFlowUnavailable) || errors.Is(err, flow.ErrFlowUDSUnsupported) {
@@ -362,7 +381,7 @@ func isFlowErrorAutoFallbackEligible(err error, explicitMaxCredits bool) bool {
 	}
 	var ipcErr *flow.IPCError
 	if !errors.As(err, &ipcErr) {
-		return true
+		return false
 	}
 	switch ipcErr.Code {
 	case "credits_exhausted", "flow_blocked", "busy", "internal_error", "request_timeout":
@@ -514,6 +533,9 @@ func (s *Server) submitFlowMediaJob(
 		DailyMediaQuota:   key.DailyMediaQuota,
 	})
 	if rErr != nil {
+		if errors.Is(rErr, context.Canceled) || errors.Is(rErr, context.DeadlineExceeded) {
+			_ = s.queueStore.DeletePendingFlowJob(context.Background(), jobID, key.KeyID)
+		}
 		if staged {
 			cleanupStaging()
 		}
@@ -561,6 +583,9 @@ func (s *Server) submitFlowMediaJob(
 	// Preflight UDS health check (runs ensure-worker once if needed; NEVER launches Chrome!).
 	health, hErr := s.flowClient.Health(ctx, true)
 	if hErr != nil {
+		if errors.Is(hErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return rollbackAndFail(errRequestTimeout("Client disconnected before Google Flow submission."))
+		}
 		mapped := s.mapFlowIPCError(hErr)
 		if isFlowErrorAutoFallbackEligible(hErr, spec.ExplicitMaxCredits) {
 			return fallbackToGeminiOrFail(hErr.Error(), mapped)
@@ -572,7 +597,7 @@ func (s *Server) submitFlowMediaJob(
 		if health.BlockedReason != nil && strings.TrimSpace(*health.BlockedReason) != "" {
 			reason = s.sanitize(*health.BlockedReason)
 		}
-		blockedErr := errServiceUnavailableExtra("flow_blocked", reason, map[string]any{"blocked_reason": reason})
+		blockedErr := errServiceUnavailableExtra("flow_blocked", reason, map[string]any{"blocked_reason": reason, "retryable": true})
 		return fallbackToGeminiOrFail("flow_blocked:"+reason, blockedErr)
 	}
 
@@ -683,24 +708,87 @@ func (s *Server) submitFlowMediaJob(
 		})
 	}
 
-	if submitErr != nil {
-		mapped := s.mapFlowIPCError(submitErr)
-		if isFlowErrorAutoFallbackEligible(submitErr, spec.ExplicitMaxCredits) {
-			return fallbackToGeminiOrFail(submitErr.Error(), mapped)
-		}
-		return rollbackAndFail(mapped)
-	}
-
-	meta := s.buildFlowJobMetadata(flowJob)
-	actualModel := resolveFlowActualModel(flowJob, spec.Kind)
-	boundRow, bindErr := s.queueStore.BindFlowJob(context.Background(), jobID, flowJob.JobID, actualModel, meta)
-	if bindErr != nil {
-		return queue.EnqueueResult{}, errInternal("Failed to bind upstream Flow job.")
-	}
-
 	mediaKind := "video"
 	if spec.Kind == "image" {
 		mediaKind = "image"
+	}
+
+	if submitErr != nil {
+		var ipcErr *flow.IPCError
+		isExplicitIPC := errors.As(submitErr, &ipcErr)
+		isPreDialUnavailable := errors.Is(submitErr, flow.ErrFlowUnavailable) || errors.Is(submitErr, flow.ErrFlowUDSUnsupported)
+
+		if isExplicitIPC || isPreDialUnavailable {
+			mapped := s.mapFlowIPCError(submitErr)
+			if isFlowErrorAutoFallbackEligible(submitErr, spec.ExplicitMaxCredits) {
+				return fallbackToGeminiOrFail(submitErr.Error(), mapped)
+			}
+			return rollbackAndFail(mapped)
+		}
+
+		// Ambiguous post-dial error (context.Canceled, context.DeadlineExceeded, EOF, connection reset):
+		// NEVER fall back to Gemini App (prevents double execution & double credit burn).
+		// Probe Flow UDS by deterministic request_id to reconcile whether Flow actually enqueued it.
+		probeCtx, probeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		foundJob, probeErr := s.flowClient.FindJobByRequestID(probeCtx, flowReqID)
+		probeCancel()
+
+		clientCanceled := errors.Is(submitErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled)
+		if probeErr == nil && foundJob != nil {
+			// Flow DID accept the job! Bind it so tracking is never lost.
+			meta := s.buildFlowJobMetadata(foundJob)
+			actualModel := s.resolveFlowActualModel(foundJob, spec.Kind)
+			boundRow, bindErr := s.queueStore.BindFlowJob(context.Background(), jobID, foundJob.JobID, actualModel, meta)
+			if bindErr != nil {
+				errMsg := "flow_submit_bind_failed_check_flow"
+				_ = s.queueStore.UpdateFlowJobState(context.Background(), jobID, "unconfirmed", nil, &errMsg, &actualModel, nil, nil, meta)
+				if staged {
+					cleanupStaging()
+				}
+				return queue.EnqueueResult{}, errBadGateway("unconfirmed_send", jobID, "Upstream Google Flow submission status could not be confirmed; do not auto-resend.")
+			}
+			if clientCanceled {
+				cancelCtx, cancelCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_, _ = s.cancelGatewayFlowJob(cancelCtx, &boundRow, key.KeyID)
+				cancelCancel()
+				return queue.EnqueueResult{}, errRequestTimeout("Client disconnected during Google Flow submission; cancellation requested.")
+			}
+			if flow.IsTerminalState(foundJob.State) {
+				s.applyFlowJobSnapshot(context.Background(), jobID, key.KeyID, foundJob, mediaKind, spec.ExplicitFlow)
+				if refreshed, qErr := s.queueStore.GetOwnedJob(context.Background(), jobID, key.KeyID); qErr == nil && refreshed != nil {
+					boundRow = *refreshed
+				}
+			} else {
+				s.ensureFlowJobSyncer(jobID, key.KeyID, foundJob.JobID, mediaKind, spec.ExplicitFlow)
+			}
+			return queue.EnqueueResult{Row: boundRow, Replayed: false, UTCDay: reserved.UTCDay}, nil
+		}
+
+		if probeErr == nil && foundJob == nil {
+			// Confirmed Flow UDS never persisted this request_id -> safe to roll back reservation (never fall back on disconnect).
+			if clientCanceled {
+				return rollbackAndFail(errRequestTimeout("Client disconnected before Google Flow accepted the job."))
+			}
+			return rollbackAndFail(errGatewayTimeout(jobID, "Timed out submitting job to Google Flow UDS; no upstream job was created."))
+		}
+
+		// Probe failed (UDS unreachable after POST): fail closed as unconfirmed (never delete blindly, never fall back).
+		errMsg := "flow_submit_unconfirmed: " + s.sanitize(submitErr.Error())
+		_ = s.queueStore.UpdateFlowJobState(
+			context.Background(), jobID, "unconfirmed", nil, &errMsg, nil, nil, nil,
+			queue.FlowJobMetadata{FlowState: "unconfirmed"},
+		)
+		if staged {
+			cleanupStaging()
+		}
+		return queue.EnqueueResult{}, errBadGateway("unconfirmed_send", jobID, "Google Flow submission outcome is unconfirmed; inspect Flow before retrying.")
+	}
+
+	meta := s.buildFlowJobMetadata(flowJob)
+	actualModel := s.resolveFlowActualModel(flowJob, spec.Kind)
+	boundRow, bindErr := s.queueStore.BindFlowJob(context.Background(), jobID, flowJob.JobID, actualModel, meta)
+	if bindErr != nil {
+		return queue.EnqueueResult{}, errInternal("Failed to bind upstream Flow job.")
 	}
 
 	if flow.IsTerminalState(flowJob.State) {
@@ -715,13 +803,13 @@ func (s *Server) submitFlowMediaJob(
 	return queue.EnqueueResult{Row: boundRow, Replayed: false, UTCDay: reserved.UTCDay}, nil
 }
 
-func resolveFlowActualModel(fj *flow.JobResponse, fallbackKind string) string {
+func (s *Server) resolveFlowActualModel(fj *flow.JobResponse, fallbackKind string) string {
 	if fj != nil {
 		if fj.ProviderMeta.Model != nil && strings.TrimSpace(*fj.ProviderMeta.Model) != "" {
-			return "google-flow:" + strings.TrimSpace(*fj.ProviderMeta.Model)
+			return "google-flow:" + s.sanitize(strings.TrimSpace(*fj.ProviderMeta.Model))
 		}
 		if fj.ProviderMeta.ModelInput != nil && strings.TrimSpace(*fj.ProviderMeta.ModelInput) != "" {
-			return "google-flow:" + strings.TrimSpace(*fj.ProviderMeta.ModelInput)
+			return "google-flow:" + s.sanitize(strings.TrimSpace(*fj.ProviderMeta.ModelInput))
 		}
 	}
 	if fallbackKind == "image" {
@@ -741,6 +829,7 @@ func (s *Server) buildFlowJobMetadata(fj *flow.JobResponse) queue.FlowJobMetadat
 		EstimatedCredits: fj.EstimatedCredits,
 		CreditsAfter:     fj.CreditsAfter,
 		CreditsRemaining: fj.CreditsRemaining,
+		CancelRequested:  fj.CancelRequested,
 		ClientAction:     fj.ClientAction,
 		DownloadQuality:  fj.ProviderMeta.DownloadQuality,
 		ClipCount:        len(fj.ProviderMeta.ClipURLs),
@@ -869,7 +958,7 @@ func (s *Server) applyFlowJobSnapshot(
 	explicitFlow bool,
 ) bool {
 	meta := s.buildFlowJobMetadata(fj)
-	actualModel := resolveFlowActualModel(fj, mediaKind)
+	actualModel := s.resolveFlowActualModel(fj, mediaKind)
 
 	if !flow.IsTerminalState(fj.State) {
 		_ = s.queueStore.UpdateFlowJobState(ctx, jobID, "running", nil, nil, &actualModel, nil, nil, meta)
@@ -990,10 +1079,11 @@ func (s *Server) ingestFlowImages(jobID string, fj *flow.JobResponse) (queue.Ima
 		}
 		clipIdx := out.Index
 		entry, _, err := media.IngestImageFile(s.opts.DataDir, jobID, out.Path, media.IngestImageMeta{
-			Width:     w,
-			Height:    h,
-			Quality:   out.Quality,
-			ClipIndex: &clipIdx,
+			Width:       w,
+			Height:      h,
+			Quality:     out.Quality,
+			ClipIndex:   &clipIdx,
+			AllowedRoot: s.opts.FlowHomeDir,
 		})
 		if err != nil {
 			return queue.ImageManifest{}, err
@@ -1048,6 +1138,7 @@ func (s *Server) ingestFlowVideos(jobID string, fj *flow.JobResponse) (queue.Vid
 			Quality:         out.Quality,
 			ClipIndex:       &clipIdx,
 			PreviewPath:     prevPath,
+			AllowedRoot:     s.opts.FlowHomeDir,
 		})
 		if err != nil {
 			return queue.VideoManifest{}, err
@@ -1110,6 +1201,169 @@ func hasPendingFlowExports(row *queue.JobRow) bool {
 		}
 	}
 	return false
+}
+
+// RecoverInflightFlowJobs scans queue.sqlite at gateway startup to:
+//  1. Reconcile or mark 'unconfirmed' any interrupted 'google-flow:gw:submitting' rows and clean up staging.
+//  2. Immediately attach syncers to any bound running 'google-flow:gw:<flowJobID>' jobs so concurrency slots drain.
+//  3. Mark interrupted 'submitting' export placeholders 'unconfirmed' and resume syncers for pending Flow exports.
+//
+// Never invokes ensure-worker or launches Chrome.
+func (s *Server) RecoverInflightFlowJobs(ctx context.Context) {
+	if s.queueStore == nil {
+		return
+	}
+	sockPresent := s.flowClient != nil && strings.TrimSpace(s.flowClient.SocketPath()) != ""
+	if sockPresent {
+		if _, err := os.Stat(s.flowClient.SocketPath()); err != nil {
+			sockPresent = false
+		}
+	}
+
+	if subRows, err := s.queueStore.ListSubmittingGatewayFlowJobs(ctx); err == nil {
+		for i := range subRows {
+			row := subRows[i]
+			reconciled := false
+			if sockPresent {
+				probeCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+				found, fErr := s.flowClient.FindJobByRequestID(probeCtx, "gw-"+row.ID)
+				cancel()
+				if fErr == nil && found != nil {
+					reqMap := queue.DecodeRequestMap(row.Request)
+					mediaKind := "video"
+					if v, _ := reqMap["expectImage"].(bool); v {
+						mediaKind = "image"
+					}
+					explicitFlow := strings.EqualFold(fmt.Sprint(reqMap["mediaProvider"]), "flow")
+					meta := s.buildFlowJobMetadata(found)
+					actualModel := s.resolveFlowActualModel(found, mediaKind)
+					if _, bErr := s.queueStore.BindFlowJob(ctx, row.ID, found.JobID, actualModel, meta); bErr == nil {
+						reconciled = true
+						if flow.IsTerminalState(found.State) {
+							s.applyFlowJobSnapshot(ctx, row.ID, row.OwnerKeyID, found, mediaKind, explicitFlow)
+						} else {
+							s.ensureFlowJobSyncer(row.ID, row.OwnerKeyID, found.JobID, mediaKind, explicitFlow)
+						}
+					}
+				}
+			}
+			if !reconciled {
+				errMsg := "gateway_interrupted_during_flow_submit"
+				_ = s.queueStore.UpdateFlowJobState(
+					ctx, row.ID, "unconfirmed", nil, &errMsg, nil, nil, nil,
+					queue.FlowJobMetadata{FlowState: "unconfirmed"},
+				)
+				media.CleanupJobStaging(s.opts.DataDir, row.ID)
+				s.audit.Log("flow_recovery_submitting_unconfirmed job=%s key=%s", row.ID, row.OwnerKeyID)
+			}
+		}
+	}
+
+	if runRows, err := s.queueStore.ListRunningGatewayFlowJobs(ctx); err == nil {
+		for i := range runRows {
+			row := runRows[i]
+			s.maybeResumeFlowSyncers(&row, row.OwnerKeyID)
+			s.audit.Log("flow_recovery_resumed_syncer job=%s key=%s", row.ID, row.OwnerKeyID)
+		}
+	}
+
+	if expRows, err := s.queueStore.ListJobsWithPendingFlowExports(ctx); err == nil {
+		for i := range expRows {
+			row := expRows[i]
+			_ = s.queueStore.MarkSubmittingFlowExportsUnconfirmed(ctx, row.ID, row.OwnerKeyID, "gateway_interrupted_during_export_submit")
+			if refreshed, qErr := s.queueStore.GetOwnedJob(ctx, row.ID, row.OwnerKeyID); qErr == nil && refreshed != nil {
+				s.maybeResumeFlowSyncers(refreshed, refreshed.OwnerKeyID)
+			}
+		}
+	}
+}
+
+func (s *Server) isExportAssetAvailableLocally(row *queue.JobRow, exp queue.FlowExportRecord) bool {
+	if row == nil || exp.State != "done" || exp.Filename == "" || exp.DownloadURL == "" || exp.SHA256 == "" {
+		return false
+	}
+	asset, err := media.OpenWhitelistedAsset(s.opts.DataDir, row.ID, exp.Filename, row.ImageManifest, row.VideoManifest, s.mediaVerifier)
+	if err != nil {
+		return false
+	}
+	_ = asset.Close()
+	return true
+}
+
+func (s *Server) findExistingDoneExport(row *queue.JobRow, flowExportJobID string) (*queue.FlowExportRecord, bool) {
+	if row == nil || flowExportJobID == "" {
+		return nil, false
+	}
+	meta := queue.ExtractFlowJobMetadata(row.Request)
+	if meta == nil {
+		return nil, false
+	}
+	for i := range meta.Exports {
+		ex := meta.Exports[i]
+		if (ex.ExportJobID == flowExportJobID || ex.FlowExportJobID == flowExportJobID) && s.isExportAssetAvailableLocally(row, ex) {
+			cp := ex
+			return &cp, true
+		}
+	}
+	return nil, false
+}
+
+func (s *Server) writeExportResponse(w http.ResponseWriter, jobID string, rec queue.FlowExportRecord, replayed bool) {
+	w.Header().Set("X-Gemini-Job-Id", jobID)
+	if replayed {
+		w.Header().Set("X-Idempotent-Replayed", "true")
+	}
+
+	resp := map[string]any{
+		"job_id":            jobID,
+		"export_job_id":     rec.ExportJobID,
+		"object":            "job.export",
+		"state":             rec.State,
+		"clip_index":        rec.ClipIndex,
+		"quality":           rec.Quality,
+		"idempotent_replay": replayed,
+		"poll_url":          "/v1/jobs/" + jobID,
+		"links": map[string]any{
+			"job": "/v1/jobs/" + jobID,
+		},
+	}
+	if rec.RequestID != "" {
+		resp["request_id"] = rec.RequestID
+	}
+	if rec.SelectedOption != nil {
+		resp["selected_option"] = *rec.SelectedOption
+	}
+	if rec.DownloadURL != "" {
+		resp["filename"] = rec.Filename
+		resp["download_url"] = rec.DownloadURL
+		resp["mime_type"] = rec.MimeType
+		resp["width"] = rec.Width
+		resp["height"] = rec.Height
+		resp["bytes"] = rec.Bytes
+		resp["sha256"] = rec.SHA256
+		if rec.DurationSeconds > 0 {
+			resp["duration_seconds"] = rec.DurationSeconds
+		}
+		if rec.PreviewURL != "" {
+			resp["preview_image_url"] = rec.PreviewURL
+		}
+	}
+	if rec.Error != nil {
+		resp["error"] = *rec.Error
+	}
+	if rec.ErrorCode != nil {
+		resp["error_code"] = *rec.ErrorCode
+	}
+
+	status := http.StatusAccepted
+	if rec.State == "done" {
+		status = http.StatusOK
+	} else if !flow.IsTerminalState(rec.State) {
+		resp["poll_after_seconds"] = 4
+	} else if rec.State == "error" || rec.State == "canceled" || rec.State == "unconfirmed" {
+		status = http.StatusOK
+	}
+	s.writeJSON(w, status, resp)
 }
 
 func (s *Server) maybeResumeFlowSyncers(row *queue.JobRow, ownerKeyID string) {
@@ -1319,6 +1573,59 @@ func (s *Server) handleExportJob(w http.ResponseWriter, r *http.Request, jobID s
 		return
 	}
 
+	// Atomically check idempotent replay/conflict, per-job export cap, concurrency, daily job & media quotas.
+	reservedExp, resErr := s.queueStore.ReserveFlowExport(r.Context(), queue.ReserveFlowExportParams{
+		SourceJobID:       jobID,
+		OwnerKeyID:        key.KeyID,
+		ClipIndex:         clipIndex,
+		Quality:           quality,
+		CallerRequestID:   callerReqID,
+		MaxConcurrentJobs: key.MaxConcurrentJobs,
+		DailyJobQuota:     key.DailyJobQuota,
+		DailyMediaQuota:   key.DailyMediaQuota,
+		MaxExportsPerJob:  queue.MaxExportsPerJob,
+	})
+	if resErr != nil {
+		if errors.Is(resErr, queue.ErrIdempotencyConflict) {
+			s.writeAPIError(w, errConflictExtra("idempotency_conflict", "request_id", "request_id was already used with different export parameters.", map[string]any{"retryable": false}))
+			return
+		}
+		s.writeAPIError(w, s.mapEnqueueError(resErr, key, "", reservedExp.UTCDay))
+		return
+	}
+
+	// Idempotent replay hit in local SQLite: never re-consume quotas and never clobber an already-ingested local export!
+	if reservedExp.Replayed && reservedExp.Existing != nil {
+		ex := *reservedExp.Existing
+		if s.isExportAssetAvailableLocally(row, ex) {
+			s.audit.Log("job_export_replay_cached ip=%s key=%s job=%s export=%s", clientIP, key.KeyID, jobID, ex.ExportJobID)
+			s.writeExportResponse(w, jobID, ex, true)
+			return
+		}
+		if ex.State == "submitting" && ex.FlowExportJobID == "" {
+			if waitSeconds > 0 {
+				ex = s.waitForFlowExportRecord(r.Context(), jobID, key.KeyID, ex.ExportJobID, callerReqID, time.Duration(waitSeconds)*time.Second, ex)
+			}
+			s.audit.Log("job_export_replay_submitting ip=%s key=%s job=%s export=%s state=%s", clientIP, key.KeyID, jobID, ex.ExportJobID, ex.State)
+			s.writeExportResponse(w, jobID, ex, true)
+			return
+		}
+		if !flow.IsTerminalState(ex.State) && ex.FlowExportJobID != "" {
+			s.ensureFlowExportSyncer(jobID, key.KeyID, ex.FlowExportJobID, sourceKind, clipIndex, quality, callerReqID)
+			if waitSeconds > 0 {
+				ex = s.waitForFlowExportRecord(r.Context(), jobID, key.KeyID, ex.FlowExportJobID, callerReqID, time.Duration(waitSeconds)*time.Second, ex)
+			}
+			s.audit.Log("job_export_replay_inflight ip=%s key=%s job=%s export=%s state=%s", clientIP, key.KeyID, jobID, ex.ExportJobID, ex.State)
+			s.writeExportResponse(w, jobID, ex, true)
+			return
+		}
+		if ex.State == "error" || ex.State == "canceled" || ex.State == "unconfirmed" {
+			s.audit.Log("job_export_replay_terminal ip=%s key=%s job=%s export=%s state=%s", clientIP, key.KeyID, jobID, ex.ExportJobID, ex.State)
+			s.writeExportResponse(w, jobID, ex, true)
+			return
+		}
+	}
+
 	// Scope caller's request_id to (tenant, sourceJobID) so tenants can never collide in Flow UDS SQLite.
 	udsRequestID := ""
 	if callerReqID != "" {
@@ -1338,8 +1645,42 @@ func (s *Server) handleExportJob(w http.ResponseWriter, r *http.Request, jobID s
 		RequestID: udsRequestID,
 	})
 	if err != nil {
-		s.writeAPIError(w, s.mapFlowIPCError(err))
-		return
+		var ipcErr *flow.IPCError
+		isExplicitOrDial := errors.As(err, &ipcErr) || errors.Is(err, flow.ErrFlowUnavailable) || errors.Is(err, flow.ErrFlowUDSUnsupported)
+		if isExplicitOrDial {
+			_ = s.queueStore.DeletePendingFlowExport(context.Background(), jobID, key.KeyID, reservedExp.ReservationID)
+			s.writeAPIError(w, s.mapFlowIPCError(err))
+			return
+		}
+		// Ambiguous post-dial error on export submit: probe if deterministic udsRequestID was used.
+		if udsRequestID != "" {
+			probeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			found, pErr := s.flowClient.FindJobByRequestID(probeCtx, udsRequestID)
+			cancel()
+			if pErr == nil && found == nil {
+				_ = s.queueStore.DeletePendingFlowExport(context.Background(), jobID, key.KeyID, reservedExp.ReservationID)
+				s.writeAPIError(w, errRequestTimeout("Export submission interrupted before Google Flow accepted it."))
+				return
+			}
+			if pErr == nil && found != nil {
+				flowExp = found
+			}
+		}
+		if flowExp == nil {
+			_ = s.queueStore.MarkSubmittingFlowExportsUnconfirmed(context.Background(), jobID, key.KeyID, "export_submit_unconfirmed")
+			s.writeAPIError(w, errBadGateway("unconfirmed_send", jobID, "Export submission outcome is unconfirmed; inspect job status before retrying."))
+			return
+		}
+	}
+
+	// If local SQLite already has a verified completed export for flowExp.JobID, preserve it directly without re-reading Flow downloads!
+	if latestRow, qErr := s.queueStore.GetOwnedJob(context.Background(), jobID, key.KeyID); qErr == nil && latestRow != nil {
+		if cachedDone, ok := s.findExistingDoneExport(latestRow, flowExp.JobID); ok {
+			_ = s.queueStore.DeletePendingFlowExport(context.Background(), jobID, key.KeyID, reservedExp.ReservationID)
+			s.audit.Log("job_export_preserved_done ip=%s key=%s job=%s export=%s", clientIP, key.KeyID, jobID, cachedDone.ExportJobID)
+			s.writeExportResponse(w, jobID, *cachedDone, true)
+			return
+		}
 	}
 
 	nowSec := s.now().Unix()
@@ -1354,82 +1695,31 @@ func (s *Server) handleExportJob(w http.ResponseWriter, r *http.Request, jobID s
 	}
 
 	if flow.IsTerminalState(flowExp.State) {
-		rec = s.applyFlowExportSnapshot(context.Background(), jobID, key.KeyID, flowExp, sourceKind, clipIndex, quality, callerReqID)
+		rec = s.applyFlowExportSnapshot(context.Background(), jobID, key.KeyID, flowExp, sourceKind, clipIndex, quality, callerReqID, reservedExp.ReservationID)
 	} else {
-		if _, upErr := s.queueStore.UpsertFlowExport(context.Background(), jobID, key.KeyID, rec, nil, nil); upErr != nil {
+		_, storedRec, upErr := s.queueStore.UpsertFlowExport(context.Background(), jobID, key.KeyID, rec, reservedExp.ReservationID, nil, nil)
+		if upErr != nil {
+			_ = s.queueStore.DeletePendingFlowExport(context.Background(), jobID, key.KeyID, reservedExp.ReservationID)
 			s.writeAPIError(w, errInternal("Failed to record export job."))
 			return
 		}
-		s.ensureFlowExportSyncer(jobID, key.KeyID, flowExp.JobID, sourceKind, clipIndex, quality, callerReqID)
-
-		if waitSeconds > 0 {
-			rec = s.waitForFlowExportRecord(r.Context(), jobID, key.KeyID, flowExp.JobID, time.Duration(waitSeconds)*time.Second, rec)
+		rec = storedRec
+		if !flow.IsTerminalState(rec.State) {
+			s.ensureFlowExportSyncer(jobID, key.KeyID, flowExp.JobID, sourceKind, clipIndex, quality, callerReqID)
+			if waitSeconds > 0 {
+				rec = s.waitForFlowExportRecord(r.Context(), jobID, key.KeyID, flowExp.JobID, callerReqID, time.Duration(waitSeconds)*time.Second, rec)
+			}
 		}
 	}
 
 	s.audit.Log("job_export ip=%s key=%s job=%s export=%s clip=%d quality=%s state=%s replay=%v",
 		clientIP, key.KeyID, jobID, rec.ExportJobID, clipIndex, quality, rec.State, flowExp.IdempotentReplay)
-
-	w.Header().Set("X-Gemini-Job-Id", jobID)
-	if flowExp.IdempotentReplay {
-		w.Header().Set("X-Idempotent-Replayed", "true")
-	}
-
-	resp := map[string]any{
-		"job_id":            jobID,
-		"export_job_id":     rec.ExportJobID,
-		"object":            "job.export",
-		"state":             rec.State,
-		"clip_index":        rec.ClipIndex,
-		"quality":           rec.Quality,
-		"idempotent_replay": flowExp.IdempotentReplay,
-		"poll_url":          "/v1/jobs/" + jobID,
-		"links": map[string]any{
-			"job": "/v1/jobs/" + jobID,
-		},
-	}
-	if rec.RequestID != "" {
-		resp["request_id"] = rec.RequestID
-	}
-	if rec.SelectedOption != nil {
-		resp["selected_option"] = *rec.SelectedOption
-	}
-	if rec.DownloadURL != "" {
-		resp["filename"] = rec.Filename
-		resp["download_url"] = rec.DownloadURL
-		resp["mime_type"] = rec.MimeType
-		resp["width"] = rec.Width
-		resp["height"] = rec.Height
-		resp["bytes"] = rec.Bytes
-		resp["sha256"] = rec.SHA256
-		if rec.DurationSeconds > 0 {
-			resp["duration_seconds"] = rec.DurationSeconds
-		}
-		if rec.PreviewURL != "" {
-			resp["preview_image_url"] = rec.PreviewURL
-		}
-	}
-	if rec.Error != nil {
-		resp["error"] = *rec.Error
-	}
-	if rec.ErrorCode != nil {
-		resp["error_code"] = *rec.ErrorCode
-	}
-
-	status := http.StatusAccepted
-	if rec.State == "done" {
-		status = http.StatusOK
-	} else if !flow.IsTerminalState(rec.State) {
-		resp["poll_after_seconds"] = 4
-	} else if rec.State == "error" || rec.State == "canceled" || rec.State == "unconfirmed" {
-		status = http.StatusOK
-	}
-	s.writeJSON(w, status, resp)
+	s.writeExportResponse(w, jobID, rec, flowExp.IdempotentReplay)
 }
 
 func (s *Server) waitForFlowExportRecord(
 	ctx context.Context,
-	jobID, ownerKeyID, exportJobID string,
+	jobID, ownerKeyID, exportJobID, callerReqID string,
 	timeout time.Duration,
 	fallback queue.FlowExportRecord,
 ) queue.FlowExportRecord {
@@ -1451,11 +1741,19 @@ func (s *Server) waitForFlowExportRecord(
 				continue
 			}
 			if meta := queue.ExtractFlowJobMetadata(row.Request); meta != nil {
+				found := false
 				for _, exp := range meta.Exports {
-					if exp.ExportJobID == exportJobID || exp.FlowExportJobID == exportJobID {
+					if exp.ExportJobID == exportJobID ||
+						(exp.FlowExportJobID != "" && exp.FlowExportJobID == exportJobID) ||
+						(callerReqID != "" && exp.RequestID == callerReqID) {
 						current = exp
+						found = true
 						break
 					}
+				}
+				// If a pending placeholder was deleted on pre-enqueue rejection, stop waiting.
+				if !found && strings.HasPrefix(exportJobID, "pending-") {
+					return current
 				}
 			}
 		}
@@ -1503,7 +1801,7 @@ func (s *Server) ensureFlowExportSyncer(sourceJobID, ownerKeyID, flowExportJobID
 				if consecutiveErrs >= 10 {
 					errMsg := s.sanitize("flow_export_sync_lost: " + err.Error())
 					errCode := "export_failed"
-					_, _ = s.queueStore.UpsertFlowExport(context.Background(), sourceJobID, ownerKeyID, queue.FlowExportRecord{
+					_, _, _ = s.queueStore.UpsertFlowExport(context.Background(), sourceJobID, ownerKeyID, queue.FlowExportRecord{
 						ExportJobID:     flowExportJobID,
 						FlowExportJobID: flowExportJobID,
 						RequestID:       callerReqID,
@@ -1512,7 +1810,7 @@ func (s *Server) ensureFlowExportSyncer(sourceJobID, ownerKeyID, flowExportJobID
 						State:           "error",
 						Error:           &errMsg,
 						ErrorCode:       &errCode,
-					}, nil, nil)
+					}, "", nil, nil)
 					return
 				}
 				select {
@@ -1524,7 +1822,7 @@ func (s *Server) ensureFlowExportSyncer(sourceJobID, ownerKeyID, flowExportJobID
 			}
 			consecutiveErrs = 0
 
-			rec := s.applyFlowExportSnapshot(s.bgCtx, sourceJobID, ownerKeyID, fj, sourceKind, clipIndex, quality, callerReqID)
+			rec := s.applyFlowExportSnapshot(s.bgCtx, sourceJobID, ownerKeyID, fj, sourceKind, clipIndex, quality, callerReqID, "")
 			if flow.IsTerminalState(rec.State) {
 				return
 			}
@@ -1546,6 +1844,7 @@ func (s *Server) applyFlowExportSnapshot(
 	clipIndex int,
 	quality string,
 	callerReqID string,
+	replacePendingID string,
 ) queue.FlowExportRecord {
 	rec := queue.FlowExportRecord{
 		ExportJobID:     fj.JobID,
@@ -1558,8 +1857,8 @@ func (s *Server) applyFlowExportSnapshot(
 	}
 
 	if !flow.IsTerminalState(fj.State) {
-		_, _ = s.queueStore.UpsertFlowExport(ctx, sourceJobID, ownerKeyID, rec, nil, nil)
-		return rec
+		_, stored, _ := s.queueStore.UpsertFlowExport(ctx, sourceJobID, ownerKeyID, rec, replacePendingID, nil, nil)
+		return stored
 	}
 
 	nowSec := s.now().Unix()
@@ -1574,8 +1873,18 @@ func (s *Server) applyFlowExportSnapshot(
 			v := s.sanitize(*fj.ErrorCode)
 			rec.ErrorCode = &v
 		}
-		_, _ = s.queueStore.UpsertFlowExport(context.Background(), sourceJobID, ownerKeyID, rec, nil, nil)
-		return rec
+		_, stored, _ := s.queueStore.UpsertFlowExport(context.Background(), sourceJobID, ownerKeyID, rec, replacePendingID, nil, nil)
+		return stored
+	}
+
+	// If this export is already stored as done with a verified local whitelisted asset, preserve it directly!
+	if row, qErr := s.queueStore.GetOwnedJob(context.Background(), sourceJobID, ownerKeyID); qErr == nil && row != nil {
+		if cachedDone, ok := s.findExistingDoneExport(row, fj.JobID); ok {
+			if replacePendingID != "" {
+				_ = s.queueStore.DeletePendingFlowExport(context.Background(), sourceJobID, ownerKeyID, replacePendingID)
+			}
+			return *cachedDone
+		}
 	}
 
 	// State == "done": ingest exported media into the source job's content-addressed whitelisted directory.
@@ -1593,8 +1902,8 @@ func (s *Server) applyFlowExportSnapshot(
 		rec.State = "error"
 		rec.Error = &errMsg
 		rec.ErrorCode = &errCode
-		_, _ = s.queueStore.UpsertFlowExport(context.Background(), sourceJobID, ownerKeyID, rec, nil, nil)
-		return rec
+		_, stored, _ := s.queueStore.UpsertFlowExport(context.Background(), sourceJobID, ownerKeyID, rec, replacePendingID, nil, nil)
+		return stored
 	}
 
 	if targetOut.SelectedOption != nil && strings.TrimSpace(*targetOut.SelectedOption) != "" {
@@ -1622,6 +1931,7 @@ func (s *Server) applyFlowExportSnapshot(
 			Quality:     quality,
 			ClipIndex:   &ci,
 			ExportJobID: fj.JobID,
+			AllowedRoot: s.opts.FlowHomeDir,
 		})
 		if err != nil {
 			errMsg := "export_ingest_failed: " + s.sanitize(err.Error())
@@ -1629,8 +1939,8 @@ func (s *Server) applyFlowExportSnapshot(
 			rec.State = "error"
 			rec.Error = &errMsg
 			rec.ErrorCode = &errCode
-			_, _ = s.queueStore.UpsertFlowExport(context.Background(), sourceJobID, ownerKeyID, rec, nil, nil)
-			return rec
+			_, stored, _ := s.queueStore.UpsertFlowExport(context.Background(), sourceJobID, ownerKeyID, rec, replacePendingID, nil, nil)
+			return stored
 		}
 		appendImg = &entry
 		rec.Filename = fname
@@ -1667,6 +1977,7 @@ func (s *Server) applyFlowExportSnapshot(
 			ClipIndex:       &ci,
 			ExportJobID:     fj.JobID,
 			PreviewPath:     prevPath,
+			AllowedRoot:     s.opts.FlowHomeDir,
 		})
 		if err != nil {
 			errMsg := "export_ingest_failed: " + s.sanitize(err.Error())
@@ -1674,8 +1985,8 @@ func (s *Server) applyFlowExportSnapshot(
 			rec.State = "error"
 			rec.Error = &errMsg
 			rec.ErrorCode = &errCode
-			_, _ = s.queueStore.UpsertFlowExport(context.Background(), sourceJobID, ownerKeyID, rec, nil, nil)
-			return rec
+			_, stored, _ := s.queueStore.UpsertFlowExport(context.Background(), sourceJobID, ownerKeyID, rec, replacePendingID, nil, nil)
+			return stored
 		}
 		appendVid = &entry
 		rec.Filename = fname
@@ -1691,9 +2002,9 @@ func (s *Server) applyFlowExportSnapshot(
 		}
 	}
 
-	_, _ = s.queueStore.UpsertFlowExport(context.Background(), sourceJobID, ownerKeyID, rec, appendImg, appendVid)
-	s.audit.Log("flow_export_done job=%s export=%s quality=%s file=%s", sourceJobID, fj.JobID, quality, rec.Filename)
-	return rec
+	_, stored, _ := s.queueStore.UpsertFlowExport(context.Background(), sourceJobID, ownerKeyID, rec, replacePendingID, appendImg, appendVid)
+	s.audit.Log("flow_export_done job=%s export=%s quality=%s file=%s", sourceJobID, fj.JobID, quality, stored.Filename)
+	return stored
 }
 
 func (s *Server) sanitizedUpstreamFlowMap(ctx context.Context) map[string]any {
@@ -1741,32 +2052,73 @@ func (s *Server) sanitizedUpstreamFlowMap(ctx context.Context) map[string]any {
 	}
 }
 
-func (s *Server) cancelGatewayFlowJob(ctx context.Context, row *queue.JobRow, ownerKeyID string) (*queue.JobRow, bool) {
+func (s *Server) cancelGatewayFlowJob(ctx context.Context, row *queue.JobRow, ownerKeyID string) (*queue.JobRow, *apiError) {
 	if row == nil || row.Conversation == nil || !strings.HasPrefix(*row.Conversation, queue.FlowGatewayConversationPrefix) {
-		return nil, false
+		return nil, errInternal("Not a gateway Flow job.")
 	}
 	flowJobID := strings.TrimPrefix(*row.Conversation, queue.FlowGatewayConversationPrefix)
-	if flowJobID != "" && flowJobID != "submitting" && s.flowClient != nil {
-		fj, err := s.flowClient.CancelJob(ctx, flowJobID, false)
-		if err == nil && fj != nil {
-			meta := s.buildFlowJobMetadata(fj)
-			if fj.State == "canceled" {
-				var errPtr *string
-				if fj.Error != nil && strings.TrimSpace(*fj.Error) != "" {
-					v := s.sanitize(*fj.Error)
-					errPtr = &v
+
+	// Subcase 1: Stuck/interrupted 'google-flow:gw:submitting' row -> best-effort upstream cancel if bound + immediate local cancel!
+	if flowJobID == "" || flowJobID == "submitting" {
+		if s.flowClient != nil && strings.TrimSpace(s.flowClient.SocketPath()) != "" {
+			if _, statErr := os.Stat(s.flowClient.SocketPath()); statErr == nil {
+				probeCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+				if found, fErr := s.flowClient.FindJobByRequestID(probeCtx, "gw-"+row.ID); fErr == nil && found != nil {
+					_, _ = s.flowClient.CancelJob(probeCtx, found.JobID, false)
 				}
-				_ = s.queueStore.UpdateFlowJobState(ctx, row.ID, "canceled", nil, errPtr, nil, nil, nil, meta)
-				media.CleanupJobStaging(s.opts.DataDir, row.ID)
-			} else {
-				_ = s.queueStore.UpdateFlowJobState(ctx, row.ID, row.State, nil, nil, nil, nil, nil, meta)
-			}
-			if updated, qErr := s.queueStore.GetOwnedJob(ctx, row.ID, ownerKeyID); qErr == nil && updated != nil {
-				return updated, true
+				cancel()
 			}
 		}
+		updated, err := s.queueStore.CancelGatewayFlowJobLocally(ctx, row.ID, ownerKeyID, "canceled_before_bind")
+		if err != nil {
+			if errors.Is(err, queue.ErrJobNotCancellable) && updated != nil {
+				return nil, errConflict("job_not_cancellable", "", fmt.Sprintf("Job '%s' is already in terminal state '%s' and cannot be canceled.", row.ID, updated.State))
+			}
+			return nil, errInternal("Failed to cancel submitting Flow job.")
+		}
+		media.CleanupJobStaging(s.opts.DataDir, row.ID)
+		return updated, nil
 	}
-	return nil, false
+
+	if s.flowClient == nil {
+		return nil, errServiceUnavailable("flow_unavailable", "Google Flow UDS worker is unavailable for cancellation.")
+	}
+
+	fj, err := s.flowClient.CancelJob(ctx, flowJobID, false)
+	if err != nil {
+		var ipcErr *flow.IPCError
+		if errors.As(err, &ipcErr) && ipcErr.Code == "job_not_found" {
+			updated, cErr := s.queueStore.CancelGatewayFlowJobLocally(ctx, row.ID, ownerKeyID, "upstream_flow_job_not_found")
+			if cErr != nil {
+				return nil, errInternal("Failed to cancel orphaned Flow job.")
+			}
+			media.CleanupJobStaging(s.opts.DataDir, row.ID)
+			return updated, nil
+		}
+		// Never silently fall back to Swift .cancel file when Flow UDS is unreachable.
+		return nil, s.mapFlowIPCError(err)
+	}
+
+	meta := s.buildFlowJobMetadata(fj)
+	if fj.State == "canceled" {
+		var errPtr *string
+		if fj.Error != nil && strings.TrimSpace(*fj.Error) != "" {
+			v := s.sanitize(*fj.Error)
+			errPtr = &v
+		}
+		_ = s.queueStore.UpdateFlowJobState(ctx, row.ID, "canceled", nil, errPtr, nil, nil, nil, meta)
+		media.CleanupJobStaging(s.opts.DataDir, row.ID)
+	} else {
+		meta.CancelRequested = true
+		_ = s.queueStore.UpdateFlowJobState(ctx, row.ID, row.State, nil, nil, nil, nil, nil, meta)
+		s.maybeResumeFlowSyncers(row, ownerKeyID)
+	}
+
+	updated, qErr := s.queueStore.GetOwnedJob(ctx, row.ID, ownerKeyID)
+	if qErr != nil || updated == nil {
+		return nil, errInternal("Failed to reload canceled Flow job.")
+	}
+	return updated, nil
 }
 
 func sortedKeys(m map[string]struct{}) []string {

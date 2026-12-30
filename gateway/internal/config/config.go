@@ -155,6 +155,17 @@ func expandHome(p string) string {
 	return p
 }
 
+func normalizeAbsPath(p string) string {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(trimmed); err == nil && abs != "" {
+		return abs
+	}
+	return filepath.Clean(trimmed)
+}
+
 // ValidateRawCLIArgs rejects prohibited remote-bind or public-exposure flags before flag parsing.
 // Handles both double-dash (--flag) and Go single-dash (-flag) syntax.
 func ValidateRawCLIArgs(args []string) error {
@@ -231,11 +242,15 @@ func (o *Options) ValidateAndNormalize() error {
 	}
 	o.TailscaleMode = strings.ToLower(strings.TrimSpace(o.TailscaleMode))
 
-	o.DataDir = ResolveDataDir(o.DataDir)
-	o.ConfigPath = ResolveConfigPath(o.ConfigPath, o.DataDir)
-	o.FlowHomeDir = ResolveFlowHomeDir(o.FlowHomeDir)
-	o.FlowSocketPath = ResolveFlowSocketPath(o.FlowSocketPath, o.FlowHomeDir)
-	o.FlowBinPath = strings.TrimSpace(expandHome(o.FlowBinPath))
+	o.DataDir = normalizeAbsPath(ResolveDataDir(o.DataDir))
+	o.ConfigPath = normalizeAbsPath(ResolveConfigPath(o.ConfigPath, o.DataDir))
+	o.FlowHomeDir = normalizeAbsPath(ResolveFlowHomeDir(o.FlowHomeDir))
+	o.FlowSocketPath = normalizeAbsPath(ResolveFlowSocketPath(o.FlowSocketPath, o.FlowHomeDir))
+	if bin := strings.TrimSpace(expandHome(o.FlowBinPath)); bin != "" {
+		o.FlowBinPath = normalizeAbsPath(bin)
+	} else {
+		o.FlowBinPath = ""
+	}
 
 	if o.AllowedOrigins == nil {
 		o.AllowedOrigins = map[string]struct{}{}

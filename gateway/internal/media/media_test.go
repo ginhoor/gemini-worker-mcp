@@ -428,3 +428,66 @@ func TestOpenWhitelistedAssetBlocksSymlinkDirectoriesAndFIFO(t *testing.T) {
 		t.Fatal("OpenWhitelistedAsset blocked on FIFO (missing O_NONBLOCK!)")
 	}
 }
+
+func TestStagingRelativeDataDirAndIngestRootContainment(t *testing.T) {
+	t.Parallel()
+
+	// 1. StageReferenceImages must ALWAYS return absolute paths even if dataDir is relative.
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	tmpAbs := t.TempDir()
+	relDataDir, err := filepath.Rel(wd, tmpAbs)
+	if err != nil || filepath.IsAbs(relDataDir) {
+		t.Fatalf("expected relative path from wd, got %q err=%v", relDataDir, err)
+	}
+	img := DecodedImage{Bytes: makeValidPNG(16), MimeType: "image/png", Ext: "png"}
+	stagedPaths, cleanup, err := StageReferenceImages(relDataDir, "cccccccccccccccccccccccccccccccc", []DecodedImage{img})
+	if err != nil {
+		t.Fatalf("StageReferenceImages relative dataDir: %v", err)
+	}
+	defer cleanup()
+	if len(stagedPaths) != 1 || !filepath.IsAbs(stagedPaths[0]) {
+		t.Fatalf("expected absolute staged path for relative dataDir, got %v", stagedPaths)
+	}
+
+	// 2. IngestImageFile / IngestVideoFile must reject relative paths, outside-root paths, and symlinks.
+	dataDir := t.TempDir()
+	flowRoot := t.TempDir()
+	outsideRoot := t.TempDir()
+	jobID := "dddddddddddddddddddddddddddddddd"
+
+	insidePNG := filepath.Join(flowRoot, "dl", "ok.png")
+	_ = os.MkdirAll(filepath.Dir(insidePNG), 0o700)
+	_ = os.WriteFile(insidePNG, makeValidPNG(32), 0o600)
+
+	outsidePNG := filepath.Join(outsideRoot, "escape.png")
+	_ = os.WriteFile(outsidePNG, makeValidPNG(32), 0o600)
+
+	symInsidePNG := filepath.Join(flowRoot, "dl", "sym.png")
+	_ = os.Symlink(outsidePNG, symInsidePNG)
+
+	relInsidePNG, _ := filepath.Rel(wd, insidePNG)
+	if _, _, err := IngestImageFile(dataDir, jobID, relInsidePNG, IngestImageMeta{AllowedRoot: flowRoot}); err == nil {
+		t.Fatal("expected relative source path to be rejected by IngestImageFile")
+	}
+	if _, _, err := IngestImageFile(dataDir, jobID, outsidePNG, IngestImageMeta{AllowedRoot: flowRoot}); err == nil {
+		t.Fatal("expected source path outside AllowedRoot to be rejected by IngestImageFile")
+	}
+	if _, _, err := IngestImageFile(dataDir, jobID, symInsidePNG, IngestImageMeta{AllowedRoot: flowRoot}); err == nil {
+		t.Fatal("expected symlink source inside AllowedRoot to be rejected by IngestImageFile")
+	}
+	if entry, fname, err := IngestImageFile(dataDir, jobID, insidePNG, IngestImageMeta{AllowedRoot: flowRoot}); err != nil || entry.Digest == "" || !strings.HasSuffix(fname, ".png") {
+		t.Fatalf("expected valid regular file inside AllowedRoot to ingest cleanly, got entry=%+v fname=%q err=%v", entry, fname, err)
+	}
+
+	// Same containment check for video ingest.
+	outsideMP4 := filepath.Join(outsideRoot, "escape.mp4")
+	mp4Buf := make([]byte, 64)
+	copy(mp4Buf[4:8], "ftyp")
+	_ = os.WriteFile(outsideMP4, mp4Buf, 0o600)
+	if _, _, err := IngestVideoFile(dataDir, jobID, outsideMP4, IngestVideoMeta{AllowedRoot: flowRoot}); err == nil {
+		t.Fatal("expected outside-root video source to be rejected by IngestVideoFile")
+	}
+}

@@ -191,12 +191,16 @@ func StageReferenceImages(dataDir, jobID string, images []DecodedImage) ([]strin
 		return nil, func() {}, errors.New("invalid staging job_id")
 	}
 
-	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+	absDataDir, err := filepath.Abs(dataDir)
+	if err != nil {
+		return nil, func() {}, fmt.Errorf("resolve absolute data dir: %w", err)
+	}
+	if err := os.MkdirAll(absDataDir, 0o700); err != nil {
 		return nil, func() {}, fmt.Errorf("create data dir: %w", err)
 	}
-	resolvedDataDir, err := filepath.EvalSymlinks(dataDir)
-	if err != nil {
-		resolvedDataDir = dataDir
+	resolvedDataDir, err := filepath.EvalSymlinks(absDataDir)
+	if err != nil || !filepath.IsAbs(resolvedDataDir) {
+		resolvedDataDir = absDataDir
 	}
 
 	stagingRoot := filepath.Join(resolvedDataDir, StagingDirName)

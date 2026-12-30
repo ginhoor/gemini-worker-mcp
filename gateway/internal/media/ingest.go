@@ -37,6 +37,7 @@ type IngestImageMeta struct {
 	Quality     string
 	ClipIndex   *int
 	ExportJobID string
+	AllowedRoot string // Optional defense-in-depth root containment directory (e.g., FlowHomeDir)
 }
 
 // IngestVideoMeta supplies optional Flow-reported video metadata during ingestion.
@@ -50,12 +51,43 @@ type IngestVideoMeta struct {
 	ClipIndex       *int
 	ExportJobID     string
 	PreviewPath     string
+	AllowedRoot     string // Optional defense-in-depth root containment directory (e.g., FlowHomeDir)
 }
 
-func openRegularLocalReadOnly(srcPath string, maxBytes int64) (*os.File, int64, error) {
+func isPathWithinRoot(targetPath, rootDir string) bool {
+	if strings.TrimSpace(rootDir) == "" {
+		return true
+	}
+	absRoot, err := filepath.Abs(rootDir)
+	if err != nil {
+		return false
+	}
+	if resolvedRoot, err := filepath.EvalSymlinks(absRoot); err == nil && resolvedRoot != "" {
+		absRoot = resolvedRoot
+	}
+	absTarget, err := filepath.Abs(targetPath)
+	if err != nil {
+		return false
+	}
+	// Resolve parent directory symlinks (leaf is already opened with O_NOFOLLOW).
+	parentDir := filepath.Dir(absTarget)
+	if resolvedParent, err := filepath.EvalSymlinks(parentDir); err == nil && resolvedParent != "" {
+		absTarget = filepath.Join(resolvedParent, filepath.Base(absTarget))
+	}
+	rel, err := filepath.Rel(absRoot, absTarget)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func openRegularLocalReadOnly(srcPath string, maxBytes int64, allowedRoot string) (*os.File, int64, error) {
 	cleaned := strings.TrimSpace(srcPath)
-	if cleaned == "" || strings.ContainsRune(cleaned, '\x00') {
-		return nil, 0, errors.New("invalid source media path")
+	if cleaned == "" || strings.ContainsRune(cleaned, '\x00') || !filepath.IsAbs(cleaned) {
+		return nil, 0, errors.New("invalid source media path: absolute path required")
+	}
+	if !isPathWithinRoot(cleaned, allowedRoot) {
+		return nil, 0, errors.New("source media path outside allowed Flow runtime root")
 	}
 	fd, err := unix.Open(cleaned, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
@@ -158,7 +190,7 @@ func copyStreamToContentAddressed(src *os.File, destDir, suffix string, maxBytes
 // IngestImageFile validates magic bytes (PNG/JPEG/WebP), copies srcPath content-addressed into
 // `<dataDir>/images/<jobID>/<sha256>.<ext>` (0600), and returns a manifest entry.
 func IngestImageFile(dataDir, jobID, srcPath string, meta IngestImageMeta) (queue.ImageManifestEntry, string, error) {
-	src, _, err := openRegularLocalReadOnly(srcPath, MaxImageFileBytes)
+	src, _, err := openRegularLocalReadOnly(srcPath, MaxImageFileBytes, meta.AllowedRoot)
 	if err != nil {
 		return queue.ImageManifestEntry{}, "", err
 	}
@@ -212,7 +244,7 @@ func IngestImageFile(dataDir, jobID, srcPath string, meta IngestImageMeta) (queu
 // `<dataDir>/videos/<jobID>/<sha256>.<ext>` (0600), ingests optional PNG preview into
 // `<previewDigest>.preview.png`, and returns a manifest entry.
 func IngestVideoFile(dataDir, jobID, srcPath string, meta IngestVideoMeta) (queue.VideoManifestEntry, string, error) {
-	src, _, err := openRegularLocalReadOnly(srcPath, MaxVideoFileBytes)
+	src, _, err := openRegularLocalReadOnly(srcPath, MaxVideoFileBytes, meta.AllowedRoot)
 	if err != nil {
 		return queue.VideoManifestEntry{}, "", err
 	}
@@ -240,7 +272,7 @@ func IngestVideoFile(dataDir, jobID, srcPath string, meta IngestVideoMeta) (queu
 
 	var previewDigest *string
 	if strings.TrimSpace(meta.PreviewPath) != "" {
-		if pd, pErr := ingestVideoPreviewPNG(destDir, meta.PreviewPath); pErr == nil && pd != "" {
+		if pd, pErr := ingestVideoPreviewPNG(destDir, meta.PreviewPath, meta.AllowedRoot); pErr == nil && pd != "" {
 			previewDigest = &pd
 		}
 	}
@@ -263,8 +295,8 @@ func IngestVideoFile(dataDir, jobID, srcPath string, meta IngestVideoMeta) (queu
 	}, fname, nil
 }
 
-func ingestVideoPreviewPNG(videoJobDir, srcPath string) (string, error) {
-	src, _, err := openRegularLocalReadOnly(srcPath, MaxPreviewFileBytes)
+func ingestVideoPreviewPNG(videoJobDir, srcPath, allowedRoot string) (string, error) {
+	src, _, err := openRegularLocalReadOnly(srcPath, MaxPreviewFileBytes, allowedRoot)
 	if err != nil {
 		return "", err
 	}

@@ -278,6 +278,13 @@ func (s *Server) mapEnqueueError(err error, key keystore.Record, parentJobID str
 			utc.SecondsUntilNextDay,
 			map[string]any{"x_limit_kind": "daily_media_quota", "x_date_utc": utc.DateString},
 		)
+	case queue.ErrMaxExportsPerJob:
+		return errRateLimited(
+			"key_quota_exceeded",
+			fmt.Sprintf("Per-job secondary export limit (%d) reached for this job.", queue.MaxExportsPerJob),
+			0,
+			map[string]any{"x_limit_kind": "max_exports_per_job"},
+		)
 	default:
 		return errInternal("Failed to enqueue job: " + s.sanitize(err.Error()))
 	}
