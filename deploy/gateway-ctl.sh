@@ -12,16 +12,35 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-GO_BIN="${GO_BIN:-/opt/homebrew/bin/go}"
-if [ ! -x "$GO_BIN" ]; then
-  GO_BIN="$(command -v go || true)"
-fi
+
+find_go_bin() {
+  if [ -n "${GO_BIN:-}" ]; then
+    printf '%s\n' "$GO_BIN"
+    return 0
+  fi
+  if command -v go >/dev/null 2>&1; then
+    command -v go
+    return 0
+  fi
+  local cand
+  for cand in /opt/homebrew/bin/go /usr/local/bin/go; do
+    if [ -x "$cand" ]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
 
 LABEL="io.github.ginhoor.gemini-worker-gateway"
 DEFAULT_HOST="127.0.0.1"
 DEFAULT_PORT="18489"
 DEFAULT_DATA_DIR="${GEMINI_WORKER_DATA_DIR:-$HOME/Library/Application Support/Gemini Worker}"
-DEFAULT_BIN_PATH="$REPO_ROOT/gateway/bin/gemini-worker-gateway"
+if [ -x "$REPO_ROOT/gemini-worker-gateway" ]; then
+  DEFAULT_BIN_PATH="$REPO_ROOT/gemini-worker-gateway"
+else
+  DEFAULT_BIN_PATH="$REPO_ROOT/gateway/bin/gemini-worker-gateway"
+fi
 DEFAULT_PID_FILE="$DEFAULT_DATA_DIR/gateway.pid"
 DEFAULT_LOG_DIR="$HOME/Library/Logs/gemini-worker-gateway"
 
@@ -138,12 +157,26 @@ cmd_build() {
       *) echo "ERROR: unknown build option '$1'" >&2; return 2 ;;
     esac
   done
-  if [ -z "$GO_BIN" ] || [ ! -x "$GO_BIN" ]; then
-    echo "ERROR: Go toolchain not found (checked /opt/homebrew/bin/go and PATH)." >&2
+  if [ ! -f "$REPO_ROOT/gateway/go.mod" ]; then
+    echo "ERROR: gateway/go.mod not found under '$REPO_ROOT' (prebuilt release archives already include gemini-worker-gateway)." >&2
     return 1
   fi
+  local go_bin
+  go_bin="$(find_go_bin || true)"
+  if [ -z "$go_bin" ] || [ ! -x "$go_bin" ]; then
+    echo "ERROR: Go toolchain not found (checked GO_BIN, PATH, /opt/homebrew/bin/go, /usr/local/bin/go)." >&2
+    return 1
+  fi
+  local ldflags="-s -w"
+  if [ -f "$REPO_ROOT/VERSION" ]; then
+    local ver
+    ver="$(tr -d ' \t\r\n' < "$REPO_ROOT/VERSION")"
+    if [ -n "$ver" ]; then
+      ldflags="-s -w -X github.com/ginhoor/gemini-worker-mcp/gateway/internal/config.DefaultVersion=${ver#v}"
+    fi
+  fi
   mkdir -p "$(dirname "$out")"
-  (cd "$REPO_ROOT/gateway" && "$GO_BIN" build -trimpath -o "$out" ./cmd/gemini-worker-gateway)
+  (cd "$REPO_ROOT/gateway" && CGO_ENABLED=0 "$go_bin" build -trimpath -ldflags "$ldflags" -o "$out" ./cmd/gemini-worker-gateway)
   chmod 755 "$out"
   echo "Built $out"
 }

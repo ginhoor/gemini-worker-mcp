@@ -25,8 +25,13 @@ const (
 	DefaultMaxLongConns      = 48
 	DefaultMaxAuditLogBytes  = 5 * 1024 * 1024
 	DefaultShutdownTimeout   = 15 * time.Second
-	DefaultVersion           = "4.0.4-go-p2"
 )
+
+// DefaultVersion is the gateway build version. Release builds inject the exact
+// release version via:
+//
+//	-ldflags "-X github.com/ginhoor/gemini-worker-mcp/gateway/internal/config.DefaultVersion=<ver>"
+var DefaultVersion = "4.1.0"
 
 // Options defines the validated runtime configuration for the HTTP API Gateway.
 type Options struct {

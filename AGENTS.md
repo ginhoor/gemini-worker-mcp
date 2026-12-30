@@ -22,7 +22,10 @@
 
 ```sh
 sh -n scripts/build.sh scripts/install-app.sh scripts/package-release.sh
+bash -n deploy/gateway-ctl.sh
+plutil -lint deploy/io.github.ginhoor.gemini-worker-gateway.plist.template
 swift test -Xswiftc -warnings-as-errors
+(cd gateway && go vet ./... && go test -race -count=1 ./...)
 bash scripts/build.sh --check-only --universal
 node --test adapters/dsh/test_dsh_project.mjs
 python3 -B -m unittest discover -s tests -p 'test_worker.py' -v
@@ -34,5 +37,10 @@ python3 -B -m unittest discover -s tests -p 'test_worker.py' -v
 OUT=$(mktemp -d)
 bash scripts/package-release.sh --version "v$(cat VERSION)" --ad-hoc --universal --out "$OUT"
 git tag -a "v$(cat VERSION)" -m "v$(cat VERSION)" && git push origin "v$(cat VERSION)"
-gh release create "v$(cat VERSION)" "$OUT/Gemini-Worker-v$(cat VERSION)-macos.zip" "$OUT/SHA256SUMS.txt" --title "Gemini Worker v$(cat VERSION)" --generate-notes
+gh release create "v$(cat VERSION)" \
+  "$OUT/Gemini-Worker-v$(cat VERSION)-macos.zip" \
+  "$OUT/gemini-worker-gateway-v$(cat VERSION)-macos.zip" \
+  "$OUT/SHA256SUMS.txt" \
+  --title "Gemini Worker v$(cat VERSION)" \
+  --generate-notes
 ```

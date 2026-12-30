@@ -2,6 +2,8 @@
 
 > **Architecture Decision (Option 1)**: The HTTP API Gateway is implemented as an independent pure-Go module under [`gateway/`](../gateway) (`gemini-worker-gateway`), while Swift `Gemini Worker.app` remains dedicated to macOS Desktop Accessibility execution, SQLite WAL queue consumption, Google Flow MCP upstream orchestration, local CLI, and stdio MCP.
 
+> **Opt-In & Personal Self-Use Boundary**: `gemini-worker-gateway` is **strictly opt-in** (never started by `Gemini Worker.app`), binds **loopback only** (`127.0.0.1` / `::1`), and supports **personal private Tailscale Tailnet (`tailscale serve`) only** — public internet exposure (`0.0.0.0`, `tailscale funnel`, public reverse proxies), multi-user sharing, or commercial reselling are strictly prohibited. All usage remains subject to Google / Gemini Terms of Service and your personal account quota limits.
+
 ## 1. Swift `APIGatewayServer.swift` Disposition
 
 | Component | Status in P2 | Rationale |
@@ -73,10 +75,62 @@
   - Enforces `owner_key_id` (`404` on foreign jobs), strict filename regex (`^[0-9a-f]{64}(\.preview)?\.(png|mp4|gif)$`), raw/encoded traversal refusal, SHA-256 manifest whitelist membership, `O_NOFOLLOW` + non-symlink directory checks, and streaming SHA-256 content verification.
   - Streams via Go `http.ServeContent` with native **HTTP Range 206** (single range, suffix range, `416` on invalid range), `X-Content-Type-Options: nosniff`, and strict `Content-Type` whitelist (`image/png`, `video/mp4`, `image/gif`).
 
-## 4. Build, CLI & Operations Templates
+## 4. Prebuilt Release Archive, Source Build, CLI & Operations Templates
+
+### 4.1 Prebuilt Release Archive (`gemini-worker-gateway-vX.Y.Z-macos.zip`, Recommended)
+
+Starting in **`v4.1.0`**, each GitHub Release ships a standalone Universal 2 (`arm64` + `x86_64`, `CGO_ENABLED=0`, ad-hoc signed) companion archive alongside `Gemini-Worker-vX.Y.Z-macos.zip`, both verified by the release's `SHA256SUMS.txt`:
+
+```text
+gemini-worker-gateway-v4.1.0-macos/
+├── gemini-worker-gateway                                       # Universal 2 pure-Go binary
+├── deploy/
+│   ├── gateway-ctl.sh                                          # Loopback/tailnet-only lifecycle helper
+│   └── io.github.ginhoor.gemini-worker-gateway.plist.template  # LaunchAgent template (unloaded by default)
+└── docs/
+    └── API_GATEWAY_P2.md                                       # This reference
+```
+
+Quick start after downloading `gemini-worker-gateway-v4.1.0-macos.zip` and `SHA256SUMS.txt`:
 
 ```sh
-# Build pure-Go binary
+# 1. Verify archive integrity (if you downloaded both zips, or check the matching line)
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+
+# 2. Extract and clear macOS download quarantine
+unzip gemini-worker-gateway-v4.1.0-macos.zip
+cd gemini-worker-gateway-v4.1.0-macos
+xattr -dr com.apple.quarantine ./gemini-worker-gateway
+
+# 3. Verify version & self-check
+./gemini-worker-gateway version
+./gemini-worker-gateway check
+
+# 4. Issue a personal API key (plaintext printed once to stdout; save immediately)
+./gemini-worker-gateway key create \
+  --key-id dev-mac \
+  --label "Personal Dev Machine" \
+  --scopes "chat,images,videos,jobs:read,usage:read" \
+  --daily-media-quota 30
+
+# 5. Start loopback-only gateway (deploy/gateway-ctl.sh auto-detects ./gemini-worker-gateway)
+bash deploy/gateway-ctl.sh start --host 127.0.0.1 --port 18489
+bash deploy/gateway-ctl.sh status
+
+# 6. Optional: expose ONLY to your private Tailscale Tailnet (never Funnel / public internet)
+# Access over https://<your-mac>.ts.net from your own tailnet devices (start with --trust-proxy)
+bash deploy/gateway-ctl.sh stop
+bash deploy/gateway-ctl.sh start --host 127.0.0.1 --port 18489 --trust-proxy
+bash deploy/gateway-ctl.sh tailscale-serve on --port 18489
+
+# Optional: render LaunchAgent plist template for review before launchctl bootstrap
+bash deploy/gateway-ctl.sh render-plist --out /tmp/io.github.ginhoor.gemini-worker-gateway.plist
+```
+
+### 4.2 Build from Source & Key Management CLI
+
+```sh
+# Build pure-Go binary from repo checkout (CGO_ENABLED=0, injects VERSION via -ldflags)
 bash deploy/gateway-ctl.sh build
 
 # Manage API keys (plaintext printed once to stdout)
