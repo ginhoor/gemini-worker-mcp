@@ -50,6 +50,7 @@ If you subscribe to **Antigravity** / **Gemini** and spend most of your coding t
 
 - **Single Native macOS App (Zero Python / Zero External Runtime)**: The menu-bar queue scheduler, Accessibility runner, CLI, and standard 13-tool **stdio MCP Server** (`health_check`, `submit`, `generate_image`, `generate_video`, `followup`, `status`, `result_by_id`, `recover_answer`, `cancel_job`, `answer_question`, `clear_blocker`, `usage_limits`, `list_jobs`, plus app-only `worker_ui_action`, complete with MCP Tool Annotations, `notifications/cancelled`, `client_action` guidance, and a built-in **SEP-1865 MCP App live side panel** at `ui://gemini-worker/panel.html`) all live inside `/Applications/Gemini Worker.app`.
 - **Quota-Saving Subagent Relay Extensions & Native Hooks**: Ships native relay integrations for **Antigravity** ([extensions/antigravity/](extensions/antigravity/README.md)), **Claude Code**, **Codex** ([extensions/codex/](extensions/codex/README.md): custom `agents/gemini-worker-relay.toml` + non-destructive `hooks.json` merge), and **DSH** ([extensions/dsh/](extensions/dsh/README.md): native Cordis `systemPrompt.context` + `/gemini-worker-relay` commands + skills) via `gemini-worker install-plugin --target <antigravity|claude|codex|dsh|all>`, isolating MCP polling and zero-token `watch` inside lightweight subagents while reusing `subagent_id` + `last_job_id` across turns.
+- **Optional Pure-Go Intranet HTTP API Gateway (`v4.1.0`, Off by Default)**: Ships as a separate standalone Universal 2 (`CGO_ENABLED=0`) companion archive (`gemini-worker-gateway-vX.Y.Z-macos.zip`) providing OpenAI-compatible `/v1/chat/completions` (with SSE keepalives & disconnect cancellation), async `/v1/jobs`, `/v1/images/generations`, `/v1/videos/generations`, and native HTTP Range `206` media streaming over dual-pool WAL SQLite. Hard-enforces loopback-only binding (`127.0.0.1`/`::1`) and personal private Tailscale Tailnet (`tailscale serve`) only — hard-rejects `0.0.0.0`, `tailscale funnel`, public exposure, `mode=task`, host paths, and `# gemini-worker:run`. See [docs/API_GATEWAY_P2.md](docs/API_GATEWAY_P2.md).
 - **Optional Tailscale-Hardened Remote HTTP MCP (Off by Default)**: Run `gemini-worker mcp-http` to access your Mac's Gemini Worker securely from Linux/Windows machines over `tailscale serve` (recommended private tailnet) or `funnel`, guarded by 192-bit hidden path prefix, HMAC-SHA256 short-lived tokens (`gwt1.`, CIDR + `readonly` scope + JTI revocation), Fail2Ban, Origin isolation, session-token binding, and idle auto-shutdown. See [docs/CONTRACTS_AND_LIMITS.md](docs/CONTRACTS_AND_LIMITS.md).
 - **Bilingual i18n (`en` / `zh-Hans`) & Dynamic Custom Models**: Native UI, status hints, usage summaries, and Task `projectPrompt` context adapt automatically to English or Chinese (or follow explicit `"language": "auto" | "en" | "zh"`). Configure future or renamed Gemini models via `custom_models` in Settings or `settings.json` without rebuilding.
 - **Built-In Diagnostics & Safe Defaults**: Run `gemini-worker doctor [--ax]` for redacted environment & AX troubleshooting reports; high-risk `# gemini-worker:run` local script execution is **off by default** (explicit opt-in, process-group isolated, decoupled from command-card Allow All). See [SECURITY.md](SECURITY.md) for the full threat model.
@@ -136,7 +137,7 @@ Gemini Worker interacts with the official Gemini macOS app via native macOS Acce
 
 ### Option A: Download Prebuilt `Gemini Worker.app` from GitHub Releases (Recommended)
 
-1. Download **`Gemini-Worker-vX.Y.Z-macos.zip`** from [Releases](https://github.com/ginhoor/gemini-worker-mcp/releases) (Universal 2 binary for Apple Silicon & Intel, **ad-hoc signed** without Apple Developer ID notarization).
+1. Download **`Gemini-Worker-vX.Y.Z-macos.zip`** from [Releases](https://github.com/ginhoor/gemini-worker-mcp/releases) (Universal 2 binary for Apple Silicon & Intel, **ad-hoc signed** without Apple Developer ID notarization; if you want the optional `v4.1.0+` pure-Go HTTP API Gateway, also download **`gemini-worker-gateway-vX.Y.Z-macos.zip`** and verify against **`SHA256SUMS.txt`**).
 2. Double-click to unzip and drag **`Gemini Worker.app`** into `/Applications`.
 3. Clear macOS download quarantine once before opening:
    ```sh
@@ -218,9 +219,25 @@ WORKER="/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker"
 "$WORKER" api-gateway --host 127.0.0.1 --port 18489
 ```
 
+### Optional: Pure-Go Intranet HTTP API Gateway (`v4.1.0`, Opt-In / Personal Use Only)
+
+Download the companion archive **`gemini-worker-gateway-vX.Y.Z-macos.zip`** (contains Universal 2 `gemini-worker-gateway`, `deploy/gateway-ctl.sh`, and LaunchAgent template) from the same GitHub Release:
+
+```sh
+unzip gemini-worker-gateway-v4.1.0-macos.zip && cd gemini-worker-gateway-v4.1.0-macos
+xattr -dr com.apple.quarantine ./gemini-worker-gateway
+./gemini-worker-gateway version && ./gemini-worker-gateway check
+./gemini-worker-gateway key create --key-id dev-mac --scopes "chat,images,videos,jobs:read,usage:read"
+bash deploy/gateway-ctl.sh start --host 127.0.0.1 --port 18489
+# Optional personal private Tailscale Tailnet only (https://<your-mac>.ts.net; Funnel is hard-refused):
+# bash deploy/gateway-ctl.sh stop && bash deploy/gateway-ctl.sh start --trust-proxy && bash deploy/gateway-ctl.sh tailscale-serve on
+```
+
+> **Security & Self-Use Boundary**: Disabled by default (`Gemini Worker.app` opens zero network ports), strictly loopback-only (`127.0.0.1`/`::1`) or personal private Tailscale Tailnet (`tailscale serve`), hard-refusing `0.0.0.0`, Tailscale Funnel, public internet exposure, `mode=task`, host paths, and `# gemini-worker:run`. Intended strictly for **personal self-use** on your own devices—never share accounts, resell access, or exceed Google Terms of Service and personal account quota limits. See [docs/API_GATEWAY_P2.md](docs/API_GATEWAY_P2.md).
+
 Runtime data (`settings.json`, `queue.sqlite`, `rules.json`, `ready.json`, `usage.json`) is stored in `~/Library/Application Support/Gemini Worker/` (auto-migrated from legacy `Gemini Desktop Worker` on upgrade).
 
-See [README.md](README.md), [docs/CONTRACTS_AND_LIMITS.md](docs/CONTRACTS_AND_LIMITS.md), [docs/API_GATEWAY_P1.md](docs/API_GATEWAY_P1.md), [extensions/antigravity/README.md](extensions/antigravity/README.md), [extensions/codex/README.md](extensions/codex/README.md), [extensions/dsh/README.md](extensions/dsh/README.md), [CHANGELOG.md](CHANGELOG.md), [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [skills/gemini-worker/SKILL.md](skills/gemini-worker/SKILL.md) for full CLI usage, multi-track parallel workflows, SwiftPM development (`swift test -Xswiftc -warnings-as-errors`), Homebrew Cask template (`packaging/homebrew/gemini-worker.rb`), and zero-token `watch` integration.
+See [README.md](README.md), [docs/CONTRACTS_AND_LIMITS.md](docs/CONTRACTS_AND_LIMITS.md), [docs/API_GATEWAY_P2.md](docs/API_GATEWAY_P2.md), [docs/API_GATEWAY_P1.md](docs/API_GATEWAY_P1.md), [extensions/antigravity/README.md](extensions/antigravity/README.md), [extensions/codex/README.md](extensions/codex/README.md), [extensions/dsh/README.md](extensions/dsh/README.md), [CHANGELOG.md](CHANGELOG.md), [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), and [skills/gemini-worker/SKILL.md](skills/gemini-worker/SKILL.md) for full CLI usage, multi-track parallel workflows, SwiftPM/Go development (`swift test -Xswiftc -warnings-as-errors` & `cd gateway && go test -race ./...`), Homebrew Cask template (`packaging/homebrew/gemini-worker.rb`), and zero-token `watch` integration.
 
 ## Security Guardrails (v4.0.0 · Out-of-Model Safety vs Generic GUI Agents)
 

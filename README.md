@@ -74,6 +74,7 @@
   - **安全默认项与直通审批策略**：高风险的 `# gemini-worker:run` 本机脚本执行**默认关闭**（需在设置中显式开启，且与「全部自动允许」独立解耦；运行时使用独立进程组并在超时时清理整个子进程树）；Gemini 内嵌授权采用纯用户掌控的二元策略——开启「全部自动允许」时直通放行不做二次内容校验，关闭时不自动点击也不弹二次审核窗、全部交由用户在 Gemini 客户端内处理（部分 macOS Accessibility 自动化与本机标记脚本代码直接借鉴/改编并致敬 MIT 开源项目 [`vorojar/gemini-ax`](https://github.com/vorojar/gemini-ax)）。
   - **SEP-1865 MCP App 实时侧栏面板（`ui://gemini-worker/panel.html`）**：内置零依赖交互式 HTML 面板（适配深浅色主题与中英双语），在 Antigravity 侧边栏直接打开即可查看实时并发队列、5 小时/每周额度进度条、近期任务历史，并支持带二次人工确认的「取消任务」与「解除 UI 阻塞」。
 - **极省主会话配额的轻量 Subagent 转发插件 + 原生 Hook / Cordis 复用**：支持 **Antigravity**（[extensions/antigravity/](extensions/antigravity/README.md)，通过 `agy plugin validate --strict`）、**Claude Code**、**Codex**（[extensions/codex/](extensions/codex/README.md)，自定义 `agents/gemini-worker-relay.toml` + 非破坏合并 `hooks.json`）与 **DSH**（[extensions/dsh/](extensions/dsh/README.md)，原生 Cordis 插件 `systemPrompt.context` + `/gemini-worker-relay` 命令 + Skills），一键 `gemini-worker install-plugin --target <antigravity|claude|codex|dsh|all>` 将 MCP 派单与零 Token `watch` 隔离在轻量/低推理子代理中，大幅降低主会话大上下文配额消耗；配合 `/gemini-worker-relay` 与 `/gemini-worker-off` 随时开关。
+- **可选纯 Go 内网 HTTP API 网关（`v4.1.0` · 默认关闭 Opt-In）**：随 Release 额外提供独立零依赖纯 Go（`CGO_ENABLED=0`）Universal 2 归档 `gemini-worker-gateway-vX.Y.Z-macos.zip`，兼容 OpenAI `/v1/chat/completions`（含 SSE 心跳与断连取消）、`/v1/jobs` 异步长轮询、`/v1/images/generations`、`/v1/videos/generations` 与原生 HTTP Range `206` 流式媒体下载。强制仅绑定本机回环（`127.0.0.1`/`::1`），仅支持个人私有 Tailscale Tailnet（`tailscale serve`），硬拒绝 `0.0.0.0`、`tailscale funnel` 及任何公网暴露；硬阻断 `mode=task`、宿主机路径与 `# gemini-worker:run`。详见 [docs/API_GATEWAY_P2.md](docs/API_GATEWAY_P2.md)。
 - **可选 Tailscale 加固远程 HTTP MCP（默认关闭）**：通过 `gemini-worker mcp-http` 提供纯 Swift 零依赖 Streamable HTTP MCP，内置 192-bit 隐藏路径、无状态 HMAC-SHA256 短命子令牌（支持 CIDR 绑定、`readonly` 只读沙盒与 JTI 秒级吊销）、滑动窗口 Fail2Ban、Origin 防 CSRF/DNS Rebinding、会话令牌指纹绑定与空闲自动关停，配合 `tailscale serve`（推荐私有 Tailnet）或 `funnel` 实现 Linux/Windows 远程调用家里 Mac 上的官方 Gemini 客户端。
 - **完备的状态契约与锁边界**：所有任务结果附带结构化 `client_action` 字段（明确区分 `recover_or_inspect_do_not_resend`、`ask_user_before_clear_blocker`、`inspect_workspace_before_retry` 等下一步动作），完整状态机、锁与上限规范见 [docs/CONTRACTS_AND_LIMITS.md](docs/CONTRACTS_AND_LIMITS.md)。
 - **一键诊断与统一日志**：新增 `gemini-worker doctor [--ax]` 输出脱敏环境与 AX 结构诊断报告（方便自助排障与提 Issue），运行日志统一输出至 `os.Logger` 与轮转文件 `~/Library/Logs/Gemini Worker/worker.log`。
@@ -152,7 +153,7 @@ Gemini Worker 通过 macOS 原生辅助功能（Accessibility API）读写和点
 
 ### 第 1 步：下载并安装单个 `Gemini Worker.app`（推荐，免编译、零 Python）
 
-1. 前往本仓库 [Releases](https://github.com/ginhoor/gemini-worker-mcp/releases) 下载最新版的 **`Gemini-Worker-vX.Y.Z-macos.zip`**（Universal 2 通用二进制，支持 Apple Silicon 与 Intel，采用免费 **ad-hoc 签名**，无 Apple Developer ID 公证）。
+1. 前往本仓库 [Releases](https://github.com/ginhoor/gemini-worker-mcp/releases) 下载最新版的 **`Gemini-Worker-vX.Y.Z-macos.zip`**（Universal 2 通用二进制，支持 Apple Silicon 与 Intel，采用免费 **ad-hoc 签名**，无 Apple Developer ID 公证；如需使用 `v4.1.0+` 可选纯 Go HTTP API 网关，可按需一并下载配套的 **`gemini-worker-gateway-vX.Y.Z-macos.zip`**，并使用同页 **`SHA256SUMS.txt`** 校验）。
 2. 双击解压得到 **`Gemini Worker.app`**，直接拖入 `/Applications`（应用程序）文件夹。
 3. 首次打开前，在终端执行一次解除 macOS 下载隔离属性（避免 Gatekeeper 拦截）：
    ```sh
@@ -228,6 +229,29 @@ claude mcp add --transport stdio gemini_worker -- "/Applications/Gemini Worker.a
   "/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker" connect agy --remove     # 无损回滚
   ```
 - **极简纯 CLI + Skill 路线（零常驻 MCP 进程、零空闲 Tool Schema Token）**：如果宿主 Agent 已有终端执行能力，仅运行 `install-cli` + `sync-skills` 即可直接通过 `gemini-worker submit` / `watch` / `result` 协作，无需挂载 MCP Server。
+
+### 可选：`v4.1.0` 纯 Go 内网 HTTP API 网关（默认关闭 / 仅限个人私有自用）
+
+如果需要用标准 OpenAI SDK、异步 Jobs 或局域网个人设备调用家里 Mac 的 Gemini Worker，可从 Release 下载配套归档 **`gemini-worker-gateway-vX.Y.Z-macos.zip`**（含 Universal 2 `gemini-worker-gateway`、`deploy/gateway-ctl.sh` 与 LaunchAgent 模板）：
+
+```sh
+unzip gemini-worker-gateway-v4.1.0-macos.zip && cd gemini-worker-gateway-v4.1.0-macos
+xattr -dr com.apple.quarantine ./gemini-worker-gateway
+./gemini-worker-gateway version && ./gemini-worker-gateway check
+
+# 签发个人 API Key（明文仅打印一次，磁盘仅存加盐 HMAC-SHA256 摘要）
+./gemini-worker-gateway key create --key-id dev-mac --scopes "chat,images,videos,jobs:read,usage:read"
+
+# 仅绑定本机回环启动（默认 127.0.0.1:18489）
+bash deploy/gateway-ctl.sh start --host 127.0.0.1 --port 18489
+
+# 可选：仅向个人私有 Tailscale Tailnet 暴露（通过 https://<your-mac>.ts.net 访问，严禁 Funnel）
+bash deploy/gateway-ctl.sh stop
+bash deploy/gateway-ctl.sh start --host 127.0.0.1 --port 18489 --trust-proxy
+bash deploy/gateway-ctl.sh tailscale-serve on --port 18489
+```
+
+> **安全与自用边界声明**：HTTP API 网关默认关闭（`Gemini Worker.app` 零网络监听端口），仅允许本机回环（`127.0.0.1` / `::1`）或个人私有 Tailscale Tailnet（`tailscale serve`）访问，**硬拒绝 `0.0.0.0`、Tailscale Funnel 及任何公网暴露**；HTTP 接口完全禁止 `mode=task`、宿主机文件系统路径与 `# gemini-worker:run` 执行。本功能**仅限个人自有设备合规自用**，严禁多人共享、对外转售或规避 Google 服务条款与个人账号配额限制。完整接口与运维说明见 [docs/API_GATEWAY_P2.md](docs/API_GATEWAY_P2.md)。
 
 #### 可选：从 Linux / Windows 远程连回本机 Mac（Tailscale 加固 HTTP MCP，默认关闭）
 
@@ -369,7 +393,7 @@ WORKER="/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker"
 "$WORKER" relay-hook [--harness antigravity|claude|codex|dsh]                      # 原生 PreInvocation / UserPromptSubmit / DSH 转发 Hook
 "$WORKER" mcp-http <init|token|revoke|serve|serve-ts|funnel>                 # 可选加固远程 HTTP MCP（默认关闭）
 "$WORKER" api-key <create|list|revoke>                                       # 签发/查看/吊销摘要存储的 HTTP API Key
-"$WORKER" api-gateway --host 127.0.0.1 --port 18489                          # 可选仅回环 OpenAI 兼容与异步 Jobs HTTP 网关（详见 docs/API_GATEWAY_P1.md）
+"$WORKER" api-gateway --host 127.0.0.1 --port 18489                          # 旧版 Swift Phase 1 回退入口（已弃用，推荐使用独立纯 Go gemini-worker-gateway，详见 docs/API_GATEWAY_P2.md）
 ```
 
 ---
@@ -393,7 +417,10 @@ WORKER="/Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker"
 
 ```sh
 sh -n scripts/build.sh scripts/install-app.sh scripts/package-release.sh
+bash -n deploy/gateway-ctl.sh
+plutil -lint deploy/io.github.ginhoor.gemini-worker-gateway.plist.template
 swift test -Xswiftc -warnings-as-errors
+(cd gateway && go vet ./... && go test -race -count=1 ./...)
 bash scripts/build.sh --check-only --universal
 node --test adapters/dsh/test_dsh_project.mjs
 python3 -B -m unittest discover -s tests -p 'test_worker.py' -v
@@ -413,7 +440,7 @@ agy plugin validate --strict extensions/antigravity
   - **Freefall 风格 `--dry-run` 预检 + 双击 `Esc` 全局急停**：`submit` / `image` / `video` / `followup` 均支持零副作用只读预检；双击物理 `Esc`（80–350ms）立即暂停派单并中止在途 AX 等待循环。
   - **DeskDive 风格本地物理确认门禁（可选开关）**：在设置中开启 `physical_confirm_gate` 后，清空非空用户草稿必须由本地物理鼠标点击确认（拒绝 `AXPress` 与合成 `CGEventPost`，30s 超时自动 Fail-Closed）。
 - **外部输出视为不可信文本**：Gemini 返回的 `answer` 不应直接当作特权命令执行，仍应由主 Agent 或人工审阅验收。
-- **仅操作官方桌面端界面**：本项目不逆向私有 API、不保存或转发账号凭据；但仍请遵守 Google / Gemini 的服务条款，合理控制并发与使用频率。
+- **仅操作官方桌面端界面与严格个人自用边界**：本项目不逆向私有 API、不保存或转发账号凭据；可选 HTTP API 网关默认关闭、强制仅本机回环或个人私有 Tailscale 内网（硬禁公网 Funnel 暴露），严禁对外共享/转售，请严格遵守 Google / Gemini 服务条款与个人账号配额限制。
 
 ---
 

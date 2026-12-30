@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v3.1.0)'
+        description: 'Release tag (e.g. v4.1.0)'
         required: true
         type: string
 
@@ -23,27 +23,46 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Resolve release tag & verify VERSION
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '^1.26.0'
+          cache-dependency-path: gateway/go.sum
+
+      - name: Resolve release tag & verify VERSION consistency
         id: meta
         run: |
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
           VER="${TAG#v}"
           FILE_VER=$(tr -d ' \t\r\n' < VERSION)
+          SWIFT_VER=$(awk -F'"' '/^let workerAppVersion = / {print $2; exit}' App/L10n.swift)
+          GO_VER=$(awk -F'"' '/^[[:space:]]*(var[[:space:]]+)?DefaultVersion[[:space:]]*=/ {print $2; exit}' gateway/internal/config/config.go)
           if [[ "$VER" != "$FILE_VER" ]]; then
             echo "Tag version ($VER) does not match VERSION ($FILE_VER)" >&2
+            exit 1
+          fi
+          if [[ "$VER" != "$SWIFT_VER" ]]; then
+            echo "Tag version ($VER) does not match App/L10n.swift ($SWIFT_VER)" >&2
+            exit 1
+          fi
+          if [[ "$VER" != "$GO_VER" ]]; then
+            echo "Tag version ($VER) does not match gateway/internal/config/config.go ($GO_VER)" >&2
             exit 1
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VER" >> "$GITHUB_OUTPUT"
 
-      - name: Run SwiftPM & integration tests
+      - name: Run SwiftPM, Go Gateway & integration tests
         run: |
           sh -n scripts/build.sh scripts/install-app.sh scripts/package-release.sh
+          bash -n deploy/gateway-ctl.sh
+          plutil -lint deploy/io.github.ginhoor.gemini-worker-gateway.plist.template
           swift test -Xswiftc -warnings-as-errors
+          (cd gateway && go version && go vet ./... && go test -race -count=1 ./...)
           node --test adapters/dsh/test_dsh_project.mjs
           python3 -B -m unittest discover -s tests -p 'test_worker.py' -v
 
-      - name: Package Universal 2 macOS release archive
+      - name: Package Universal 2 macOS release archives
         run: |
           bash scripts/package-release.sh \
             --version "${{ steps.meta.outputs.tag }}" \
@@ -56,6 +75,7 @@ jobs:
         with:
           subject-path: |
             dist-release/Gemini-Worker-${{ steps.meta.outputs.tag }}-macos.zip
+            dist-release/gemini-worker-gateway-${{ steps.meta.outputs.tag }}-macos.zip
             dist-release/SHA256SUMS.txt
 
       - name: Publish GitHub Release
@@ -64,6 +84,7 @@ jobs:
         run: |
           gh release create "${{ steps.meta.outputs.tag }}" \
             "dist-release/Gemini-Worker-${{ steps.meta.outputs.tag }}-macos.zip" \
+            "dist-release/gemini-worker-gateway-${{ steps.meta.outputs.tag }}-macos.zip" \
             "dist-release/SHA256SUMS.txt" \
             --title "Gemini Worker ${{ steps.meta.outputs.tag }}" \
             --generate-notes
