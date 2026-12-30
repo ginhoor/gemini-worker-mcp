@@ -62,18 +62,28 @@
 - `GET /v1/jobs/{job_id}` — Status/result with long-polling (`?wait=0..30` or `?wait_seconds=0..30`) and sanitized relative `media` URLs.
 - `DELETE /v1/jobs/{job_id}` & `POST /v1/jobs/{job_id}/cancel` — Tenant-isolated cancellation.
 
-### P2 Multimodal & Streaming Media Endpoints
+### P2 Multimodal, Google Flow UDS IPC v1 & Streaming Media Endpoints
+- **Resident Google Flow UDS IPC v1 Integration (Zero Per-Job MCP Subprocess Spawn)**:
+  - Both `gemini-worker-gateway` (Go `net.Dial("unix", worker.sock)`) and `Gemini Worker.app` (`App/GoogleFlowUpstream.swift`) talk directly to `google-flow-mcp`'s resident `0600` Unix Domain Socket (`GOOGLE_FLOW_WORKER_SOCK`, default `~/Library/Application Support/Google Flow Worker/worker.sock`), waking the daemon on demand via `google-flow-mcp ensure-worker` without implicitly launching Chrome.
+  - `provider=auto` automatically falls back **once** to Gemini App when Flow UDS is unavailable, blocked, or out of credits (never re-submitting `unconfirmed` jobs to prevent double charging).
+  - Read-only `GET /v1/health` and `GET /v1/usage` expose a sanitized `upstream_flow` snapshot (via live UDS `GET /v1/health` when `worker.sock` is active, or local read-only `credits.json` + `ready.json` otherwise — never spawning `ensure-worker` or Chrome).
 - `POST /v1/images/generations` (`images` / `media` scope):
   - Supports `provider=auto|flow|gemini`, `aspect_ratio` / standard `size`, `response_format=url|b64_json`, sync default (`200 OK`) or `async: true` (`202 Accepted`).
+  - Google Flow extensions: `flow_model` (`nano-banana-3` | `nano-banana-2.1` | `nano-banana-2-lite`), `resolution` (`1K` | `2K`), `thinking` (`low` | `medium` | `high`), `download_quality` (`original` | `1k` | `2k` | `4k` | `8k`), `n` (`1..4`), `max_credits` (`0..10000`).
   - Inline Base64 `reference_images`: strict PNG/JPEG/WebP magic-byte validation, max `8 MiB` per image / `16 MiB` total / max `4` images; hard-rejects `file://` and HTTP(S) URLs; stages into `<dataDir>/gateway-staging/<job_id>/` (`0700`/`0600`) and cleans up automatically on error, cancel, completion, or background terminal GC.
   - Enforces atomic UTC `daily_media_quota` (`429` when exhausted).
-  - Returns safe relative gateway paths `/v1/jobs/{job_id}/media/{sha256}.png`.
+  - Returns safe relative gateway paths `/v1/jobs/{job_id}/media/{sha256}.{png|jpg|webp}`.
 - `POST /v1/videos/generations` (`videos` / `media` scope):
-  - Default asynchronous **`202 Accepted`**; supports `provider=auto|flow|gemini`, `aspect_ratio=16:9|9:16`, `format=video|gif`, `duration`, and inline Base64 `start_frame` / `end_frame` / `reference_images` with identical magic-byte/size/sandbox protections.
-  - Completed jobs expose `/v1/jobs/{job_id}/media/{digest}.mp4` and `/v1/jobs/{job_id}/media/{previewDigest}.preview.png`.
+  - Default asynchronous **`202 Accepted`**; supports `provider=auto|flow|gemini`, `aspect_ratio=16:9|9:16`, `format=video|gif`, `duration` (`3..15` for Flow; `10|15` for Gemini), and inline Base64 `start_frame` / `end_frame` / `reference_images` with identical magic-byte/size/sandbox protections.
+  - Google Flow extensions: `flow_model` (`omni` | `veo-lite` | `veo-lite-lp`), `resolution` (`360p` | `720p`), `download_quality` (`original` | `gif` | `360p` | `720p` | `1080p` | `4k`), `n` (`1..4`), `max_credits` (`0..10000`). When `start_frame` (and optional `end_frame`) is supplied on Flow, automatically routes to UDS `POST /v1/jobs/animate`.
+  - Completed jobs expose `progress`, `estimated_credits`, `credits_after`, `exports[]`, `blocked_reason`, and `/v1/jobs/{job_id}/media/{digest}.mp4` + `/v1/jobs/{job_id}/media/{previewDigest}.preview.png`.
+- `POST /v1/jobs/{job_id}/export` (`videos` scope for video jobs, `images` scope for image jobs):
+  - Enqueues secondary high-resolution / upscaled exports (`clip_index`, `quality`: `720p|1080p|4k|8k|gif|original|1k|2k`, optional tenant-scoped `request_id` / `Idempotency-Key`, optional `wait_seconds=0..30`) on an owned completed Flow job.
+  - Enforces strict `owner_key_id` isolation (`404` on foreign jobs), blocks local `output_dir`/path fields (`400`), and ingests completed exports content-addressed into the source job's whitelisted media manifest for Range 206 download via `GET /v1/jobs/{job_id}/media/{filename}`.
 - `GET` / `HEAD /v1/jobs/{job_id}/media/{filename}`:
-  - Enforces `owner_key_id` (`404` on foreign jobs), strict filename regex (`^[0-9a-f]{64}(\.preview)?\.(png|mp4|gif)$`), raw/encoded traversal refusal, SHA-256 manifest whitelist membership, `O_NOFOLLOW` + non-symlink directory checks, and streaming SHA-256 content verification.
-  - Streams via Go `http.ServeContent` with native **HTTP Range 206** (single range, suffix range, `416` on invalid range), `X-Content-Type-Options: nosniff`, and strict `Content-Type` whitelist (`image/png`, `video/mp4`, `image/gif`).
+  - Enforces `owner_key_id` (`404` on foreign jobs), strict filename regex (`^[0-9a-f]{64}(\.preview)?\.(png|jpg|webp|mp4|gif)$`), raw/encoded traversal refusal, SHA-256 manifest whitelist membership, `O_NOFOLLOW` + non-symlink directory checks, and streaming SHA-256 content verification.
+  - Streams via Go `http.ServeContent` with native **HTTP Range 206** (single range, suffix range, `416` on invalid range), `X-Content-Type-Options: nosniff`, and strict `Content-Type` whitelist (`image/png`, `image/jpeg`, `image/webp`, `video/mp4`, `image/gif`).
+- **Google Flow Error Mapping (All Sanitized)**: `429 credits_exhausted` (with `credits_reset_text`), `503 flow_blocked` / `flow_unavailable` / `flow_uds_unavailable`, `422 credit_cap_exceeded` / `unsupported_export` / `invalid_request`, `409 idempotency_conflict` / `busy`.
 
 ## 4. Prebuilt Release Archive, Source Build, CLI & Operations Templates
 

@@ -40,9 +40,14 @@ type testEnv struct {
 func newTestEnv(t *testing.T, mutateOpts func(*config.Options)) *testEnv {
 	t.Helper()
 	dir := t.TempDir()
+	flowHome := filepath.Join(dir, "flow-home")
 	opts := config.DefaultOptions()
 	opts.DataDir = dir
 	opts.ConfigPath = filepath.Join(dir, "settings.json")
+	opts.FlowHomeDir = flowHome
+	opts.FlowSocketPath = filepath.Join(flowHome, "w.sock")
+	opts.FlowBinPath = ""
+	opts.DisableFlowDiscovery = true
 	opts.Port = 0
 	opts.KeepaliveInterval = 120 * time.Millisecond
 	opts.WaitTimeout = 5 * time.Second
@@ -936,7 +941,11 @@ func TestSlowPostBodyReadTimeoutReleasesShortGate(t *testing.T) {
 
 func TestFlowMediaPreflightBypassAndGeminiGateMatrix(t *testing.T) {
 	t.Parallel()
-	env := newTestEnv(t, nil)
+	mockFlow := newMockFlowUDS(t)
+	env := newTestEnv(t, func(o *config.Options) {
+		o.FlowHomeDir = mockFlow.homeDir
+		o.FlowSocketPath = mockFlow.sockPath
+	})
 
 	writeReady := func(state string, quotaExhausted, flowCircuitOpen bool) {
 		b, _ := json.Marshal(map[string]any{

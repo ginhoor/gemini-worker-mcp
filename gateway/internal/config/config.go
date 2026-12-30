@@ -35,34 +35,42 @@ var DefaultVersion = "4.1.0"
 
 // Options defines the validated runtime configuration for the HTTP API Gateway.
 type Options struct {
-	Host              string
-	Port              int
-	DataDir           string
-	ConfigPath        string
-	TrustProxy        bool
-	TailscaleMode     string // "", "off", "none", or "serve" ONLY; "funnel" is hard-rejected.
-	AllowedOrigins    map[string]struct{}
-	MaxJSONBodyBytes  int64
-	MaxMediaBodyBytes int64
-	ReadHeaderTimeout time.Duration
-	BodyReadTimeout   time.Duration
-	WaitTimeout       time.Duration
-	KeepaliveInterval time.Duration
-	MaxShortRequests  int
-	MaxLongConns      int
-	MaxAuditLogBytes  int64
-	ShutdownTimeout   time.Duration
-	Version           string
+	Host                 string
+	Port                 int
+	DataDir              string
+	ConfigPath           string
+	FlowHomeDir          string // Google Flow Worker runtime home (default $GOOGLE_FLOW_WORKER_HOME or ~/Library/Application Support/Google Flow Worker)
+	FlowSocketPath       string // Google Flow UDS socket path (default $GOOGLE_FLOW_WORKER_SOCK or <FlowHomeDir>/worker.sock)
+	FlowBinPath          string // Optional explicit path to google-flow-mcp binary (empty = auto-discover)
+	DisableFlowDiscovery bool   // Test-only guardrail to prevent probing host-installed google-flow-mcp
+	TrustProxy           bool
+	TailscaleMode        string // "", "off", "none", or "serve" ONLY; "funnel" is hard-rejected.
+	AllowedOrigins       map[string]struct{}
+	MaxJSONBodyBytes     int64
+	MaxMediaBodyBytes    int64
+	ReadHeaderTimeout    time.Duration
+	BodyReadTimeout      time.Duration
+	WaitTimeout          time.Duration
+	KeepaliveInterval    time.Duration
+	MaxShortRequests     int
+	MaxLongConns         int
+	MaxAuditLogBytes     int64
+	ShutdownTimeout      time.Duration
+	Version              string
 }
 
 // DefaultOptions returns secure loopback-only defaults.
 func DefaultOptions() Options {
 	dataDir := ResolveDataDir("")
+	flowHome := ResolveFlowHomeDir("")
 	return Options{
 		Host:              DefaultHost,
 		Port:              DefaultPort,
 		DataDir:           dataDir,
 		ConfigPath:        ResolveConfigPath("", dataDir),
+		FlowHomeDir:       flowHome,
+		FlowSocketPath:    ResolveFlowSocketPath("", flowHome),
+		FlowBinPath:       "",
 		TrustProxy:        false,
 		TailscaleMode:     "",
 		AllowedOrigins:    map[string]struct{}{},
@@ -78,6 +86,32 @@ func DefaultOptions() Options {
 		ShutdownTimeout:   DefaultShutdownTimeout,
 		Version:           DefaultVersion,
 	}
+}
+
+// ResolveFlowHomeDir resolves the Google Flow Worker runtime home, honoring GOOGLE_FLOW_WORKER_HOME.
+func ResolveFlowHomeDir(explicit string) string {
+	if trimmed := strings.TrimSpace(explicit); trimmed != "" {
+		return expandHome(trimmed)
+	}
+	if env := strings.TrimSpace(os.Getenv("GOOGLE_FLOW_WORKER_HOME")); env != "" {
+		return expandHome(env)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "."
+	}
+	return filepath.Join(home, "Library", "Application Support", "Google Flow Worker")
+}
+
+// ResolveFlowSocketPath resolves worker.sock path, honoring explicit override and GOOGLE_FLOW_WORKER_SOCK.
+func ResolveFlowSocketPath(explicit, flowHome string) string {
+	if trimmed := strings.TrimSpace(explicit); trimmed != "" {
+		return expandHome(trimmed)
+	}
+	if env := strings.TrimSpace(os.Getenv("GOOGLE_FLOW_WORKER_SOCK")); env != "" {
+		return expandHome(env)
+	}
+	return filepath.Join(flowHome, "worker.sock")
 }
 
 // ResolveDataDir resolves the Gemini Worker runtime data directory, honoring GEMINI_WORKER_DATA_DIR.
@@ -199,6 +233,9 @@ func (o *Options) ValidateAndNormalize() error {
 
 	o.DataDir = ResolveDataDir(o.DataDir)
 	o.ConfigPath = ResolveConfigPath(o.ConfigPath, o.DataDir)
+	o.FlowHomeDir = ResolveFlowHomeDir(o.FlowHomeDir)
+	o.FlowSocketPath = ResolveFlowSocketPath(o.FlowSocketPath, o.FlowHomeDir)
+	o.FlowBinPath = strings.TrimSpace(expandHome(o.FlowBinPath))
 
 	if o.AllowedOrigins == nil {
 		o.AllowedOrigins = map[string]struct{}{}

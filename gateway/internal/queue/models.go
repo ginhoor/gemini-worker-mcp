@@ -84,11 +84,40 @@ type ImageManifest struct {
 }
 
 type ImageManifestEntry struct {
-	Digest     string  `json:"digest"`
-	Width      int     `json:"width"`
-	Height     int     `json:"height"`
-	Size       int     `json:"size"`
-	ExportPath *string `json:"exportPath,omitempty"`
+	Digest        string  `json:"digest"`
+	FileExtension string  `json:"fileExtension,omitempty"` // default "png"; allows "png", "jpg", "webp"
+	MimeType      string  `json:"mimeType,omitempty"`      // default "image/png"
+	Width         int     `json:"width"`
+	Height        int     `json:"height"`
+	Size          int     `json:"size"`
+	Quality       string  `json:"quality,omitempty"`
+	ClipIndex     *int    `json:"clipIndex,omitempty"`
+	ExportJobID   string  `json:"exportJobId,omitempty"`
+	ExportPath    *string `json:"exportPath,omitempty"`
+}
+
+// ResolvedExtension returns the lowercase normalized image extension ("png", "jpg", or "webp").
+func (e ImageManifestEntry) ResolvedExtension() string {
+	switch strings.ToLower(strings.TrimSpace(e.FileExtension)) {
+	case "jpg", "jpeg":
+		return "jpg"
+	case "webp":
+		return "webp"
+	default:
+		return "png"
+	}
+}
+
+// ResolvedMimeType returns the strict whitelisted MIME type for this image manifest entry.
+func (e ImageManifestEntry) ResolvedMimeType() string {
+	switch e.ResolvedExtension() {
+	case "jpg":
+		return "image/jpeg"
+	case "webp":
+		return "image/webp"
+	default:
+		return "image/png"
+	}
 }
 
 // VideoManifest matches Swift App/ReplyVideos.swift Codable JSON.
@@ -108,7 +137,66 @@ type VideoManifestEntry struct {
 	HasAudio        bool    `json:"hasAudio"`
 	Size            int     `json:"size"`
 	PreviewDigest   *string `json:"previewDigest,omitempty"`
+	Quality         string  `json:"quality,omitempty"`
+	ClipIndex       *int    `json:"clipIndex,omitempty"`
+	ExportJobID     string  `json:"exportJobId,omitempty"`
 	ExportPath      *string `json:"exportPath,omitempty"`
+}
+
+// FlowExportRecord stores sanitized metadata for a secondary Google Flow export on a job.
+// Host filesystem paths are never stored here.
+type FlowExportRecord struct {
+	ExportJobID     string  `json:"export_job_id"`
+	FlowExportJobID string  `json:"flow_export_job_id,omitempty"`
+	RequestID       string  `json:"request_id,omitempty"`
+	ClipIndex       int     `json:"clip_index"`
+	Quality         string  `json:"quality"`
+	State           string  `json:"state"`
+	SelectedOption  *string `json:"selected_option,omitempty"`
+	Filename        string  `json:"filename,omitempty"`
+	DownloadURL     string  `json:"download_url,omitempty"`
+	PreviewURL      string  `json:"preview_image_url,omitempty"`
+	MimeType        string  `json:"mime_type,omitempty"`
+	Width           int     `json:"width,omitempty"`
+	Height          int     `json:"height,omitempty"`
+	DurationSeconds float64 `json:"duration_seconds,omitempty"`
+	Bytes           int64   `json:"bytes,omitempty"`
+	SHA256          string  `json:"sha256,omitempty"`
+	Error           *string `json:"error,omitempty"`
+	ErrorCode       *string `json:"error_code,omitempty"`
+	CreatedAt       int64   `json:"created_at"`
+	CompletedAt     *int64  `json:"completed_at,omitempty"`
+}
+
+// FlowJobMetadata holds Google Flow execution & export telemetry persisted inside request["gateway_flow"].
+type FlowJobMetadata struct {
+	FlowJobID        string             `json:"flow_job_id,omitempty"`
+	FlowKind         string             `json:"flow_kind,omitempty"`
+	FlowState        string             `json:"flow_state,omitempty"`
+	Progress         *string            `json:"progress,omitempty"`
+	EstimatedCredits *int               `json:"estimated_credits,omitempty"`
+	CreditsAfter     *int               `json:"credits_after,omitempty"`
+	CreditsRemaining *int               `json:"credits_remaining,omitempty"`
+	CreditsResetText *string            `json:"credits_reset_text,omitempty"`
+	BlockedReason    *string            `json:"blocked_reason,omitempty"`
+	ErrorCode        *string            `json:"error_code,omitempty"`
+	ClientAction     string             `json:"client_action,omitempty"`
+	FlowModel        string             `json:"flow_model,omitempty"`
+	Resolution       string             `json:"resolution,omitempty"`
+	DownloadQuality  string             `json:"download_quality,omitempty"`
+	ClipCount        int                `json:"clip_count,omitempty"`
+	Exports          []FlowExportRecord `json:"exports,omitempty"`
+}
+
+// ExtractFlowJobMetadata decodes gateway_flow metadata from a job's request JSON if present.
+func ExtractFlowJobMetadata(rawRequest string) *FlowJobMetadata {
+	var wrapper struct {
+		GatewayFlow *FlowJobMetadata `json:"gateway_flow"`
+	}
+	if err := json.Unmarshal([]byte(rawRequest), &wrapper); err != nil {
+		return nil
+	}
+	return wrapper.GatewayFlow
 }
 
 // UsageLimitItem matches Swift App/Desktop.swift UsageLimitItem.

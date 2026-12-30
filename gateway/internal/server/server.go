@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/config"
+	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/flow"
 	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/keystore"
 	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/media"
 	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/queue"
@@ -71,6 +72,14 @@ func errConflict(code, param, msg string) *apiError {
 	return &apiError{Status: http.StatusConflict, Type: "conflict_error", Code: code, Param: param, Message: msg}
 }
 
+func errConflictExtra(code, param, msg string, extra map[string]any) *apiError {
+	return &apiError{Status: http.StatusConflict, Type: "conflict_error", Code: code, Param: param, Message: msg, ExtraFields: extra}
+}
+
+func errUnprocessable(code, param, msg string, extra map[string]any) *apiError {
+	return &apiError{Status: http.StatusUnprocessableEntity, Type: "invalid_request_error", Code: code, Param: param, Message: msg, ExtraFields: extra}
+}
+
 func errPayloadTooLarge(maxBytes int64) *apiError {
 	return &apiError{
 		Status:  http.StatusRequestEntityTooLarge,
@@ -95,6 +104,10 @@ func errServiceUnavailable(code, msg string) *apiError {
 	return &apiError{Status: http.StatusServiceUnavailable, Type: "service_unavailable_error", Code: code, Message: msg}
 }
 
+func errServiceUnavailableExtra(code, msg string, extra map[string]any) *apiError {
+	return &apiError{Status: http.StatusServiceUnavailable, Type: "service_unavailable_error", Code: code, Message: msg, ExtraFields: extra}
+}
+
 func errGatewayTimeout(jobID, msg string) *apiError {
 	return &apiError{Status: http.StatusGatewayTimeout, Type: "timeout_error", Code: "gateway_timeout", Message: msg, JobID: jobID}
 }
@@ -111,11 +124,13 @@ func errInternal(msg string) *apiError {
 	return &apiError{Status: http.StatusInternalServerError, Type: "server_error", Code: "internal_error", Message: msg}
 }
 
-// Server is the pure Go P2 HTTP/SSE/Media API Gateway over Gemini Worker's SQLite WAL queue.
+// Server is the pure Go P2 HTTP/SSE/Media API Gateway over Gemini Worker's SQLite WAL queue
+// and Google Flow's resident UDS HTTP IPC v1 worker.
 type Server struct {
 	opts          config.Options
 	keyStore      *keystore.Store
 	queueStore    *queue.Store
+	flowClient    *flow.Client
 	fail2ban      *security.IPFail2Ban
 	rateLimiter   *security.RateLimiter
 	audit         *security.AuditLogger
@@ -128,6 +143,12 @@ type Server struct {
 	listener   net.Listener
 	boundAddr  string
 	boundPort  int
+
+	bgCtx         context.Context
+	bgCancel      context.CancelFunc
+	bgWG          sync.WaitGroup
+	syncMu        sync.Mutex
+	activeSyncers map[string]struct{}
 
 	mu       sync.RWMutex
 	nowFn    func() time.Time
@@ -146,15 +167,27 @@ func New(opts config.Options) (*Server, error) {
 		return nil, fmt.Errorf("open queue store: %w", err)
 	}
 
-	extraPaths := []string{opts.DataDir, opts.ConfigPath}
+	extraPaths := []string{opts.DataDir, opts.ConfigPath, opts.FlowHomeDir, opts.FlowSocketPath}
 	if resolved, err := filepath.EvalSymlinks(opts.DataDir); err == nil && resolved != "" && resolved != opts.DataDir {
 		extraPaths = append(extraPaths, resolved)
 	}
+	if resolved, err := filepath.EvalSymlinks(opts.FlowHomeDir); err == nil && resolved != "" && resolved != opts.FlowHomeDir {
+		extraPaths = append(extraPaths, resolved)
+	}
+
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 
 	s := &Server{
-		opts:          opts,
-		keyStore:      keystore.NewStore(opts.DataDir),
-		queueStore:    qStore,
+		opts:       opts,
+		keyStore:   keystore.NewStore(opts.DataDir),
+		queueStore: qStore,
+		flowClient: flow.NewClient(flow.ClientConfig{
+			HomeDir:              opts.FlowHomeDir,
+			SocketPath:           opts.FlowSocketPath,
+			BinPath:              opts.FlowBinPath,
+			ConfigPath:           opts.ConfigPath,
+			DisableAutoDiscovery: opts.DisableFlowDiscovery,
+		}),
 		fail2ban:      security.NewIPFail2Ban(security.DefaultFail2BanWindow, security.DefaultFail2BanMaxFailures, security.DefaultFail2BanBanDuration, security.DefaultFail2BanMaxEntries),
 		rateLimiter:   security.NewRateLimiter(60 * time.Second),
 		audit:         security.NewAuditLogger(opts.DataDir, opts.MaxAuditLogBytes, extraPaths...),
@@ -162,6 +195,9 @@ func New(opts config.Options) (*Server, error) {
 		shortGate:     make(chan struct{}, opts.MaxShortRequests),
 		longGate:      make(chan struct{}, opts.MaxLongConns),
 		extraPaths:    extraPaths,
+		bgCtx:         bgCtx,
+		bgCancel:      bgCancel,
+		activeSyncers: make(map[string]struct{}),
 		nowFn:         time.Now,
 		pollStep:      150 * time.Millisecond,
 	}
@@ -197,13 +233,20 @@ func (s *Server) Start() error {
 	return nil
 }
 
-// Shutdown gracefully drains active HTTP/SSE requests, stops background GC, and closes SQLite pools.
+// Shutdown gracefully drains active HTTP/SSE requests, stops background Flow syncers & GC, and closes SQLite pools.
 func (s *Server) Shutdown(ctx context.Context) error {
 	var firstErr error
 	if s.httpServer != nil {
 		if err := s.httpServer.Shutdown(ctx); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			firstErr = err
 		}
+	}
+	if s.bgCancel != nil {
+		s.bgCancel()
+	}
+	s.bgWG.Wait()
+	if s.flowClient != nil {
+		s.flowClient.Close()
 	}
 	if s.gcCancel != nil {
 		s.gcCancel()
@@ -219,7 +262,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return firstErr
 }
 
-// Close releases HTTP server/listener, staging GC, and SQLite resources immediately.
+// Close releases HTTP server/listener, background Flow syncers, staging GC, and SQLite resources immediately.
 func (s *Server) Close() error {
 	var firstErr error
 	if s.httpServer != nil {
@@ -232,6 +275,13 @@ func (s *Server) Close() error {
 			firstErr = err
 		}
 		s.listener = nil
+	}
+	if s.bgCancel != nil {
+		s.bgCancel()
+	}
+	s.bgWG.Wait()
+	if s.flowClient != nil {
+		s.flowClient.Close()
 	}
 	if s.gcCancel != nil {
 		s.gcCancel()
@@ -252,6 +302,7 @@ func (s *Server) BoundPort() int                 { return s.boundPort }
 func (s *Server) Host() string                   { return s.opts.Host }
 func (s *Server) KeyStore() *keystore.Store      { return s.keyStore }
 func (s *Server) QueueStore() *queue.Store       { return s.queueStore }
+func (s *Server) FlowClient() *flow.Client       { return s.flowClient }
 func (s *Server) Fail2Ban() *security.IPFail2Ban { return s.fail2ban }
 
 // SetClock overrides time across Server, QueueStore, Fail2Ban, and RateLimiter for deterministic tests.
@@ -374,6 +425,14 @@ func (s *Server) errorEnvelope(apiErr *apiError) map[string]any {
 }
 
 func (s *Server) readJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64) (map[string]any, *apiError) {
+	return s.readJSONBodyWithOpts(w, r, maxBytes, false)
+}
+
+func (s *Server) readJSONBodyAllowEmpty(w http.ResponseWriter, r *http.Request, maxBytes int64) (map[string]any, *apiError) {
+	return s.readJSONBodyWithOpts(w, r, maxBytes, true)
+}
+
+func (s *Server) readJSONBodyWithOpts(w http.ResponseWriter, r *http.Request, maxBytes int64, allowEmpty bool) (map[string]any, *apiError) {
 	if r.ContentLength > maxBytes {
 		return nil, errPayloadTooLarge(maxBytes)
 	}
@@ -401,6 +460,9 @@ func (s *Server) readJSONBody(w http.ResponseWriter, r *http.Request, maxBytes i
 		return nil, errBadRequest("invalid_json", "", "Failed to read request body.")
 	}
 	if len(strings.TrimSpace(string(raw))) == 0 {
+		if allowEmpty {
+			return map[string]any{}, nil
+		}
 		return nil, errBadRequest("invalid_json", "", "Request body must be a non-empty JSON object.")
 	}
 	var obj map[string]any
@@ -541,6 +603,15 @@ func extractBearerToken(authHeader string) string {
 func isLongRunningRoute(r *http.Request) bool {
 	if r.Method == http.MethodPost && (r.URL.Path == "/v1/chat/completions" || r.URL.Path == "/v1/images/generations") {
 		return true
+	}
+	if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/jobs/") && strings.HasSuffix(r.URL.Path, "/export") {
+		q := r.URL.Query()
+		if v, err := strconv.Atoi(q.Get("wait_seconds")); err == nil && v > 0 {
+			return true
+		}
+		if v, err := strconv.Atoi(q.Get("wait")); err == nil && v > 0 {
+			return true
+		}
 	}
 	if (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.HasPrefix(r.URL.Path, "/v1/jobs/") {
 		if strings.Contains(r.URL.Path, "/media/") {
@@ -720,6 +791,19 @@ func (s *Server) routeAuthenticated(w http.ResponseWriter, r *http.Request, key 
 					return
 				}
 				s.handleCancelJob(w, r, jobID, key, clientIP)
+				return
+			}
+			if segs[1] == "export" {
+				jobID := segs[0]
+				if !safeJobIDRx.MatchString(jobID) {
+					s.writeAPIError(w, errNotFound("job_not_found", "Job not found."))
+					return
+				}
+				if r.Method != http.MethodPost {
+					s.writeAPIError(w, errMethodNotAllowed("POST"))
+					return
+				}
+				s.handleExportJob(w, r, jobID, key, clientIP)
 				return
 			}
 

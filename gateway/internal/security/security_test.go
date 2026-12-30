@@ -135,14 +135,18 @@ func TestRedactorAndDirectiveGuard(t *testing.T) {
 		}
 	}
 
-	// Test spaced macOS absolute paths.
-	pathSample := "failed opening /Users/example/Library/Application Support/Gemini Worker/queue.sqlite and /Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker"
+	// Test spaced macOS absolute paths, emails, cookies, OAuth tokens, and stack traces.
+	pathSample := "failed opening /Users/example/Library/Application Support/Gemini Worker/queue.sqlite and /Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker for user@example.com Cookie: sid=abc ya29.a0AfH6SMabcdef123456\n    at submit (/Users/example/ipc.mjs:12:3)"
 	sanitizedPath := SanitizeText(pathSample)
 	if strings.Contains(sanitizedPath, "/Users/") ||
 		strings.Contains(sanitizedPath, "Application Support") ||
 		strings.Contains(sanitizedPath, "Gemini Worker.app") ||
-		strings.Contains(sanitizedPath, "queue.sqlite") {
-		t.Fatalf("failed to redact spaced macOS paths: %q", sanitizedPath)
+		strings.Contains(sanitizedPath, "queue.sqlite") ||
+		strings.Contains(sanitizedPath, "user@example.com") ||
+		strings.Contains(sanitizedPath, "sid=abc") ||
+		strings.Contains(sanitizedPath, "ya29.a0") ||
+		strings.Contains(sanitizedPath, "ipc.mjs:12") {
+		t.Fatalf("failed to redact sensitive paths/tokens/emails/stack: %q", sanitizedPath)
 	}
 
 	// Test # gemini-worker:run case & whitespace variants.

@@ -41,6 +41,21 @@ var (
 			blockOutboundPrompt: false,
 		},
 		{
+			label:               "cookie_header",
+			rx:                  regexp.MustCompile(`(?i)(?:set-)?cookie\s*:\s*[^\r\n]+`),
+			blockOutboundPrompt: false,
+		},
+		{
+			label:               "oauth_token",
+			rx:                  regexp.MustCompile(`\bya29\.[0-9A-Za-z._-]{10,}\b`),
+			blockOutboundPrompt: false,
+		},
+		{
+			label:               "email",
+			rx:                  regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`),
+			blockOutboundPrompt: false,
+		},
+		{
 			label:               "base64_image",
 			rx:                  regexp.MustCompile(`(?i)data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=_-]{16,}`),
 			blockOutboundPrompt: false,
@@ -71,12 +86,14 @@ var (
 	// across arbitrary whitespace, tabs, newlines around separators, and case variants.
 	forbiddenDirectiveRx = regexp.MustCompile(`(?i)#\s*gemini\s*-\s*(?:worker|ax)\s*:\s*(?:run|end)\b`)
 
-	// Redact macOS absolute paths containing spaces (e.g., /Users/alice/Library/Application Support/Gemini Worker/...)
-	// as well as generic host filesystem paths.
-	spacedAppSupportPathRx = regexp.MustCompile(`(?:~/|/(?:Users|Library|Applications|Volumes|private|var|tmp)/)[^\r\n"'` + "`" + `<>()\[\]{}:;,]*?Application Support/[^\r\n"'` + "`" + `<>()\[\]{}:;,]+`)
-	spacedWorkerPathRx     = regexp.MustCompile(`(?:~/|/(?:Users|Library|Applications|Volumes|private|var|tmp)/)[^\r\n"'` + "`" + `<>()\[\]{}:;,]*?(?:Gemini(?: Desktop)? Worker(?:\.app)?)(?:/[^\s"'` + "`" + `<>()\[\]{}:;,]*)?`)
-	knownSpacedSegmentRx   = regexp.MustCompile(`(?:Application Support/Gemini(?: Desktop)? Worker|Gemini Worker\.app)(?:/[^\s"'` + "`" + `<>()\[\]{}:;,]*)*`)
-	hostPathRx             = regexp.MustCompile(`(?:~/|/(?:Users|private|var|tmp|Applications|Volumes|etc|opt|Library)/)[^\s"'` + "`" + `<>()\[\]{}]*`)
+	// Redact macOS/Linux absolute paths containing spaces (e.g., /Users/alice/Library/Application Support/Gemini Worker/...)
+	// as well as generic host filesystem paths, sensitive query params, and JS/Go internal stack traces.
+	spacedAppSupportPathRx = regexp.MustCompile(`(?:~/|/(?:Users|home|Library|Applications|Volumes|private|var|tmp)/)[^\r\n"'` + "`" + `<>()\[\]{}:;,]*?Application Support/[^\r\n"'` + "`" + `<>()\[\]{}:;,]+`)
+	spacedWorkerPathRx     = regexp.MustCompile(`(?:~/|/(?:Users|home|Library|Applications|Volumes|private|var|tmp)/)[^\r\n"'` + "`" + `<>()\[\]{}:;,]*?(?:(?:Gemini(?: Desktop)?|Google Flow) Worker(?:\.app)?)(?:/[^\s"'` + "`" + `<>()\[\]{}:;,]*)?`)
+	knownSpacedSegmentRx   = regexp.MustCompile(`(?:Application Support/(?:Gemini(?: Desktop)?|Google Flow) Worker|Gemini Worker\.app)(?:/[^\s"'` + "`" + `<>()\[\]{}:;,]*)*`)
+	hostPathRx             = regexp.MustCompile(`(?:~/|/(?:Users|home|private|var|tmp|Applications|Volumes|etc|opt|Library)/)[^\s"'` + "`" + `<>()\[\]{}]*`)
+	sensitiveQueryParamRx  = regexp.MustCompile(`(?i)([?&](?:token|key|sig|signature|auth|cookie|session|secret|access_token)=)[^&\s]+`)
+	stackTraceTailRx       = regexp.MustCompile(`(?s)(?:\r?\n\s+at\s+.*|\r?\ngoroutine\s+\d+\s+\[.*)$`)
 )
 
 // DetectBlockedOutboundSecret detects credentials (PEM private keys and Gemini Worker keys)
@@ -121,13 +138,15 @@ func RedactSecrets(text string) string {
 	return out
 }
 
-// SanitizeText redacts secrets and host filesystem paths (including macOS paths with spaces
-// and any caller-provided extraPaths such as dataDir).
+// SanitizeText redacts secrets, cookies, emails, stack traces, and host filesystem paths
+// (including macOS paths with spaces and any caller-provided extraPaths such as dataDir).
 func SanitizeText(text string, extraPaths ...string) string {
 	if text == "" {
 		return text
 	}
-	out := RedactSecrets(text)
+	out := stackTraceTailRx.ReplaceAllString(text, "")
+	out = sensitiveQueryParamRx.ReplaceAllString(out, "${1}[REDACTED]")
+	out = RedactSecrets(out)
 
 	if len(extraPaths) > 0 {
 		cleaned := make([]string, 0, len(extraPaths))

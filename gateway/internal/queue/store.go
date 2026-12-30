@@ -1062,6 +1062,502 @@ func (s *Store) UpdateJobForTest(ctx context.Context, id, state string, answer, 
 	return err
 }
 
+// FlowSubmittingConversation marks an atomically reserved Gateway-owned Flow UDS job before UDS enqueue settles.
+const FlowSubmittingConversation = "google-flow:gw:submitting"
+
+// FlowGatewayConversationPrefix marks a Gateway-managed Flow UDS job so Swift DesktopQueue ignores it in Gemini.app.
+const FlowGatewayConversationPrefix = "google-flow:gw:"
+
+// ReserveFlowJob atomically checks idempotency, concurrency, daily job quota, and daily media quota,
+// and reserves the row in state='running' with conversation='google-flow:gw:submitting'.
+func (s *Store) ReserveFlowJob(ctx context.Context, params EnqueueParams) (EnqueueResult, error) {
+	now := s.now()
+	utc := ComputeUTCDayBounds(now)
+
+	if params.ScopedDedup != "" {
+		existing, err := s.LookupIdempotent(ctx, params.ScopedDedup, params.OwnerKeyID, params.PayloadSHA256)
+		if err != nil {
+			return EnqueueResult{UTCDay: utc}, err
+		}
+		if existing != nil {
+			return EnqueueResult{Row: *existing, Replayed: true, UTCDay: utc}, nil
+		}
+	}
+
+	conn, err := s.writeDB.Conn(ctx)
+	if err != nil {
+		return EnqueueResult{UTCDay: utc}, err
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return EnqueueResult{UTCDay: utc}, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
+
+	if params.ScopedDedup != "" {
+		existing, err := scanJobRow(conn.QueryRowContext(
+			ctx,
+			"SELECT "+jobSelectCols+" FROM jobs WHERE dedup=? AND owner_key_id=?",
+			params.ScopedDedup, params.OwnerKeyID,
+		))
+		if err == nil {
+			if ExtractStoredPayloadHash(existing.Request) != params.PayloadSHA256 {
+				return EnqueueResult{UTCDay: utc}, ErrIdempotencyConflict
+			}
+			if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+				return EnqueueResult{UTCDay: utc}, err
+			}
+			committed = true
+			return EnqueueResult{Row: existing, Replayed: true, UTCDay: utc}, nil
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return EnqueueResult{UTCDay: utc}, err
+		}
+	}
+
+	if params.MaxConcurrentJobs > 0 {
+		var active int
+		if err := conn.QueryRowContext(
+			ctx,
+			"SELECT COUNT(*) FROM jobs WHERE owner_key_id=? AND state IN ('queued','starting','sending','running')",
+			params.OwnerKeyID,
+		).Scan(&active); err != nil {
+			return EnqueueResult{UTCDay: utc}, err
+		}
+		if active >= params.MaxConcurrentJobs {
+			return EnqueueResult{UTCDay: utc}, ErrConcurrencyLimit
+		}
+	}
+
+	if params.DailyJobQuota > 0 {
+		usedToday, err := countDailyOwnedJobsQuery(ctx, conn, params.OwnerKeyID, utc.StartTS, false)
+		if err != nil {
+			return EnqueueResult{UTCDay: utc}, err
+		}
+		if usedToday >= params.DailyJobQuota {
+			return EnqueueResult{UTCDay: utc}, ErrDailyJobQuota
+		}
+	}
+
+	if params.IsMedia {
+		if params.DailyMediaQuota <= 0 {
+			return EnqueueResult{UTCDay: utc}, ErrDailyMediaQuota
+		}
+		mediaUsedToday, err := countDailyOwnedJobsQuery(ctx, conn, params.OwnerKeyID, utc.StartTS, true)
+		if err != nil {
+			return EnqueueResult{UTCDay: utc}, err
+		}
+		if mediaUsedToday >= params.DailyMediaQuota {
+			return EnqueueResult{UTCDay: utc}, ErrDailyMediaQuota
+		}
+	}
+
+	jobID := params.JobID
+	if jobID == "" {
+		jobID, err = NewJobID()
+		if err != nil {
+			return EnqueueResult{UTCDay: utc}, err
+		}
+	}
+
+	reqBytes, err := json.Marshal(cloneMap(params.RequestPayload))
+	if err != nil {
+		return EnqueueResult{UTCDay: utc}, fmt.Errorf("marshal job request: %w", err)
+	}
+	nowTS := float64(now.UnixNano()) / 1e9
+
+	var dedupVal any
+	if params.ScopedDedup != "" {
+		dedupVal = params.ScopedDedup
+	}
+
+	if _, err := conn.ExecContext(
+		ctx,
+		`INSERT INTO jobs(id,created,changed,state,request,conversation,actual_model,dedup,owner_key_id)
+		 VALUES(?,?,?,'running',?,?,'google-flow:pending',?,?)`,
+		jobID, nowTS, nowTS, string(reqBytes), FlowSubmittingConversation, dedupVal, params.OwnerKeyID,
+	); err != nil {
+		return EnqueueResult{UTCDay: utc}, err
+	}
+
+	createdRow, err := scanJobRow(conn.QueryRowContext(ctx, "SELECT "+jobSelectCols+" FROM jobs WHERE id=?", jobID))
+	if err != nil {
+		return EnqueueResult{UTCDay: utc}, err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return EnqueueResult{UTCDay: utc}, err
+	}
+	committed = true
+	return EnqueueResult{Row: createdRow, Replayed: false, UTCDay: utc}, nil
+}
+
+// DeletePendingFlowJob deletes a reserved Flow job if pre-enqueue validation/credits failed before dispatch.
+func (s *Store) DeletePendingFlowJob(ctx context.Context, jobID, ownerKeyID string) error {
+	_, err := s.writeDB.ExecContext(
+		ctx,
+		"DELETE FROM jobs WHERE id=? AND owner_key_id=? AND state='running' AND conversation=?",
+		jobID, ownerKeyID, FlowSubmittingConversation,
+	)
+	return err
+}
+
+// BindFlowJob binds a reserved Flow job row to its upstream Flow UDS job ID and initial metadata.
+func (s *Store) BindFlowJob(ctx context.Context, jobID, flowJobID, actualModel string, meta FlowJobMetadata) (JobRow, error) {
+	conn, err := s.writeDB.Conn(ctx)
+	if err != nil {
+		return JobRow{}, err
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return JobRow{}, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
+
+	cur, err := scanJobRow(conn.QueryRowContext(ctx, "SELECT "+jobSelectCols+" FROM jobs WHERE id=?", jobID))
+	if err != nil {
+		return JobRow{}, err
+	}
+	reqMap := DecodeRequestMap(cur.Request)
+	reqMap["gateway_flow"] = meta
+	reqBytes, err := json.Marshal(reqMap)
+	if err != nil {
+		return JobRow{}, err
+	}
+	nowTS := float64(s.now().UnixNano()) / 1e9
+	conv := FlowGatewayConversationPrefix + flowJobID
+	var actVal any
+	if strings.TrimSpace(actualModel) != "" {
+		actVal = actualModel
+	}
+	if _, err := conn.ExecContext(
+		ctx,
+		`UPDATE jobs SET changed=?, conversation=?, actual_model=COALESCE(?, actual_model), request=? WHERE id=?`,
+		nowTS, conv, actVal, string(reqBytes), jobID,
+	); err != nil {
+		return JobRow{}, err
+	}
+	updated, err := scanJobRow(conn.QueryRowContext(ctx, "SELECT "+jobSelectCols+" FROM jobs WHERE id=?", jobID))
+	if err != nil {
+		return JobRow{}, err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return JobRow{}, err
+	}
+	committed = true
+	return updated, nil
+}
+
+// RequeueFlowFallbackToGemini transitions a Flow-reserved or Flow-failed auto job to 'queued' for single-shot Gemini App fallback.
+func (s *Store) RequeueFlowFallbackToGemini(ctx context.Context, jobID, ownerKeyID, fallbackReason string, extraReqPatch map[string]any) (JobRow, error) {
+	conn, err := s.writeDB.Conn(ctx)
+	if err != nil {
+		return JobRow{}, err
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return JobRow{}, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
+
+	cur, err := scanJobRow(conn.QueryRowContext(
+		ctx,
+		"SELECT "+jobSelectCols+" FROM jobs WHERE id=? AND owner_key_id=?",
+		jobID, ownerKeyID,
+	))
+	if err != nil {
+		return JobRow{}, err
+	}
+	if cur.State != "running" || cur.Conversation == nil || !strings.HasPrefix(*cur.Conversation, "google-flow:") {
+		return cur, nil
+	}
+	reqMap := DecodeRequestMap(cur.Request)
+	reqMap["flowAttempted"] = true
+	if len(fallbackReason) > 300 {
+		fallbackReason = fallbackReason[:300]
+	}
+	reqMap["flowFallbackReason"] = fallbackReason
+	for k, v := range extraReqPatch {
+		reqMap[k] = v
+	}
+	reqBytes, err := json.Marshal(reqMap)
+	if err != nil {
+		return JobRow{}, err
+	}
+	nowTS := float64(s.now().UnixNano()) / 1e9
+	if _, err := conn.ExecContext(
+		ctx,
+		`UPDATE jobs
+		 SET state='queued', changed=?, conversation=NULL, actual_model=NULL, restored=0,
+		     error=NULL, answer=NULL, incomplete=0, request=?
+		 WHERE id=? AND owner_key_id=? AND state='running'`,
+		nowTS, string(reqBytes), jobID, ownerKeyID,
+	); err != nil {
+		return JobRow{}, err
+	}
+	updated, err := scanJobRow(conn.QueryRowContext(ctx, "SELECT "+jobSelectCols+" FROM jobs WHERE id=?", jobID))
+	if err != nil {
+		return JobRow{}, err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return JobRow{}, err
+	}
+	committed = true
+	s.notify()
+	return updated, nil
+}
+
+// UpdateFlowJobState atomically updates Flow progress/terminal state, manifests, and gateway_flow metadata.
+// Preserves existing exports[] so concurrent export records are never clobbered.
+func (s *Store) UpdateFlowJobState(
+	ctx context.Context,
+	jobID string,
+	state string,
+	answer *string,
+	errStr *string,
+	actualModel *string,
+	imageManifest *string,
+	videoManifest *string,
+	meta FlowJobMetadata,
+) error {
+	conn, err := s.writeDB.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
+
+	cur, err := scanJobRow(conn.QueryRowContext(ctx, "SELECT "+jobSelectCols+" FROM jobs WHERE id=?", jobID))
+	if err != nil {
+		return err
+	}
+	// Never regress a terminal job back to a busy state.
+	if !IsBusyState(cur.State) && IsBusyState(state) {
+		if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+			return err
+		}
+		committed = true
+		return nil
+	}
+
+	reqMap := DecodeRequestMap(cur.Request)
+	if existingMeta := ExtractFlowJobMetadata(cur.Request); existingMeta != nil {
+		if len(meta.Exports) == 0 && len(existingMeta.Exports) > 0 {
+			meta.Exports = existingMeta.Exports
+		}
+		if meta.FlowJobID == "" {
+			meta.FlowJobID = existingMeta.FlowJobID
+		}
+		if meta.FlowKind == "" {
+			meta.FlowKind = existingMeta.FlowKind
+		}
+		if meta.FlowModel == "" {
+			meta.FlowModel = existingMeta.FlowModel
+		}
+		if meta.Resolution == "" {
+			meta.Resolution = existingMeta.Resolution
+		}
+		if meta.DownloadQuality == "" {
+			meta.DownloadQuality = existingMeta.DownloadQuality
+		}
+	}
+	reqMap["gateway_flow"] = meta
+	reqBytes, err := json.Marshal(reqMap)
+	if err != nil {
+		return err
+	}
+
+	nowTS := float64(s.now().UnixNano()) / 1e9
+	if _, err := conn.ExecContext(
+		ctx,
+		`UPDATE jobs
+		 SET state=?, changed=?, request=?,
+		     answer=COALESCE(?, answer),
+		     error=?,
+		     actual_model=COALESCE(?, actual_model),
+		     image_manifest=COALESCE(?, image_manifest),
+		     video_manifest=COALESCE(?, video_manifest)
+		 WHERE id=?`,
+		state, nowTS, string(reqBytes), answer, errStr, actualModel, imageManifest, videoManifest, jobID,
+	); err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+// UpsertFlowExport atomically records or updates a secondary Flow export on a completed source job,
+// and optionally registers the exported asset into image_manifest or video_manifest.
+func (s *Store) UpsertFlowExport(
+	ctx context.Context,
+	sourceJobID string,
+	ownerKeyID string,
+	exp FlowExportRecord,
+	appendImage *ImageManifestEntry,
+	appendVideo *VideoManifestEntry,
+) (*JobRow, error) {
+	conn, err := s.writeDB.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return nil, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
+
+	cur, err := scanJobRow(conn.QueryRowContext(
+		ctx,
+		"SELECT "+jobSelectCols+" FROM jobs WHERE id=? AND owner_key_id=?",
+		sourceJobID, ownerKeyID,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrJobNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	reqMap := DecodeRequestMap(cur.Request)
+	meta := ExtractFlowJobMetadata(cur.Request)
+	if meta == nil {
+		meta = &FlowJobMetadata{}
+	}
+
+	replaced := false
+	for i := range meta.Exports {
+		if meta.Exports[i].ExportJobID == exp.ExportJobID ||
+			(exp.FlowExportJobID != "" && meta.Exports[i].FlowExportJobID == exp.FlowExportJobID) {
+			if exp.CreatedAt == 0 {
+				exp.CreatedAt = meta.Exports[i].CreatedAt
+			}
+			meta.Exports[i] = exp
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		meta.Exports = append(meta.Exports, exp)
+	}
+	reqMap["gateway_flow"] = meta
+	reqBytes, err := json.Marshal(reqMap)
+	if err != nil {
+		return nil, err
+	}
+
+	imgManifestVal := cur.ImageManifest
+	if appendImage != nil {
+		var man ImageManifest
+		if cur.ImageManifest != nil && strings.TrimSpace(*cur.ImageManifest) != "" {
+			_ = json.Unmarshal([]byte(*cur.ImageManifest), &man)
+		}
+		exists := false
+		for i := range man.Entries {
+			if strings.EqualFold(man.Entries[i].Digest, appendImage.Digest) &&
+				man.Entries[i].ResolvedExtension() == appendImage.ResolvedExtension() {
+				if appendImage.Quality != "" && man.Entries[i].Quality == "" {
+					man.Entries[i].Quality = appendImage.Quality
+				}
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			man.Entries = append(man.Entries, *appendImage)
+		}
+		b, mErr := json.Marshal(man)
+		if mErr != nil {
+			return nil, mErr
+		}
+		sVal := string(b)
+		imgManifestVal = &sVal
+	}
+
+	vidManifestVal := cur.VideoManifest
+	if appendVideo != nil {
+		var man VideoManifest
+		if cur.VideoManifest != nil && strings.TrimSpace(*cur.VideoManifest) != "" {
+			_ = json.Unmarshal([]byte(*cur.VideoManifest), &man)
+		}
+		exists := false
+		for i := range man.Entries {
+			if strings.EqualFold(man.Entries[i].Digest, appendVideo.Digest) &&
+				strings.EqualFold(man.Entries[i].FileExtension, appendVideo.FileExtension) {
+				if appendVideo.Quality != "" && man.Entries[i].Quality == "" {
+					man.Entries[i].Quality = appendVideo.Quality
+				}
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			man.Entries = append(man.Entries, *appendVideo)
+		}
+		b, mErr := json.Marshal(man)
+		if mErr != nil {
+			return nil, mErr
+		}
+		sVal := string(b)
+		vidManifestVal = &sVal
+	}
+
+	nowTS := float64(s.now().UnixNano()) / 1e9
+	if _, err := conn.ExecContext(
+		ctx,
+		`UPDATE jobs SET changed=?, request=?, image_manifest=?, video_manifest=? WHERE id=? AND owner_key_id=?`,
+		nowTS, string(reqBytes), imgManifestVal, vidManifestVal, sourceJobID, ownerKeyID,
+	); err != nil {
+		return nil, err
+	}
+	updated, err := scanJobRow(conn.QueryRowContext(
+		ctx,
+		"SELECT "+jobSelectCols+" FROM jobs WHERE id=? AND owner_key_id=?",
+		sourceJobID, ownerKeyID,
+	))
+	if err != nil {
+		return nil, err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return nil, err
+	}
+	committed = true
+	return &updated, nil
+}
+
 func cloneMap(src map[string]any) map[string]any {
 	dst := make(map[string]any, len(src))
 	for k, v := range src {
