@@ -1,0 +1,431 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/config"
+	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/keystore"
+	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/server"
+)
+
+type multiStringFlag []string
+
+func (m *multiStringFlag) String() string { return strings.Join(*m, ",") }
+func (m *multiStringFlag) Set(v string) error {
+	*m = append(*m, v)
+	return nil
+}
+
+func main() {
+	// Ensure restrictive default umask for runtime files (0600/0700).
+	syscall.Umask(0o077)
+	os.Exit(run(os.Args[1:]))
+}
+
+func run(args []string) int {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		printUsage()
+		return 0
+	}
+
+	switch args[0] {
+	case "version", "--version", "-v":
+		fmt.Println(config.DefaultVersion)
+		return 0
+	case "serve":
+		return runServe(args[1:])
+	case "key", "api-key":
+		return runKeyCLI(args[1:])
+	case "check", "--check":
+		return runSelfCheck()
+	default:
+		fmt.Fprintf(os.Stderr, "Unknown command %q.\n\n", args[0])
+		printUsage()
+		return 2
+	}
+}
+
+func printUsage() {
+	fmt.Printf(`gemini-worker-gateway %s — Pure Go Loopback/Tailnet-Only P2 HTTP API Gateway
+
+Usage:
+  gemini-worker-gateway serve [flags]
+    --host 127.0.0.1|::1       Loopback bind address (default 127.0.0.1; non-loopback is hard-rejected)
+    --port N                   TCP port (default 18489; 0 for ephemeral port)
+    --data-dir DIR             Gemini Worker data directory (default $GEMINI_WORKER_DATA_DIR or ~/Library/Application Support/Gemini Worker)
+    --config PATH              Optional settings.json path
+    --trust-proxy              Trust rightmost valid X-Forwarded-For IP ONLY when peer is loopback (for Tailscale Serve)
+    --tailscale off|serve      Tailscale exposure mode (only 'off' or tailnet-only 'serve'; 'funnel' is hard-rejected)
+    --allow-origin ORIGIN      Allowed CORS origin (repeatable; empty blocks cross-origin requests)
+    --wait-timeout DURATION    Sync wait timeout (default 300s, max 900s)
+    --keepalive-interval DUR   SSE keepalive comment interval (default 12s)
+    --shutdown-timeout DUR     Graceful SIGTERM drain timeout (default 15s)
+
+  gemini-worker-gateway key <create|list|revoke|rotate> [flags]
+    create [--data-dir DIR] [--key-id ID] [--label NAME] [--scopes s1,s2] [--cidr c1,c2]
+           [--rpm N] [--max-concurrent N] [--daily-quota N] [--daily-media-quota N] [--ttl 30d]
+    list   [--data-dir DIR]
+    revoke [--data-dir DIR] <key_id>
+    rotate [--data-dir DIR] [--re-enable] <key_id>
+
+  gemini-worker-gateway check
+  gemini-worker-gateway version
+`, config.DefaultVersion)
+}
+
+func runServe(args []string) int {
+	if err := config.ValidateRawCLIArgs(args); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		return 1
+	}
+
+	opts := config.DefaultOptions()
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+
+	var origins multiStringFlag
+	var waitTimeoutStr string
+	var keepaliveStr string
+	var keepaliveSec float64
+	var shutdownStr string
+
+	fs.StringVar(&opts.Host, "host", opts.Host, "Loopback bind host (127.0.0.1 or ::1)")
+	fs.IntVar(&opts.Port, "port", opts.Port, "TCP listen port")
+	fs.StringVar(&opts.DataDir, "data-dir", opts.DataDir, "Gemini Worker data directory")
+	fs.StringVar(&opts.ConfigPath, "config", "", "Optional settings.json path")
+	fs.BoolVar(&opts.TrustProxy, "trust-proxy", false, "Trust rightmost X-Forwarded-For from loopback peer")
+	fs.StringVar(&opts.TailscaleMode, "tailscale", "", "Tailscale mode (off or serve only; funnel is rejected)")
+	fs.Var(&origins, "allow-origin", "Allowed CORS origin (repeatable)")
+	fs.StringVar(&waitTimeoutStr, "wait-timeout", opts.WaitTimeout.String(), "Sync wait timeout")
+	fs.StringVar(&keepaliveStr, "keepalive-interval", opts.KeepaliveInterval.String(), "SSE keepalive interval")
+	fs.Float64Var(&keepaliveSec, "keepalive-seconds", 0, "Alias for keepalive-interval in seconds")
+	fs.StringVar(&shutdownStr, "shutdown-timeout", opts.ShutdownTimeout.String(), "Graceful shutdown timeout")
+
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "Unexpected positional arguments: %v\n", fs.Args())
+		return 2
+	}
+
+	if waitTimeoutStr != "" {
+		d, err := parseFlexibleDuration(waitTimeoutStr)
+		if err != nil || d <= 0 {
+			fmt.Fprintf(os.Stderr, "Invalid --wait-timeout %q\n", waitTimeoutStr)
+			return 2
+		}
+		opts.WaitTimeout = d
+	}
+	if keepaliveSec > 0 {
+		opts.KeepaliveInterval = time.Duration(keepaliveSec * float64(time.Second))
+	} else if keepaliveStr != "" {
+		d, err := parseFlexibleDuration(keepaliveStr)
+		if err != nil || d <= 0 {
+			fmt.Fprintf(os.Stderr, "Invalid --keepalive-interval %q\n", keepaliveStr)
+			return 2
+		}
+		opts.KeepaliveInterval = d
+	}
+	if shutdownStr != "" {
+		d, err := parseFlexibleDuration(shutdownStr)
+		if err != nil || d <= 0 {
+			fmt.Fprintf(os.Stderr, "Invalid --shutdown-timeout %q\n", shutdownStr)
+			return 2
+		}
+		opts.ShutdownTimeout = d
+	}
+	for _, o := range origins {
+		if trimmed := strings.TrimSpace(o); trimmed != "" {
+			opts.AllowedOrigins[trimmed] = struct{}{}
+		}
+	}
+
+	srv, err := server.New(opts)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		return 1
+	}
+	if err := srv.Start(); err != nil {
+		_ = srv.Close()
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		return 1
+	}
+
+	startupJSON, _ := json.Marshal(map[string]any{
+		"listening":         true,
+		"host":              srv.Host(),
+		"port":              srv.BoundPort(),
+		"loopback_only":     true,
+		"trust_proxy":       opts.TrustProxy,
+		"tailscale_mode":    opts.TailscaleMode,
+		"version":           opts.Version,
+		"keepalive_seconds": opts.KeepaliveInterval.Seconds(),
+		"wait_timeout_sec":  opts.WaitTimeout.Seconds(),
+	})
+	fmt.Fprintln(os.Stderr, string(startupJSON))
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	<-sigCh
+
+	ctx, cancel := context.WithTimeout(context.Background(), opts.ShutdownTimeout)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		fmt.Fprintf(os.Stderr, "Shutdown error: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func runKeyCLI(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "Usage: gemini-worker-gateway key <create|list|revoke|rotate> [flags]")
+		return 2
+	}
+	sub := args[0]
+	subArgs := args[1:]
+
+	switch sub {
+	case "create":
+		fs := flag.NewFlagSet("key create", flag.ContinueOnError)
+		fs.SetOutput(os.Stderr)
+		var (
+			dataDir    string
+			keyID      string
+			label      string
+			scopes     multiStringFlag
+			cidrs      multiStringFlag
+			rpm        int
+			maxConc    int
+			dailyJob   int
+			dailyMedia int
+			ttlStr     string
+		)
+		fs.StringVar(&dataDir, "data-dir", "", "Gemini Worker data directory")
+		fs.StringVar(&keyID, "key-id", "", "Key identifier (2-24 lowercase alnum/hyphen)")
+		fs.StringVar(&keyID, "id", "", "Alias for --key-id")
+		fs.StringVar(&label, "label", "", "Human label for key")
+		fs.StringVar(&label, "name", "", "Alias for --label")
+		fs.Var(&scopes, "scopes", "Comma-separated scopes (chat,images,videos,media,jobs,jobs:read,usage:read,read)")
+		fs.Var(&scopes, "scope", "Alias for --scopes")
+		fs.Var(&cidrs, "cidr", "Allowed CIDRs (comma-separated or repeatable)")
+		fs.Var(&cidrs, "allowed-cidrs", "Alias for --cidr")
+		fs.IntVar(&rpm, "rpm", keystore.DefaultRPMLimit, "Requests per minute limit")
+		fs.IntVar(&maxConc, "max-concurrent", keystore.DefaultMaxConcurrentJob, "Max concurrent active jobs")
+		fs.IntVar(&dailyJob, "daily-quota", keystore.DefaultDailyJobQuota, "Daily total job quota (UTC)")
+		fs.IntVar(&dailyMedia, "daily-media-quota", keystore.DefaultDailyMediaQuota, "Daily media generation quota (UTC)")
+		fs.StringVar(&ttlStr, "ttl", "", "Optional key TTL (e.g. 24h, 30d)")
+		if err := fs.Parse(subArgs); err != nil {
+			return 2
+		}
+
+		var expiresAt *float64
+		if strings.TrimSpace(ttlStr) != "" {
+			d, err := keystore.ParseTTL(ttlStr)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+				return 1
+			}
+			ts := float64(time.Now().Add(d).UnixNano()) / 1e9
+			expiresAt = &ts
+		}
+
+		st := keystore.NewStore(config.ResolveDataDir(dataDir))
+		dm := dailyMedia
+		minted, err := st.CreateKey(keystore.CreateOptions{
+			KeyID:             keyID,
+			Label:             label,
+			Scopes:            scopes,
+			AllowedCIDRs:      cidrs,
+			RPMLimit:          rpm,
+			MaxConcurrentJobs: maxConc,
+			DailyJobQuota:     dailyJob,
+			DailyMediaQuota:   &dm,
+			ExpiresAt:         expiresAt,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			return 1
+		}
+		printJSONStdout(map[string]any{
+			"api_key":        minted.APIKey,
+			"key":            minted.Record.PublicSummary(),
+			"notice":         "Store this api_key securely now; only its salted HMAC-SHA256 digest is persisted on disk.",
+			"revoke_command": "gemini-worker-gateway key revoke " + minted.Record.KeyID,
+		})
+		return 0
+
+	case "list":
+		fs := flag.NewFlagSet("key list", flag.ContinueOnError)
+		fs.SetOutput(os.Stderr)
+		var dataDir string
+		fs.StringVar(&dataDir, "data-dir", "", "Gemini Worker data directory")
+		if err := fs.Parse(subArgs); err != nil {
+			return 2
+		}
+		st := keystore.NewStore(config.ResolveDataDir(dataDir))
+		keys, err := st.ListKeys()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			return 1
+		}
+		summaries := make([]map[string]any, 0, len(keys))
+		for _, k := range keys {
+			summaries = append(summaries, k.PublicSummary())
+		}
+		printJSONStdout(map[string]any{"keys": summaries, "count": len(summaries)})
+		return 0
+
+	case "revoke":
+		fs := flag.NewFlagSet("key revoke", flag.ContinueOnError)
+		fs.SetOutput(os.Stderr)
+		var dataDir, keyID string
+		fs.StringVar(&dataDir, "data-dir", "", "Gemini Worker data directory")
+		fs.StringVar(&keyID, "key-id", "", "Key ID to revoke")
+		if err := fs.Parse(subArgs); err != nil {
+			return 2
+		}
+		if keyID == "" && fs.NArg() == 1 {
+			keyID = fs.Arg(0)
+		}
+		if keyID == "" {
+			fmt.Fprintln(os.Stderr, "Usage: gemini-worker-gateway key revoke [--data-dir DIR] <key_id>")
+			return 2
+		}
+		st := keystore.NewStore(config.ResolveDataDir(dataDir))
+		updated, err := st.RevokeKey(keyID, time.Now())
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			return 1
+		}
+		printJSONStdout(map[string]any{
+			"revoked": updated.KeyID,
+			"key":     updated.PublicSummary(),
+		})
+		return 0
+
+	case "rotate":
+		fs := flag.NewFlagSet("key rotate", flag.ContinueOnError)
+		fs.SetOutput(os.Stderr)
+		var (
+			dataDir  string
+			keyID    string
+			reEnable bool
+		)
+		fs.StringVar(&dataDir, "data-dir", "", "Gemini Worker data directory")
+		fs.StringVar(&keyID, "key-id", "", "Key ID to rotate")
+		fs.BoolVar(&reEnable, "re-enable", false, "Re-enable a revoked key during rotation")
+		if err := fs.Parse(subArgs); err != nil {
+			return 2
+		}
+		if keyID == "" && fs.NArg() == 1 {
+			keyID = fs.Arg(0)
+		}
+		if keyID == "" {
+			fmt.Fprintln(os.Stderr, "Usage: gemini-worker-gateway key rotate [--data-dir DIR] [--re-enable] <key_id>")
+			return 2
+		}
+		st := keystore.NewStore(config.ResolveDataDir(dataDir))
+		minted, err := st.RotateKey(keyID, reEnable)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			return 1
+		}
+		printJSONStdout(map[string]any{
+			"rotated": minted.Record.KeyID,
+			"api_key": minted.APIKey,
+			"key":     minted.Record.PublicSummary(),
+			"notice":  "Previous secret is immediately invalidated; store the new api_key securely now.",
+		})
+		return 0
+
+	default:
+		fmt.Fprintf(os.Stderr, "Unknown key subcommand %q. Use create, list, revoke, or rotate.\n", sub)
+		return 2
+	}
+}
+
+func runSelfCheck() int {
+	tmpDir, err := os.MkdirTemp("", "gemini-worker-gateway-check-*")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Self-check failed: %v\n", err)
+		return 1
+	}
+	defer os.RemoveAll(tmpDir)
+
+	// 1. Verify non-loopback & funnel rejection.
+	badOpts := config.DefaultOptions()
+	badOpts.DataDir = tmpDir
+	badOpts.Host = "0.0.0.0"
+	if err := badOpts.ValidateAndNormalize(); err == nil {
+		fmt.Fprintln(os.Stderr, "Self-check failed: expected 0.0.0.0 rejection")
+		return 1
+	}
+	if err := config.ValidateRawCLIArgs([]string{"--tailscale", "funnel"}); err == nil {
+		fmt.Fprintln(os.Stderr, "Self-check failed: expected funnel rejection")
+		return 1
+	}
+
+	// 2. Verify key mint + constant-time auth.
+	ks := keystore.NewStore(tmpDir)
+	minted, err := ks.CreateKey(keystore.CreateOptions{KeyID: "smoke01", Label: "smoke"})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Self-check failed: %v\n", err)
+		return 1
+	}
+	reg, err := ks.LoadCached()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Self-check failed: %v\n", err)
+		return 1
+	}
+	if _, err := keystore.Authenticate(minted.APIKey, reg, "127.0.0.1", time.Now()); err != nil {
+		fmt.Fprintf(os.Stderr, "Self-check failed: auth: %v\n", err)
+		return 1
+	}
+
+	// 3. Verify server initializes SQLite WAL v2 cleanly.
+	opts := config.DefaultOptions()
+	opts.DataDir = tmpDir
+	opts.Port = 0
+	srv, err := server.New(opts)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Self-check failed: server init: %v\n", err)
+		return 1
+	}
+	defer srv.Close()
+
+	fmt.Printf("gemini-worker-gateway %s self-check passed.\n", config.DefaultVersion)
+	return 0
+}
+
+func parseFlexibleDuration(raw string) (time.Duration, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, errors.New("empty duration")
+	}
+	if d, err := time.ParseDuration(trimmed); err == nil {
+		return d, nil
+	}
+	var secs float64
+	if _, err := fmt.Sscanf(trimmed, "%f", &secs); err == nil && secs > 0 {
+		return time.Duration(secs * float64(time.Second)), nil
+	}
+	return 0, fmt.Errorf("invalid duration %q", raw)
+}
+
+func printJSONStdout(obj any) {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(obj)
+}

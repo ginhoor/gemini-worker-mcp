@@ -16,21 +16,43 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Check shell scripts syntax
-        run: sh -n scripts/build.sh scripts/install-app.sh scripts/package-release.sh
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '^1.26.0'
+          cache-dependency-path: gateway/go.sum
+
+      - name: Check shell scripts & LaunchAgent plist syntax
+        run: |
+          sh -n scripts/build.sh scripts/install-app.sh scripts/package-release.sh
+          bash -n deploy/gateway-ctl.sh
+          plutil -lint deploy/io.github.ginhoor.gemini-worker-gateway.plist.template
 
       - name: Verify single VERSION source consistency
         run: |
           ver=$(tr -d ' \t\r\n' < VERSION)
           swift_ver=$(awk -F'"' '/^let workerAppVersion = / {print $2; exit}' App/L10n.swift)
+          go_ver=$(awk -F'"' '/^[[:space:]]*(var[[:space:]]+)?DefaultVersion[[:space:]]*=/ {print $2; exit}' gateway/internal/config/config.go)
           test -n "$ver"
           test "$ver" = "$swift_ver"
+          test "$ver" = "$go_ver"
 
       - name: Run SwiftPM unit tests (warnings as errors)
         run: swift test -Xswiftc -warnings-as-errors
 
       - name: Verify Universal 2 macOS .app build
         run: bash scripts/build.sh --check-only --universal
+
+      - name: Run Go Gateway vet, race tests, and pure-Go Universal 2 build check
+        working-directory: gateway
+        run: |
+          go version
+          go vet ./...
+          go test -race -count=1 ./...
+          ver=$(tr -d ' \t\r\n' < ../VERSION)
+          ldflags="-s -w -X github.com/ginhoor/gemini-worker-mcp/gateway/internal/config.DefaultVersion=${ver}"
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "$ldflags" -o "$RUNNER_TEMP/gemini-worker-gateway-arm64" ./cmd/gemini-worker-gateway
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags "$ldflags" -o "$RUNNER_TEMP/gemini-worker-gateway-x86_64" ./cmd/gemini-worker-gateway
 
       - name: Run DSH adapter unit tests
         run: node --test adapters/dsh/test_dsh_project.mjs

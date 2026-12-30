@@ -27,6 +27,9 @@ public func runGeminiWorkerMain() -> Never {
         GeminiWorker shell-mcp                     Start opt-in local shell-mcp stdio server (off by default)
         GeminiWorker mcp-http <init|token|revoke|serve|serve-ts|funnel>
                                                    Optional opt-in hardened remote HTTP MCP (off by default)
+        GeminiWorker api-gateway [serve] [--host 127.0.0.1|::1] [--port 18489]
+                                                   [Deprecated Phase 1 fallback; use gateway/ for P2] Loopback-only HTTP API (off by default)
+        GeminiWorker api-key <create|list|revoke>  Issue, list, or revoke digested HTTP API keys
         GeminiWorker health                        Check worker health, queue and usage
         GeminiWorker doctor [--ax]                 Run diagnostics (optional redacted AX tree)
         GeminiWorker submit [--mode chat|task] [--model ...] [--project DIR] [--dry-run] [--attach FILE]... [--prompt TEXT]
@@ -49,10 +52,11 @@ public func runGeminiWorkerMain() -> Never {
         GeminiWorker prune [--days N] [--keep N] [--dry-run] [--vacuum]
         GeminiWorker connect <agy|codex|claude|cursor|opencode|openclaw|pi|dsh|status> [--write|--remove]
                                                    Print, verify, or atomically write/remove client MCP config
-        GeminiWorker install-plugin [--target antigravity|claude|all] [--uninstall]
-                                                   Install quota-saving flash_lite/haiku relay plugin
+        GeminiWorker install-plugin [--target antigravity|claude|codex|dsh|all] [--uninstall]
+                                                   Install quota-saving relay plugin (Antigravity, Claude Code, Codex, DSH)
         GeminiWorker relay-state <get|set|off|list> [--session KEY] [...]
-        GeminiWorker relay-hook                    Native PreInvocation / UserPromptSubmit hook
+        GeminiWorker relay-hook [--harness antigravity|claude|codex|dsh]
+                                                   Native PreInvocation / UserPromptSubmit / DSH relay hook
         GeminiWorker sync-skills [--target DIR]    Copy bundled SKILL.md to local agent skill dirs
         GeminiWorker install-cli                   Symlink ~/.local/bin/gemini-worker + install gemini-worker-shell-mcp
         GeminiWorker serve                         Ensure menu-bar app is running
@@ -132,4 +136,20 @@ private func runLightweightSelfCheck() throws {
     shellTools.count == 5
       && shellToolNames == ["host_exec", "read_log", "read_files", "edit_file", "rg_search"],
     "expected_5_shell_mcp_tools")
+
+  let smokeClient = WorkerClient(dataDir: dir, configURL: cfg, allowLaunch: false)
+  let minted = try APIKeyStore.createKey(in: dir, keyID: "smoke01", label: "smoke")
+  let reg = try APIKeyStore.loadRegistry(in: dir)
+  if case .success(let rec) = APIKeyStore.authenticate(
+    bearerToken: minted.apiKey, registry: reg, clientIP: "127.0.0.1"
+  ) {
+    try require(rec.key_id == "smoke01", "api_key_smoke_id")
+  } else {
+    throw Problem("api_key_smoke_auth_failed")
+  }
+  var badOpts = APIGatewayOptions()
+  badOpts.host = "0.0.0.0"
+  if (try? APIGatewayHTTPServer(client: smokeClient, options: badOpts)) != nil {
+    throw Problem("api_gateway_must_reject_non_loopback")
+  }
 }

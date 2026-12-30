@@ -1580,9 +1580,12 @@ struct WorkerClient {
     return out
   }
 
-  func enqueue(request: [String: Any], parent: String? = nil, requestID: String? = nil) throws
-    -> [String: Any]
-  {
+  func enqueue(
+    request: [String: Any],
+    parent: String? = nil,
+    requestID: String? = nil,
+    ownerKeyID: String = "local"
+  ) throws -> [String: Any] {
     if let requestID {
       guard requestID.range(of: #"^[a-zA-Z0-9._:-]{1,120}$"#, options: .regularExpression) != nil
       else {
@@ -1665,11 +1668,12 @@ struct WorkerClient {
     let key = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     let ts = Date().timeIntervalSince1970
     try db.exec(
-      "INSERT INTO jobs(id,created,changed,state,request,parent,dedup) VALUES(?,?,?,'queued',?,?,?)",
+      "INSERT INTO jobs(id,created,changed,state,request,parent,dedup,owner_key_id) VALUES(?,?,?,'queued',?,?,?,?)",
       [
         .text(key), .double(ts), .double(ts), .text(dataStr),
         parent.map(SQLValue.text) ?? .null,
         requestID.map(SQLValue.text) ?? .null,
+        .text(ownerKeyID),
       ]
     )
     try db.exec("COMMIT")
@@ -2872,11 +2876,26 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
       }
       i += 1
     }
-    try printResult(try ClientIntegration.installPlugin(target: target, uninstall: uninstall))
+    try printResult(
+      try ClientIntegration.installPlugin(
+        target: target, uninstall: uninstall, dataDir: client.dataDir))
     return 0
   case "relay-hook":
+    var harnessOverride: RelayHarness? = nil
+    var i = 0
+    while i < rest.count {
+      let a = rest[i]
+      switch a {
+      case "--harness":
+        harnessOverride = try RelayHarness.parse(try nextValue(&i, a))
+      default:
+        throw Problem("Unknown option: \(a)")
+      }
+      i += 1
+    }
     let input = FileHandle.standardInput.readDataToEndOfFile()
-    let output = RelayHook.process(stdinData: input, dataDir: client.dataDir)
+    let output = RelayHook.process(
+      stdinData: input, dataDir: client.dataDir, harnessOverride: harnessOverride)
     print(try formatWorkerJSON(output, pretty: false))
     return 0
   case "relay-state":
@@ -3586,6 +3605,196 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
       try client.answerQuestion(
         jobID: jobID, choice: choice, text: textArg, dismiss: dismiss,
         expectedQuestionSHA256: expectedQuestionSHA256))
+    return 0
+  case "api-key":
+    guard let sub = rest.first else {
+      throw CLIUsageError(
+        "Usage: GeminiWorker api-key <create|list|revoke> [options]"
+      )
+    }
+    let subArgs = Array(rest.dropFirst())
+    func nextSub(_ i: inout Int, _ flag: String) throws -> String {
+      guard i + 1 < subArgs.count else { throw CLIUsageError("Missing value for \(flag)") }
+      i += 1
+      return subArgs[i]
+    }
+    switch sub {
+    case "create":
+      var keyID: String? = nil
+      var label: String? = nil
+      var scopes: [String] = []
+      var cidrs: [String] = []
+      var rpm = APIKeyStore.defaultRPMLimit
+      var maxConc = APIKeyStore.defaultMaxConcurrentJobs
+      var dailyQuota = APIKeyStore.defaultDailyJobQuota
+      var dailyMediaQuota = APIKeyStore.defaultDailyMediaQuota
+      var expiresAt: Double? = nil
+      var i = 0
+      while i < subArgs.count {
+        let a = subArgs[i]
+        switch a {
+        case "--key-id", "--id":
+          keyID = try nextSub(&i, a)
+        case "--label", "--name":
+          label = try nextSub(&i, a)
+        case "--scopes", "--scope":
+          scopes.append(try nextSub(&i, a))
+        case "--cidr", "--allowed-cidrs":
+          cidrs.append(try nextSub(&i, a))
+        case "--rpm", "--rpm-limit":
+          guard let v = Int(try nextSub(&i, a)) else {
+            throw CLIUsageError("Invalid \(a) value")
+          }
+          rpm = v
+        case "--max-concurrent", "--max-concurrent-jobs":
+          guard let v = Int(try nextSub(&i, a)) else {
+            throw CLIUsageError("Invalid \(a) value")
+          }
+          maxConc = v
+        case "--daily-quota", "--daily-job-quota":
+          guard let v = Int(try nextSub(&i, a)) else {
+            throw CLIUsageError("Invalid \(a) value")
+          }
+          dailyQuota = v
+        case "--daily-media-quota":
+          guard let v = Int(try nextSub(&i, a)) else {
+            throw CLIUsageError("Invalid \(a) value")
+          }
+          dailyMediaQuota = v
+        case "--ttl", "--expires-in":
+          let ttl = try APIKeyStore.parseKeyTTLSeconds(try nextSub(&i, a))
+          expiresAt = Date().timeIntervalSince1970 + ttl
+        default:
+          throw CLIUsageError("Unknown option: \(a)")
+        }
+        i += 1
+      }
+      let minted = try APIKeyStore.createKey(
+        in: client.dataDir,
+        keyID: keyID,
+        label: label,
+        scopes: scopes.isEmpty ? nil : scopes,
+        allowedCIDRs: cidrs.isEmpty ? nil : cidrs,
+        rpmLimit: rpm,
+        maxConcurrentJobs: maxConc,
+        dailyJobQuota: dailyQuota,
+        dailyMediaQuota: dailyMediaQuota,
+        expiresAt: expiresAt
+      )
+      try printResult([
+        "api_key": minted.apiKey,
+        "key": minted.record.publicSummary,
+        "notice": "Store this api_key securely now; only its salted HMAC-SHA256 digest is saved on disk.",
+        "revoke_command": "gemini-worker api-key revoke \(minted.record.key_id)",
+      ])
+      return 0
+    case "list":
+      if !subArgs.isEmpty {
+        throw CLIUsageError("Usage: GeminiWorker api-key list")
+      }
+      let keys = try APIKeyStore.listKeys(in: client.dataDir).map(\.publicSummary)
+      try printResult(["keys": keys, "count": keys.count])
+      return 0
+    case "revoke":
+      var targetID: String? = nil
+      var i = 0
+      while i < subArgs.count {
+        let a = subArgs[i]
+        if a == "--key-id" || a == "--id" {
+          targetID = try nextSub(&i, a)
+        } else if a.hasPrefix("--") {
+          throw CLIUsageError("Unknown option: \(a)")
+        } else if targetID == nil {
+          targetID = a
+        } else {
+          throw CLIUsageError("Unexpected argument: \(a)")
+        }
+        i += 1
+      }
+      guard let targetID else {
+        throw CLIUsageError("Usage: GeminiWorker api-key revoke <key_id>")
+      }
+      let updated = try APIKeyStore.revokeKey(keyID: targetID, in: client.dataDir)
+      try printResult([
+        "revoked": updated.key_id,
+        "key": updated.publicSummary,
+      ])
+      return 0
+    default:
+      throw CLIUsageError(
+        "Unknown api-key subcommand '\(sub)'. Use create, list, or revoke."
+      )
+    }
+  case "api-gateway":
+    var gwArgs = rest
+    if gwArgs.first == "serve" {
+      gwArgs.removeFirst()
+    }
+    func nextGW(_ i: inout Int, _ flag: String) throws -> String {
+      guard i + 1 < gwArgs.count else { throw CLIUsageError("Missing value for \(flag)") }
+      i += 1
+      return gwArgs[i]
+    }
+    var opts = APIGatewayOptions()
+    var i = 0
+    while i < gwArgs.count {
+      let a = gwArgs[i]
+      switch a {
+      case "--host":
+        opts.host = try nextGW(&i, a)
+      case "--port":
+        guard let p = UInt16(try nextGW(&i, a)) else {
+          throw CLIUsageError("Invalid --port (expected 0..65535)")
+        }
+        opts.port = p
+      case "--allow-origin":
+        opts.allowedOrigins.insert(try nextGW(&i, a))
+      case "--trust-proxy":
+        opts.trustProxy = true
+      case "--wait-timeout":
+        guard let v = Double(try nextGW(&i, a)), v > 0 else {
+          throw CLIUsageError("Invalid --wait-timeout (seconds > 0)")
+        }
+        opts.waitTimeoutSeconds = v
+      case "--keepalive-seconds", "--keepalive":
+        guard let v = Double(try nextGW(&i, a)), v > 0 else {
+          throw CLIUsageError("Invalid --keepalive-seconds (seconds > 0)")
+        }
+        opts.keepaliveIntervalSeconds = v
+      case "--allow-remote-bind", "--tailscale", "--funnel", "--serve-ts":
+        throw Problem(
+          "Option '\(a)' is prohibited in Phase 1. Phase 1 HTTP API Gateway strictly binds loopback only (127.0.0.1 or ::1)."
+        )
+      default:
+        throw CLIUsageError("Unknown api-gateway option: \(a)")
+      }
+      i += 1
+    }
+    let server = try APIGatewayHTTPServer(client: client, options: opts)
+    try server.start()
+    signal(SIGTERM, SIG_IGN)
+    signal(SIGINT, SIG_IGN)
+    let sigQueue = DispatchQueue(label: "GeminiWorker.api-gateway.signals")
+    let termSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: sigQueue)
+    termSrc.setEventHandler { server.stop() }
+    termSrc.resume()
+    let intSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: sigQueue)
+    intSrc.setEventHandler { server.stop() }
+    intSrc.resume()
+    let startupInfo: [String: Any] = [
+      "listening": true,
+      "host": server.boundHost,
+      "port": Int(server.boundPort),
+      "loopback_only": true,
+      "trust_proxy": opts.trustProxy,
+      "deprecated": true,
+      "replacement": "gateway/ (gemini-worker-gateway)",
+    ]
+    fputs((try formatWorkerJSON(startupInfo, pretty: false)) + "\n", stderr)
+    fflush(stderr)
+    withExtendedLifetime((termSrc, intSrc)) {
+      server.serveLoop()
+    }
     return 0
   default:
     return 2

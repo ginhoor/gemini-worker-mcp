@@ -19,7 +19,7 @@ if [[ ! -f "$repo_root/VERSION" ]]; then
     exit 1
 fi
 app_version=$(tr -d ' \t\r\n' < "$repo_root/VERSION")
-app_build="71"
+app_build="72"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -75,7 +75,26 @@ for n in 16 32 128 256 512; do
     sips -z "$n" "$n" App/Icon.png --out "$stage/Worker.iconset/icon_${n}x${n}.png" >/dev/null
     sips -z "$((n*2))" "$((n*2))" App/Icon.png --out "$stage/Worker.iconset/icon_${n}x${n}@2x.png" >/dev/null
 done
-iconutil -c icns "$stage/Worker.iconset" -o "$app/Contents/Resources/Worker.icns"
+if ! iconutil -c icns "$stage/Worker.iconset" -o "$app/Contents/Resources/Worker.icns" 2>/dev/null; then
+    echo "Warning: iconutil failed; falling back to Python ICNS writer." >&2
+    /usr/bin/python3 - "$stage/Worker.iconset" "$app/Contents/Resources/Worker.icns" <<'PY'
+import pathlib, struct, sys
+iconset, out_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+chunks = []
+for tag, name in (
+    (b"icp4", "icon_16x16.png"),
+    (b"icp5", "icon_32x32.png"),
+    (b"ic07", "icon_128x128.png"),
+    (b"ic08", "icon_256x256.png"),
+    (b"ic09", "icon_512x512.png"),
+    (b"ic10", "icon_512x512@2x.png"),
+):
+    data = (iconset / name).read_bytes()
+    chunks.append(tag + struct.pack(">I", 8 + len(data)) + data)
+body = b"".join(chunks)
+out_path.write_bytes(b"icns" + struct.pack(">I", 8 + len(body)) + body)
+PY
+fi
 cp App/LICENSE "$app/Contents/Resources/GeminiAX-LICENSE"
 if [[ -f "skills/gemini-worker/SKILL.md" ]]; then
     cp "skills/gemini-worker/SKILL.md" "$app/Contents/Resources/SKILL.md"
@@ -93,14 +112,31 @@ if [[ -d "extensions/antigravity" ]]; then
     fi
     chmod 0755 "$app/Contents/Resources/extensions/antigravity/scripts/relay-hook.sh"
 fi
+if [[ -d "extensions/codex" ]]; then
+    mkdir -p "$app/Contents/Resources/extensions"
+    cp -R "extensions/codex" "$app/Contents/Resources/extensions/codex"
+fi
+if [[ -d "extensions/dsh" ]]; then
+    mkdir -p "$app/Contents/Resources/extensions"
+    cp -R "extensions/dsh" "$app/Contents/Resources/extensions/dsh"
+    rm -f "$app/Contents/Resources/extensions/dsh/local-plugins/gemini-worker-relay/test_dsh_relay.mjs"
+fi
 
 # Apple's /usr/bin/python3 xcrun shim can inject a CommandLineTools SDKROOT into child processes
 # even when xcode-select points to Xcode.app, breaking SwiftUI macro plugin resolution.
+dev_dir=$(xcode-select -p 2>/dev/null || true)
 if [[ "${SDKROOT:-}" == /Library/Developer/CommandLineTools/* ]]; then
-    dev_dir=$(xcode-select -p 2>/dev/null || true)
     if [[ "$dev_dir" == /Applications/Xcode*.app/* ]]; then
         unset SDKROOT
     fi
+fi
+# CommandLineTools MacOSX27+ beta SDK references SwiftUIMacros without bundling libSwiftUIMacros.dylib;
+# fall back to MacOSX26.sdk when building purely with CommandLineTools and SDKROOT is unset.
+if [[ -z "${SDKROOT:-}" ]] \
+    && [[ "$dev_dir" == "/Library/Developer/CommandLineTools" ]] \
+    && [[ ! -f "/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib" ]] \
+    && [[ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk" ]]; then
+    export SDKROOT="/Library/Developer/CommandLineTools/SDKs/MacOSX26.sdk"
 fi
 
 if [[ "$universal" -eq 1 ]]; then

@@ -2,6 +2,31 @@
 
 All notable changes to **Gemini Worker MCP** are documented in this file.
 
+## [4.1.0] - 2026-12-30
+
+> Highlights since `v4.0.4` (see GitHub Releases for `v3.8.0`–`v4.0.4` release notes).
+
+### Added
+- **Pure-Go Intranet HTTP API Gateway — Phase 2 · Milestone 1 (`gateway/`, `deploy/`, `docs/API_GATEWAY_P2.md`, #54)**:
+  - Introduced an independent pure-Go (`CGO_ENABLED=0`) HTTP/SSE/Media API Gateway binary (`gemini-worker-gateway`) using `net/http` and pure-Go `modernc.org/sqlite` dual-pool WAL access (read-only pool with `query_only=ON` for zero steady-state write locks; serialized `BEGIN IMMEDIATE` writer).
+  - **Strict Loopback & Tailnet-Only Security Baseline**: binds strictly to `127.0.0.1` / `::1` / `localhost` (default `127.0.0.1:18489`) and hard-rejects `0.0.0.0`, `[::]`, LAN/WAN hosts, `--allow-remote-bind`, `--funnel`, and `--tailscale funnel`. Supports anti-spoofing `--trust-proxy` (rightmost valid `X-Forwarded-For` IP only when peer is loopback), bounded in-memory `IPFail2Ban` (4096-entry cap), salted HMAC-SHA256 `api-keys.json` (`0600`) with fail-closed `503 registry_corrupt`, scoped idempotency (`409 idempotency_key_conflict` + disconnect-safe replay), zero-existence-side-channel `404` tenant isolation, outbound redaction, and `0600` control-char-sanitized audit logs.
+  - **Multimodal & Streaming Media Endpoints**: added `POST /v1/images/generations` (`images`/`media` scope), `POST /v1/videos/generations` (`videos`/`media` scope, async `202 Accepted`), inline Base64 reference/start/end frame staging with magic-byte sniffing & automatic GC, atomic UTC `daily_media_quota`, and `GET`/`HEAD /v1/jobs/{job_id}/media/{filename}` streaming via `http.ServeContent` with native HTTP Range `206` support, SHA-256 manifest allowlisting, and `O_NOFOLLOW` traversal defense.
+  - **Operations Helpers**: added `deploy/gateway-ctl.sh` (`build`, `render-plist`, `start`, `stop`, `status`, `tailscale-serve on|off|status` with hard-refusal of `funnel`, PID+comm verification, startup rollback, and XML escaping) and `deploy/io.github.ginhoor.gemini-worker-gateway.plist.template`.
+  - Marked legacy Swift `GeminiWorker api-gateway` (Phase 1) as deprecated opt-in fallback while preserving instant rollback and P1 test coverage.
+- **Opt-In Loopback OpenAI & Async Jobs HTTP API Gateway — Phase 1 (`App/APIGatewayServer.swift`, `App/APIKeyStore.swift`, `docs/API_GATEWAY_P1.md`, #53)**:
+  - Added `owner_key_id TEXT NOT NULL DEFAULT 'local'` tenant isolation to `queue.sqlite` (idempotent in-place migration) so local CLI/MCP jobs remain hidden (`404`) from HTTP API keys, and hard-blocked `# gemini-worker:run` / `# gemini-ax:run` local script execution for all non-`local` jobs in the desktop approval monitor.
+  - Added OpenAI-compatible `/v1/chat/completions` (stateless transcript + `X-Gemini-Parent-Job-Id` continuation + SSE keepalives & disconnect cancellation), `/v1/jobs` async lifecycle with long-polling, `/v1/models`, `/v1/usage`, `/v1/health`, `/healthz`, and `GeminiWorker api-key <create|list|revoke>`.
+- **Native Codex & DSH Quota-Saving Relay Support (`extensions/codex/`, `extensions/dsh/`, `App/RelayPlugin.swift`, #52)**:
+  - Bundled native Codex subagent/skill pack (`agents/gemini-worker-relay.toml`, non-destructive `hooks.json` merge) and DSH local Cordis relay plugin (`systemPrompt.context`, `/gemini-worker-relay`, `/gemini-worker-off`) inside `Gemini Worker.app`.
+  - Extended `install-plugin --target <antigravity|claude|codex|dsh|all>` and `relay-hook --harness <antigravity|claude|codex|dsh>`.
+- **Release Packaging & CI/Release Pipeline (`scripts/package-release.sh`, `.github/workflows/`)**:
+  - Updated `scripts/package-release.sh` to build and package `gemini-worker-gateway-v4.1.0-macos.zip` (Universal 2 `arm64`+`x86_64`, `CGO_ENABLED=0`, `-ldflags` version injection, plus `deploy/` & `docs/API_GATEWAY_P2.md`) alongside `Gemini-Worker-v4.1.0-macos.zip`, covered by a unified `SHA256SUMS.txt`.
+  - Updated CI & Release workflows with Go toolchain setup (`^1.26.0`), `go vet`, `go test -race -count=1`, cross-arch pure-Go build checks, `bash -n deploy/gateway-ctl.sh`, `plutil -lint`, and single-source `VERSION` parity checks across Swift and Go.
+
+### Fixed
+- **Hardened `connect` `HOME` override & uninstalled client guards (`App/RelayPlugin.swift`, `App/WorkerClient.swift`, #50)**:
+  - Respected `HOME` environment overrides consistently across `connect` / `install-plugin` / `sync-skills` and avoided creating config files/directories for uninstalled MCP clients.
+
 ## [3.7.2] - 2026-12-24
 
 ### Fixed

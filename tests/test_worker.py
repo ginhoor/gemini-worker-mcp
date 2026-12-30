@@ -136,6 +136,14 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
         self.assertTrue((resources / "adapters/dsh/dsh-project-context.mjs").is_file())
         self.assertTrue((resources / "extensions/antigravity/plugin.json").is_file())
         self.assertTrue((resources / "extensions/antigravity/scripts/relay-hook.sh").is_file())
+        self.assertTrue((resources / "extensions/codex/agents/gemini-worker-relay.toml").is_file())
+        self.assertTrue((resources / "extensions/codex/skills/gemini-worker-relay/SKILL.md").is_file())
+        self.assertTrue((resources / "extensions/codex/skills/gemini-worker-off/SKILL.md").is_file())
+        self.assertTrue((resources / "extensions/dsh/local-plugins/gemini-worker-relay/index.mjs").is_file())
+        self.assertTrue((resources / "extensions/dsh/local-plugins/gemini-worker-relay/relay-core.mjs").is_file())
+        self.assertFalse((resources / "extensions/dsh/local-plugins/gemini-worker-relay/test_dsh_relay.mjs").exists())
+        self.assertTrue((resources / "extensions/dsh/skills/gemini-worker-relay/SKILL.md").is_file())
+        self.assertTrue((resources / "extensions/dsh/skills/gemini-worker-off/SKILL.md").is_file())
         plugin_skill = resources / "extensions/antigravity/skills/gemini-worker/SKILL.md"
         self.assertTrue(plugin_skill.is_file())
         self.assertEqual(
@@ -248,7 +256,10 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
         self.assertEqual(canceled["state"], "canceled")
 
     def test_task_fixed_home_and_project_overlap_wait_reason(self) -> None:
-        home_tmp = Path(tempfile.mkdtemp(prefix="gw-proj-", dir=str(Path.home())))
+        import pwd
+
+        real_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+        home_tmp = Path(tempfile.mkdtemp(prefix="gw-proj-", dir=str(real_home)))
         self.addCleanup(lambda: (sub_a.rmdir() if sub_a.exists() else None, sub_b.rmdir() if sub_b.exists() else None, home_tmp.rmdir() if home_tmp.exists() else None))
         sub_a = home_tmp / "a"
         sub_b = home_tmp / "b"
@@ -265,7 +276,7 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
             self._run_cli("submit", "--mode", "task", "--project", str(sub_b), "--prompt", "work b").stdout
         )
 
-        self.assertEqual(j1["folder"], str(Path.home().resolve()))
+        self.assertEqual(j1["folder"], str(real_home))
         self.assertEqual(j1["project"], str(sub_a.resolve()))
         self.assertEqual(j2["wait_reason"], "project_overlap")
         self.assertEqual(j2["blocked_by_job_id"], j1["job_id"])
@@ -910,6 +921,71 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
         self.assertIn("sub-e2e", sys_msg)
         self.assertIn("job-e2e", sys_msg)
 
+        # Codex & DSH explicit --harness relay-hook roundtrip
+        codex_hook = json.loads(
+            self._run_cli(
+                "relay-hook",
+                "--harness",
+                "codex",
+                stdin_text=json.dumps(
+                    {
+                        "hook_event_name": "UserPromptSubmit",
+                        "session_id": "e2e-conv",
+                        "turn_id": "turn-1",
+                        "prompt": "review code",
+                    }
+                ),
+            ).stdout
+        )
+        codex_ctx = codex_hook["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("harness=codex", codex_ctx)
+        self.assertIn("followup_task(target='sub-e2e'", codex_ctx)
+
+        dsh_hook = json.loads(
+            self._run_cli(
+                "relay-hook",
+                "--harness",
+                "dsh",
+                stdin_text=json.dumps({"dsh_session_id": "e2e-conv", "prompt": "review code"}),
+            ).stdout
+        )
+        self.assertEqual(dsh_hook["harness"], "dsh")
+        self.assertIn("send_message(agent='sub-e2e'", dsh_hook["additionalContext"])
+
+        # Isolated HOME install-plugin / --uninstall for codex & dsh
+        iso_td = tempfile.TemporaryDirectory(prefix="gw-plugin-home-")
+        self.addCleanup(iso_td.cleanup)
+        iso_home = Path(iso_td.name)
+        codex_res = json.loads(
+            self._run_cli("install-plugin", "--target", "codex", extra_env={"HOME": str(iso_home)}).stdout
+        )
+        self.assertTrue(codex_res["codex"]["installed"])
+        self.assertTrue((iso_home / ".codex/agents/gemini-worker-relay.toml").is_file())
+        self.assertTrue((iso_home / ".codex/hooks.json").is_file())
+
+        dsh_res = json.loads(
+            self._run_cli("install-plugin", "--target", "dsh", extra_env={"HOME": str(iso_home)}).stdout
+        )
+        self.assertTrue(dsh_res["dsh"]["installed"])
+        self.assertTrue((iso_home / ".dsh/local-plugins/gemini-worker-relay/index.mjs").is_file())
+        self.assertTrue((iso_home / ".dsh/cordis.patch.yml").is_file())
+
+        codex_un = json.loads(
+            self._run_cli(
+                "install-plugin", "--target", "codex", "--uninstall", extra_env={"HOME": str(iso_home)}
+            ).stdout
+        )
+        self.assertTrue(codex_un["codex"]["uninstalled"])
+        self.assertFalse((iso_home / ".codex/agents/gemini-worker-relay.toml").exists())
+
+        dsh_un = json.loads(
+            self._run_cli(
+                "install-plugin", "--target", "dsh", "--uninstall", extra_env={"HOME": str(iso_home)}
+            ).stdout
+        )
+        self.assertTrue(dsh_un["dsh"]["uninstalled"])
+        self.assertFalse((iso_home / ".dsh/local-plugins/gemini-worker-relay/index.mjs").exists())
+
         off = json.loads(self._run_cli("relay-state", "off", "--session", "e2e-conv").stdout)
         self.assertFalse(off["relay_enabled"])
         idle_hook = json.loads(
@@ -1530,6 +1606,9 @@ class ShellMCPIntegrationTests(unittest.TestCase):
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 if stream is not None and not stream.closed:
                     stream.close()
+
+
+from test_api_gateway import APIGatewayIntegrationTest  # noqa: E402,F401
 
 
 if __name__ == "__main__":

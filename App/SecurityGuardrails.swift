@@ -30,6 +30,11 @@ enum SecretRedactor {
         true
       ),
       (
+        "worker_api_key",
+        #"(?<![A-Za-z0-9])gw_sk_[a-z0-9][a-z0-9-]{1,23}_[A-Za-z0-9_-]{16,}"#,
+        true
+      ),
+      (
         "aws_access_key",
         #"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"#,
         false
@@ -74,7 +79,7 @@ enum SecretRedactor {
     return out
   }
 
-  /// Detect highest-severity credentials (PEM private keys and Gemini Worker's own remote MCP keys/tokens)
+  /// Detect highest-severity credentials (PEM private keys and Gemini Worker's own remote MCP / API Gateway keys)
   /// that must never be accidentally pasted into an outbound Gemini prompt.
   static func detectBlockedOutboundSecret(in text: String) -> String? {
     guard !text.isEmpty else { return nil }
@@ -85,6 +90,71 @@ enum SecretRedactor {
       }
     }
     return nil
+  }
+}
+
+enum PromptDirectiveGuard {
+  private static let forbiddenDirectiveRegex: NSRegularExpression? = try? NSRegularExpression(
+    pattern: #"#\s*gemini-(?:worker|ax)\s*:\s*(?:run|end)\b"#,
+    options: [.caseInsensitive]
+  )
+
+  /// Detect local script execution protocol markers (`# gemini-worker:run`, `# gemini-ax:run`, etc.)
+  /// that external HTTP API Gateway callers are strictly forbidden from injecting into prompts.
+  static func detectForbiddenDirective(in text: String) -> String? {
+    guard !text.isEmpty, let rx = forbiddenDirectiveRegex else { return nil }
+    let range = NSRange(text.startIndex..<text.endIndex, in: text)
+    guard let match = rx.firstMatch(in: text, options: [], range: range),
+      let swiftRange = Range(match.range, in: text)
+    else {
+      return nil
+    }
+    return String(text[swiftRange])
+      .replacingOccurrences(of: "\r", with: " ")
+      .replacingOccurrences(of: "\n", with: " ")
+      .trimmingCharacters(in: .whitespaces)
+  }
+}
+
+enum GatewayRedactor {
+  private static let spacedMacOSPathRegex: NSRegularExpression? = try? NSRegularExpression(
+    pattern:
+      #"(?:~\/|\/(?:Users|Library|Applications|Volumes|private|var|tmp)\/)[^\r\n"'`<>()\[\]{}]*?(?:Application Support\/Gemini(?: Desktop)? Worker(?:\/[^\s"'`<>()\[\]{}:;,]*)*|Gemini Worker\.app(?:\/[^\s"'`<>()\[\]{}:;,]*)*)"#,
+    options: []
+  )
+  private static let knownSpacedSegmentRegex: NSRegularExpression? = try? NSRegularExpression(
+    pattern:
+      #"(?:Application Support\/Gemini(?: Desktop)? Worker|Gemini Worker\.app)(?:\/[^\s"'`<>()\[\]{}:;,]*)*"#,
+    options: []
+  )
+  private static let hostPathRegex: NSRegularExpression? = try? NSRegularExpression(
+    pattern: #"(?:~\/|\/(?:Users|private|var|tmp|Applications|Volumes|etc|opt|Library)\/)[^\s"'`<>()\[\]{}]*"#,
+    options: []
+  )
+
+  /// Scrub both secrets and host filesystem paths (including space-containing macOS paths and caller `dataDir`)
+  /// before emitting text over the HTTP API Gateway or writing `api-gateway.log`.
+  static func sanitizeText(_ text: String, extraPaths: [String] = []) -> String {
+    guard !text.isEmpty else { return text }
+    var out = SecretRedactor.redactForLogs(text)
+    let normalizedExtra = extraPaths
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { !$0.isEmpty }
+      .sorted { $0.count > $1.count }
+    for path in normalizedExtra {
+      let trimmed = path.hasSuffix("/") ? String(path.dropLast()) : path
+      if !trimmed.isEmpty && out.contains(trimmed) {
+        out = out.replacingOccurrences(of: trimmed, with: "[REDACTED:path]")
+      }
+    }
+    for rx in [spacedMacOSPathRegex, knownSpacedSegmentRegex, hostPathRegex].compactMap({ $0 }) {
+      let range = NSRange(out.startIndex..<out.endIndex, in: out)
+      if rx.firstMatch(in: out, options: [], range: range) != nil {
+        out = rx.stringByReplacingMatches(
+          in: out, options: [], range: range, withTemplate: "[REDACTED:path]")
+      }
+    }
+    return out
   }
 }
 
