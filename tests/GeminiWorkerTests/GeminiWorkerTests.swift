@@ -4263,6 +4263,189 @@ final class GeminiWorkerTests: XCTestCase {
     XCTAssertEqual(afterCircuit["fallback_reason"] as? String, "flow_circuit_open:captcha")
   }
 
+  func testGoogleFlowUpstreamUDSIPCClientAndBootstrapSafety() throws {
+    // Keep Unix socket path short (<104 bytes on macOS).
+    let sockDir = URL(fileURLWithPath: "/tmp/gf-sw-\(UUID().uuidString.prefix(8))", isDirectory: true)
+    try FileManager.default.createDirectory(at: sockDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: sockDir) }
+
+    let sockPath = sockDir.appendingPathComponent("w.sock").path
+    let outPNG = sockDir.appendingPathComponent("uds-out.png")
+    let outGIF = sockDir.appendingPathComponent("uds-out.gif")
+
+    // Generate valid 4x4 PNG & tiny GIF89a.
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let ctx = try XCTUnwrap(
+      CGContext(
+        data: nil, width: 4, height: 4, bitsPerComponent: 8, bytesPerRow: 0,
+        space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    ctx.setFillColor(CGColor(red: 0.1, green: 0.7, blue: 0.4, alpha: 1.0))
+    ctx.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
+    let cgImg = try XCTUnwrap(ctx.makeImage())
+    let pngBuf = NSMutableData()
+    let pngDest = try XCTUnwrap(
+      CGImageDestinationCreateWithData(pngBuf, "public.png" as CFString, 1, nil))
+    CGImageDestinationAddImage(pngDest, cgImg, nil)
+    XCTAssertTrue(CGImageDestinationFinalize(pngDest))
+    try (pngBuf as Data).write(to: outPNG)
+
+    let tinyGIF = Data([
+      0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x21, 0xF9, 0x04, 0x01, 0x00,
+      0x00, 0x00, 0x00, 0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00,
+      0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3B,
+    ])
+    try tinyGIF.write(to: outGIF)
+
+    // Launch a minimal Python AF_UNIX HTTP/1.1 mock UDS server speaking IPC v1.
+    let serverPy = sockDir.appendingPathComponent("mock_uds.py")
+    let pyCode = """
+      import http.server, json, os, socketserver, sys
+      sock_path = sys.argv[1]
+      out_png = sys.argv[2]
+      out_gif = sys.argv[3]
+      last_path = {"path": "", "body": {}}
+      class H(http.server.BaseHTTPRequestHandler):
+          def log_message(self, *args): pass
+          def _send(self, code, obj):
+              raw = (json.dumps(obj) + "\\n").encode()
+              self.send_response(code)
+              self.send_header("Content-Type", "application/json")
+              self.send_header("Content-Length", str(len(raw)))
+              self.end_headers()
+              self.wfile.write(raw)
+          def do_GET(self):
+              if self.path == "/v1/health":
+                  self._send(200, {"ok": True, "ipc_version": "1", "state": "idle", "credits": 1000, "credits_exhausted": False})
+              elif self.path.startswith("/v1/jobs/uds-img-1"):
+                  self._send(200, {"ok": True, "job_id": "uds-img-1", "kind": "image", "state": "done", "provider_meta": {"model": "Nano Banana 3"}, "outputs": [{"path": out_png}]})
+              elif self.path.startswith("/v1/jobs/uds-anim-1"):
+                  self._send(200, {"ok": True, "job_id": "uds-anim-1", "kind": "animate", "state": "done", "provider_meta": {"model": "Omni 1.2 Flash"}, "outputs": [{"path": out_gif}]})
+              elif self.path.startswith("/v1/jobs/uds-unc-1"):
+                  self._send(200, {"ok": True, "job_id": "uds-unc-1", "kind": "video", "state": "unconfirmed", "error": "chat_bind_unconfirmed"})
+              else:
+                  self._send(404, {"ok": False, "error": {"code": "not_found", "message": "not found"}})
+          def do_POST(self):
+              n = int(self.headers.get("Content-Length", "0"))
+              body = json.loads(self.rfile.read(n).decode() or "{}")
+              last_path["path"] = self.path
+              last_path["body"] = body
+              if self.path == "/v1/jobs/image":
+                  self._send(202, {"ok": True, "job_id": "uds-img-1", "kind": "image", "state": "queued"})
+              elif self.path == "/v1/jobs/animate":
+                  if not body.get("start_frame") or not body.get("end_frame"):
+                      self._send(400, {"ok": False, "error": {"code": "invalid_request", "message": "missing frames"}})
+                  else:
+                      self._send(202, {"ok": True, "job_id": "uds-anim-1", "kind": "animate", "state": "queued"})
+              elif self.path == "/v1/jobs/video":
+                  if body.get("prompt") == "trigger_exhausted":
+                      self._send(429, {"ok": False, "error": {"code": "credits_exhausted", "message": "0 credits remaining"}})
+                  elif body.get("prompt") == "trigger_unconfirmed":
+                      self._send(202, {"ok": True, "job_id": "uds-unc-1", "kind": "video", "state": "running"})
+                  else:
+                      self._send(202, {"ok": True, "job_id": "uds-anim-1", "kind": "video", "state": "queued"})
+              else:
+                  self._send(404, {"ok": False, "error": {"code": "not_found", "message": "not found"}})
+      class S(socketserver.UnixStreamServer): pass
+      srv = S(sock_path, H)
+      os.chmod(sock_path, 0o600)
+      srv.serve_forever()
+      """
+    try pyCode.write(to: serverPy, atomically: true, encoding: .utf8)
+
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+    proc.arguments = [serverPy.path, sockPath, outPNG.path, outGIF.path]
+    proc.standardOutput = FileHandle.nullDevice
+    proc.standardError = FileHandle.nullDevice
+    try proc.run()
+    defer {
+      if proc.isRunning { proc.terminate() }
+      proc.waitUntilExit()
+    }
+    // Wait up to 3s for socket to bind.
+    let bindDeadline = Date().addingTimeInterval(3.0)
+    while !FileManager.default.fileExists(atPath: sockPath) && Date() < bindDeadline {
+      Thread.sleep(forTimeInterval: 0.02)
+    }
+    XCTAssertTrue(FileManager.default.fileExists(atPath: sockPath))
+
+    // Marker binary MUST NOT be spawned when UDS socket is already warm!
+    let markerPath = sockDir.appendingPathComponent("should-not-spawn.marker")
+    let sentinelBin = sockDir.appendingPathComponent("sentinel-flow.sh")
+    try "#!/bin/sh\ntouch '\(markerPath.path)'\nexit 1\n".write(
+      to: sentinelBin, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: sentinelBin.path)
+
+    let udsSpec = GoogleFlowServerSpec(
+      command: sentinelBin.path,
+      args: ["mcp"],
+      env: ["GOOGLE_FLOW_WORKER_SOCK": sockPath, "GOOGLE_FLOW_WORKER_HOME": sockDir.path],
+      source: "test"
+    )
+
+    // 1. Image over UDS (zero subprocess spawn!).
+    let imgReq = Request(
+      op: "submit", prompt: "uds image test", expectImage: true, imageAspectRatio: "1:1",
+      mediaRawPrompt: "uds image test", mediaProvider: "flow",
+      flowModel: "nano-banana-3", flowResolution: "2K", flowThinking: "high")
+    let imgReply = try GoogleFlowUpstream.execute(
+      request: imgReq, jobID: "aaaa1111aaaa1111aaaa1111aaaa1111",
+      config: GoogleFlowConfig(), serverSpec: udsSpec, isCancelled: { false })
+    XCTAssertEqual(imgReply.images.count, 1)
+    XCTAssertEqual(imgReply.actualModel, "google-flow:Nano Banana 3")
+    XCTAssertFalse(FileManager.default.fileExists(atPath: markerPath.path))
+
+    // 2. Dual-frame animate over UDS `/v1/jobs/animate`!
+    let animReq = Request(
+      op: "submit", prompt: "camera pan", expectVideo: true, videoDuration: 5,
+      videoAspectRatio: "16:9", videoFormat: "gif", mediaRawPrompt: "camera pan",
+      mediaProvider: "flow", flowStartFrame: outPNG.path, flowEndFrame: outPNG.path)
+    let animReply = try GoogleFlowUpstream.execute(
+      request: animReq, jobID: "bbbb2222bbbb2222bbbb2222bbbb2222",
+      config: GoogleFlowConfig(), serverSpec: udsSpec, isCancelled: { false })
+    XCTAssertEqual(animReply.videos.count, 1)
+    XCTAssertEqual(animReply.videos[0].fileExtension, "gif")
+    XCTAssertFalse(FileManager.default.fileExists(atPath: markerPath.path))
+
+    // 3. 429 credits_exhausted over UDS maps to flow_credits_exhausted.
+    let exhReq = Request(
+      op: "submit", prompt: "trigger_exhausted", expectVideo: true, videoDuration: 8,
+      videoAspectRatio: "16:9", mediaRawPrompt: "trigger_exhausted", mediaProvider: "flow")
+    XCTAssertThrowsError(
+      try GoogleFlowUpstream.execute(
+        request: exhReq, jobID: "cccc3333cccc3333cccc3333cccc3333",
+        config: GoogleFlowConfig(), serverSpec: udsSpec, isCancelled: { false })
+    ) { err in
+      XCTAssertTrue(((err as? Problem)?.message ?? "").contains("flow_credits_exhausted"))
+    }
+
+    // 4. unconfirmed terminal state over UDS maps to flow_unconfirmed (never retried/double-charged).
+    let uncReq = Request(
+      op: "submit", prompt: "trigger_unconfirmed", expectVideo: true, videoDuration: 8,
+      videoAspectRatio: "16:9", mediaRawPrompt: "trigger_unconfirmed", mediaProvider: "auto")
+    XCTAssertThrowsError(
+      try GoogleFlowUpstream.execute(
+        request: uncReq, jobID: "dddd4444dddd4444dddd4444dddd4444",
+        config: GoogleFlowConfig(), serverSpec: udsSpec, isCancelled: { false })
+    ) { err in
+      XCTAssertTrue(((err as? Problem)?.message ?? "").hasPrefix("flow_unconfirmed"))
+    }
+
+    // 5. QueueStore.bootstrap() preserves gateway-managed `google-flow:gw:*` jobs while still marking Swift-owned `google-flow:*` unconfirmed.
+    let db = try QueueStore(at: sockDir.appendingPathComponent("queue.sqlite"))
+    let nowTS = Date().timeIntervalSince1970
+    try db.exec(
+      "INSERT INTO jobs(id,created,changed,state,request,conversation,owner_key_id) VALUES(?,?,?,'running','{}','google-flow:gw:flow123','key-a')",
+      [.text("11112222333344445555666677778888"), .double(nowTS), .double(nowTS)])
+    try db.exec(
+      "INSERT INTO jobs(id,created,changed,state,request,conversation,owner_key_id) VALUES(?,?,?,'running','{}','google-flow:swift456','local')",
+      [.text("88887777666655554444333322221111"), .double(nowTS), .double(nowTS)])
+    try db.bootstrap()
+    XCTAssertEqual(try db.getJob("11112222333344445555666677778888").state, "running")
+    XCTAssertEqual(try db.getJob("88887777666655554444333322221111").state, "unconfirmed")
+  }
+
   func testV400SecurityGuardrailsSecretRedactionAnchoringKillSwitchAndDryRun() throws {
     // 1. User-owned pass-through approval policy: zero secondary path blocking on Gemini inline cards.
     var rules = ApprovalRules()

@@ -91,6 +91,14 @@ struct Request: Decodable {
   var mediaProvider: String?
   var flowAttempted: Bool?
   var flowFallbackReason: String?
+  var flowModel: String?
+  var flowResolution: String?
+  var flowThinking: String?
+  var flowDownloadQuality: String?
+  var flowCount: Int?
+  var flowMaxCredits: Int?
+  var flowStartFrame: String?
+  var flowEndFrame: String?
   var attachments: [String]?
 }
 func checkAX() throws -> AX {
