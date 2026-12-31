@@ -369,8 +369,8 @@ final class MCPServer {
     return val
   }
 
-  private func optInt(_ args: [String: Any], _ key: String, default fallback: Int) throws -> Int {
-    guard let val = args[key], !(val is NSNull) else { return fallback }
+  private func optIntOptional(_ args: [String: Any], _ key: String) throws -> Int? {
+    guard let val = args[key], !(val is NSNull) else { return nil }
     guard !isJSONBool(val) else {
       throw Problem("Invalid integer parameter: \(key)")
     }
@@ -379,6 +379,10 @@ final class MCPServer {
       return Int(d)
     }
     throw Problem("Invalid integer parameter: \(key)")
+  }
+
+  private func optInt(_ args: [String: Any], _ key: String, default fallback: Int) throws -> Int {
+    try optIntOptional(args, key) ?? fallback
   }
 
   private func optBool(_ args: [String: Any], _ key: String, default fallback: Bool) throws -> Bool {
@@ -454,7 +458,7 @@ final class MCPServer {
       let model = try optString(args, "model")
       let thinking = try optString(args, "thinking")
       let folder = try optString(args, "folder")
-      let timeout = try optInt(args, "timeout", default: 600)
+      let timeout = try optIntOptional(args, "timeout")
       let requestID = try optString(args, "request_id")
       let project = try optString(args, "project")
       let attachments = try optStringArray(args, "attachments")
@@ -470,7 +474,7 @@ final class MCPServer {
     case "followup":
       let jobID = try reqString(args, "job_id")
       let prompt = try reqString(args, "prompt")
-      let timeout = try optInt(args, "timeout", default: 600)
+      let timeout = try optIntOptional(args, "timeout")
       let requestID = try optString(args, "request_id")
       let attachments = try optStringArray(args, "attachments")
       let dryRun = try optBool(args, "dry_run", default: false)
@@ -763,8 +767,8 @@ final class MCPServer {
         + "the service user's home and folder alone is a project hint. Otherwise "
         + "folder selects the attached directory. Empty folder opts out of both. "
         + "model accepts built-in models (auto [chat-only], hydrogen, neon, carbon) or any model configured in custom_models. "
-        + "timeout is the inactivity/no-progress timeout in seconds (default 600 = 10 min, "
-        + "no total wall-clock cap; active output extends indefinitely and stalls are auto-stopped). "
+        + "timeout is the inactivity/no-progress timeout in seconds (default 600 = 10 min for chat, "
+        + "900 = 15 min for task; no total wall-clock cap; active output extends indefinitely and stalls are auto-stopped). "
         + "IMMEDIATELY run the returned watch_command in a background shell right after submit "
         + "(before starting local investigation) for zero-token completion/blocker wakeups "
         + "(or poll result_by_id for short tasks / inside a lightweight subagent); use a unique request_id; never resend unconfirmed work.",
@@ -782,7 +786,12 @@ final class MCPServer {
           ],
           "thinking": ["type": "string", "enum": ["low", "medium", "high"]],
           "folder": ["type": "string"],
-          "timeout": ["type": "integer", "default": 600],
+          "timeout": [
+            "type": "integer",
+            "minimum": 30,
+            "maximum": 3600,
+            "description": "Inactivity/no-progress timeout in seconds (30–3600). Defaults to 600 for chat and 900 for task.",
+          ],
           "request_id": ["type": "string"],
           "project": ["type": "string"],
           "attachments": attachmentsSchema,
@@ -799,7 +808,7 @@ final class MCPServer {
       "name": "followup",
       "description":
         "Continue the last completed Gemini job with its conversation, mode, model and folder. "
-        + "timeout is the inactivity/no-progress timeout in seconds (default 600, no total duration cap). "
+        + "timeout is the inactivity/no-progress timeout in seconds (default 600 for chat, 900 for task; no total duration cap). "
         + "Returns a NEW job_id with a ready-to-run watch_command; arm it in a background shell immediately after followup "
         + "(before starting local investigation) for zero-token completion/blocker wakeup.",
       "annotations": annotations(
@@ -810,7 +819,12 @@ final class MCPServer {
         "properties": [
           "job_id": ["type": "string"],
           "prompt": ["type": "string"],
-          "timeout": ["type": "integer", "default": 600],
+          "timeout": [
+            "type": "integer",
+            "minimum": 30,
+            "maximum": 3600,
+            "description": "Inactivity/no-progress timeout in seconds (30–3600). Defaults to 600 for chat and 900 for task.",
+          ],
           "request_id": ["type": "string"],
           "attachments": attachmentsSchema,
           "dry_run": [

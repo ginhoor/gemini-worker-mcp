@@ -337,7 +337,7 @@ func (s *Server) handleFollowupJob(w http.ResponseWriter, r *http.Request, paren
 		return
 	}
 
-	timeoutSec, apiErr := parseTimeoutSeconds(body)
+	explicitTimeoutSec, hasExplicitTimeout, apiErr := parseOptionalTimeoutSeconds(body)
 	if apiErr != nil {
 		s.writeAPIError(w, apiErr)
 		return
@@ -380,6 +380,10 @@ func (s *Server) handleFollowupJob(w http.ResponseWriter, r *http.Request, paren
 	parentMode, _ := parentReq["mode"].(string)
 	if parentMode != "task" {
 		parentMode = "chat"
+	}
+	timeoutSec := defaultTimeoutForMode(parentMode)
+	if hasExplicitTimeout {
+		timeoutSec = explicitTimeoutSec
 	}
 	parentProject, _ := parentReq["project"].(string)
 	parentModel, _ := parentReq["model"].(string)

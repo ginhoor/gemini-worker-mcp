@@ -474,11 +474,12 @@ struct WorkerClient {
     model: String? = nil,
     thinking: String? = nil,
     folder: String? = nil,
-    timeout: Int = 600,
+    timeout: Int? = nil,
     project: String? = nil,
     attachments: [String]? = nil
   ) throws -> [String: Any] {
-    let message = try validatePrompt(prompt, timeout: timeout)
+    let resolvedTimeout = timeout ?? JobTimeoutPolicy.defaultSeconds(forMode: mode)
+    let message = try validatePrompt(prompt, timeout: resolvedTimeout)
     guard mode == "chat" || mode == "task" else {
       throw Problem("Choose chat or task.")
     }
@@ -669,7 +670,8 @@ struct WorkerClient {
   private func activeJobTelemetry(_ snap: [String: Any]?, jobID: String, req: [String: Any])
     -> [String: Any]
   {
-    var out: [String: Any] = ["stall_timeout_s": (req["timeout"] as? Int) ?? 600]
+    let defaultTimeout = JobTimeoutPolicy.defaultSeconds(forMode: req["mode"] as? String)
+    var out: [String: Any] = ["stall_timeout_s": (req["timeout"] as? Int) ?? defaultTimeout]
     if let activeMap = snap?["active_jobs"] as? [String: Any],
       let entry = activeMap[jobID] as? [String: Any]
     {
@@ -1456,11 +1458,13 @@ struct WorkerClient {
         guard let newPromptRaw = req["prompt"] as? String else {
           throw Problem("Use 1–24000 characters of plain text.")
         }
-        let newTimeout = (req["timeout"] as? Int) ?? 600
+        let parentMode = (old["mode"] as? String) ?? "chat"
+        let newTimeout =
+          (req["timeout"] as? Int) ?? JobTimeoutPolicy.defaultSeconds(forMode: parentMode)
         let oldProject = old["project"] as? String
         _ = try projectPrompt(newPromptRaw, project: oldProject)
         req["conversation"] = conv
-        req["mode"] = old["mode"] ?? "chat"
+        req["mode"] = parentMode
         req["model"] = old["model"]
         if let f = old["folder"] { req["folder"] = f }
         if let p = oldProject { req["project"] = p }
@@ -1602,7 +1606,9 @@ struct WorkerClient {
       guard let newPromptRaw = req["prompt"] as? String else {
         throw Problem("Use 1–24000 characters of plain text.")
       }
-      let newTimeout = (req["timeout"] as? Int) ?? 600
+      let parentMode = (old["mode"] as? String) ?? "chat"
+      let newTimeout =
+        (req["timeout"] as? Int) ?? JobTimeoutPolicy.defaultSeconds(forMode: parentMode)
       let oldProject = old["project"] as? String
       let combinedPrompt = try projectPrompt(newPromptRaw, project: oldProject)
       if let oldPrompt = old["prompt"] as? String, combinedPrompt == oldPrompt {
@@ -1670,13 +1676,16 @@ struct WorkerClient {
   }
 
   func followup(
-    jobID: String, prompt: String, timeout: Int = 600, requestID: String? = nil,
+    jobID: String, prompt: String, timeout: Int? = nil, requestID: String? = nil,
     attachments: [String]? = nil, dryRun: Bool = false
   ) throws
     -> [String: Any]
   {
-    let msg = try validatePrompt(prompt, timeout: timeout)
-    var payload: [String: Any] = ["prompt": msg.prompt, "timeout": msg.timeout]
+    let msg = try validatePrompt(prompt, timeout: timeout ?? JobTimeoutPolicy.defaultChatSeconds)
+    var payload: [String: Any] = ["prompt": msg.prompt]
+    if let timeout {
+      payload["timeout"] = timeout
+    }
     if let attachments, !attachments.isEmpty {
       payload["attachments"] = try SafeAttachmentReader.validatePaths(attachments)
     }
@@ -3300,7 +3309,7 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
     var thinking: String?
     var folder: String?
     var project: String?
-    var timeout = 600
+    var timeout: Int?
     var requestID: String?
     var attachments: [String] = []
     var dryRun = false
@@ -3423,7 +3432,7 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
   case "followup":
     var jobID: String?
     var promptArg: String?
-    var timeout = 600
+    var timeout: Int?
     var requestID: String?
     var attachments: [String] = []
     var dryRun = false

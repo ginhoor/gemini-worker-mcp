@@ -86,7 +86,7 @@ Every `status`, `result_by_id`, `submit`, `followup`, and `cancel` response incl
 | Parameter / Resource | Default | Hard Bounds / Cap | Source |
 | --- | --- | --- | --- |
 | Prompt length | — | `1–24,000` UTF-16 chars (including `projectPrompt` prefix), no NUL bytes | `App/WorkerClient.swift` |
-| Inactivity stall `timeout` | `600s` (10 min) | `30–3,600s` (no total wall-clock limit; resets on fingerprint change) | `App/WorkerClient.swift`, `App/Queue.swift` |
+| Inactivity stall `timeout` | `600s` (`chat`) / `900s` (`task`) | `30–3,600s` (no total wall-clock limit; resets on AX fingerprint change; `mode=task` with structured `project` supplements bounded workspace mtime liveness up to a hard cap without AX progress) | `App/WorkerClient.swift`, `App/Queue.swift`, `App/QueueWatchdog.swift`, `gateway/internal/server/prompt.go` |
 | `result_by_id` `wait_seconds` | `15s` | Clamped to `0–45s`; short-circuits in `2s` on UI blocker | `App/WorkerClient.swift` |
 | `max_running` (local concurrency) | `5` | `1–15` (enforces Google official Gemini Tasks hard cap of `15`; legacy values `> 15` auto-clamp to `15`, and manual active sidebar tasks are counted pre-dispatch) | `App/Settings.swift` |
 | `queue_expire_seconds` | `600s` (10 min) | `0` (disabled) or `60–86,400s` (unblocked/desktop-blocked queued jobs fail with `queue_expired`) | `App/Settings.swift` |

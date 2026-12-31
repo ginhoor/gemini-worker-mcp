@@ -142,28 +142,57 @@ func extractIdempotencyOrRequestID(headers http.Header, body map[string]any) (st
 	return chosen, nil
 }
 
-func parseTimeoutSeconds(body map[string]any) (int, *apiError) {
-	timeoutSec := 600
+const (
+	defaultChatTimeoutSeconds = 600
+	defaultTaskTimeoutSeconds = 900
+)
+
+func defaultTimeoutForMode(mode string) int {
+	if strings.EqualFold(strings.TrimSpace(mode), "task") {
+		return defaultTaskTimeoutSeconds
+	}
+	return defaultChatTimeoutSeconds
+}
+
+func parseOptionalTimeoutSeconds(body map[string]any) (int, bool, *apiError) {
+	timeoutSec := 0
 	hasTimeoutSec := false
+	hasAny := false
 	if rawTimeout, ok := body["timeout_seconds"]; ok && rawTimeout != nil {
 		tVal, ok := asStrictInt(rawTimeout)
 		if !ok || tVal < 30 || tVal > 3600 {
-			return 0, errBadRequest("invalid_parameter", "timeout_seconds", "Parameter 'timeout_seconds' must be an integer between 30 and 3600.")
+			return 0, false, errBadRequest("invalid_parameter", "timeout_seconds", "Parameter 'timeout_seconds' must be an integer between 30 and 3600.")
 		}
 		timeoutSec = tVal
 		hasTimeoutSec = true
+		hasAny = true
 	}
 	if rawTimeout, ok := body["timeout"]; ok && rawTimeout != nil {
 		tVal, ok := asStrictInt(rawTimeout)
 		if !ok || tVal < 30 || tVal > 3600 {
-			return 0, errBadRequest("invalid_parameter", "timeout", "Parameter 'timeout' must be an integer between 30 and 3600.")
+			return 0, false, errBadRequest("invalid_parameter", "timeout", "Parameter 'timeout' must be an integer between 30 and 3600.")
 		}
 		if hasTimeoutSec && tVal != timeoutSec {
-			return 0, errBadRequest("invalid_parameter", "timeout", "Parameters 'timeout' and 'timeout_seconds' must match when both are provided.")
+			return 0, false, errBadRequest("invalid_parameter", "timeout", "Parameters 'timeout' and 'timeout_seconds' must match when both are provided.")
 		}
 		timeoutSec = tVal
+		hasAny = true
 	}
-	return timeoutSec, nil
+	return timeoutSec, hasAny, nil
+}
+
+func parseTimeoutSeconds(body map[string]any, defaultTimeout int) (int, *apiError) {
+	if defaultTimeout <= 0 {
+		defaultTimeout = defaultChatTimeoutSeconds
+	}
+	tVal, explicit, apiErr := parseOptionalTimeoutSeconds(body)
+	if apiErr != nil {
+		return 0, apiErr
+	}
+	if explicit {
+		return tVal, nil
+	}
+	return defaultTimeout, nil
 }
 
 func isSubpath(child, parent string) bool {
