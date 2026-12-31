@@ -1104,6 +1104,10 @@ final class DesktopQueue {
             if isCancelled() || code == "canceled_by_user" {
               _ = try? store.finish(id, "canceled", error: nil, onlyFromStates: ["running"])
               log("任务 \(id.prefix(8)) 在 Google Flow 执行期间已被用户取消。")
+            } else if code.hasPrefix("flow_unconfirmed") {
+              _ = try? store.finish(
+                id, "unconfirmed", error: code, onlyFromStates: ["running"])
+              log("任务 \(id.prefix(8)) 在 Google Flow 执行状态未确认（\(code)），已标记为 unconfirmed，不自动重发以免重复扣点。")
             } else {
               self.recordFlowFailureCircuit(code: code, kind: kind)
               if explicitFlowOnly {

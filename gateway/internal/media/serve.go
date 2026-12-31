@@ -33,10 +33,10 @@ var (
 	ErrMediaNotFound = errors.New("media_not_found")
 
 	// Strict content-addressed filename whitelist:
-	//   - <64-hex>.png (generated image)
-	//   - <64-hex>.mp4 / <64-hex>.gif (generated video)
+	//   - <64-hex>.png / .jpg / .webp (generated or exported image)
+	//   - <64-hex>.mp4 / <64-hex>.gif (generated or exported video)
 	//   - <64-hex>.preview.png (2x2 video contact-sheet preview)
-	mediaFilenameRx = regexp.MustCompile(`^([0-9a-f]{64})(\.preview)?\.(png|mp4|gif)$`)
+	mediaFilenameRx = regexp.MustCompile(`^([0-9a-f]{64})(\.preview)?\.(png|jpg|webp|mp4|gif)$`)
 )
 
 type verifiedHashKey struct {
@@ -136,14 +136,16 @@ func OpenWhitelistedAsset(
 		matched      bool
 	)
 
-	if !isPreview && ext == "png" {
+	if !isPreview && (ext == "png" || ext == "jpg" || ext == "webp") {
 		if imageManifestJSON != nil && strings.TrimSpace(*imageManifestJSON) != "" {
 			var man queue.ImageManifest
 			if err := json.Unmarshal([]byte(*imageManifestJSON), &man); err == nil {
 				for _, entry := range man.Entries {
-					if strings.EqualFold(entry.Digest, digest) && entry.Size > 0 && entry.Size <= MaxImageFileBytes {
+					if strings.EqualFold(entry.Digest, digest) &&
+						entry.ResolvedExtension() == ext &&
+						entry.Size > 0 && entry.Size <= MaxImageFileBytes {
 						subDir = "images"
-						contentType = "image/png"
+						contentType = entry.ResolvedMimeType()
 						expectedSize = int64(entry.Size)
 						maxSize = MaxImageFileBytes
 						matched = true
@@ -318,7 +320,8 @@ func BuildSanitizedMediaList(dataDir, jobID string, imageManifestJSON, videoMani
 		if err := json.Unmarshal([]byte(*imageManifestJSON), &man); err == nil {
 			for idx, entry := range man.Entries {
 				digest := strings.ToLower(entry.Digest)
-				fname := digest + ".png"
+				ext := entry.ResolvedExtension()
+				fname := digest + "." + ext
 				if !mediaFilenameRx.MatchString(fname) {
 					continue
 				}
@@ -327,16 +330,26 @@ func BuildSanitizedMediaList(dataDir, jobID string, imageManifestJSON, videoMani
 				if err != nil || !st.Mode().IsRegular() || st.Size() != int64(entry.Size) {
 					continue
 				}
-				out = append(out, map[string]any{
+				item := map[string]any{
 					"id":           fmt.Sprintf("img_%d", idx+1),
 					"type":         "image",
-					"mime_type":    "image/png",
+					"mime_type":    entry.ResolvedMimeType(),
 					"width":        entry.Width,
 					"height":       entry.Height,
 					"bytes":        entry.Size,
 					"sha256":       digest,
 					"download_url": fmt.Sprintf("/v1/jobs/%s/media/%s", jobID, fname),
-				})
+				}
+				if entry.Quality != "" {
+					item["quality"] = entry.Quality
+				}
+				if entry.ClipIndex != nil {
+					item["clip_index"] = *entry.ClipIndex
+				}
+				if entry.ExportJobID != "" {
+					item["export_job_id"] = entry.ExportJobID
+				}
+				out = append(out, item)
 			}
 		}
 	}
@@ -372,6 +385,15 @@ func BuildSanitizedMediaList(dataDir, jobID string, imageManifestJSON, videoMani
 					"bytes":            entry.Size,
 					"sha256":           digest,
 					"download_url":     fmt.Sprintf("/v1/jobs/%s/media/%s", jobID, fname),
+				}
+				if entry.Quality != "" {
+					item["quality"] = entry.Quality
+				}
+				if entry.ClipIndex != nil {
+					item["clip_index"] = *entry.ClipIndex
+				}
+				if entry.ExportJobID != "" {
+					item["export_job_id"] = entry.ExportJobID
 				}
 				if entry.PreviewDigest != nil {
 					pDigest := strings.ToLower(*entry.PreviewDigest)

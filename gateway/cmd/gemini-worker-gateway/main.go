@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -63,6 +64,9 @@ Usage:
     --port N                   TCP port (default 18489; 0 for ephemeral port)
     --data-dir DIR             Gemini Worker data directory (default $GEMINI_WORKER_DATA_DIR or ~/Library/Application Support/Gemini Worker)
     --config PATH              Optional settings.json path
+    --flow-home DIR            Optional Google Flow Worker home (default $GOOGLE_FLOW_WORKER_HOME or ~/Library/Application Support/Google Flow Worker)
+    --flow-sock PATH           Optional Google Flow UDS socket path (default $GOOGLE_FLOW_WORKER_SOCK or <flow-home>/worker.sock)
+    --flow-bin PATH            Optional explicit path to google-flow-mcp binary
     --trust-proxy              Trust rightmost valid X-Forwarded-For IP ONLY when peer is loopback (for Tailscale Serve)
     --tailscale off|serve      Tailscale exposure mode (only 'off' or tailnet-only 'serve'; 'funnel' is hard-rejected)
     --allow-origin ORIGIN      Allowed CORS origin (repeatable; empty blocks cross-origin requests)
@@ -102,6 +106,9 @@ func runServe(args []string) int {
 	fs.IntVar(&opts.Port, "port", opts.Port, "TCP listen port")
 	fs.StringVar(&opts.DataDir, "data-dir", opts.DataDir, "Gemini Worker data directory")
 	fs.StringVar(&opts.ConfigPath, "config", "", "Optional settings.json path")
+	fs.StringVar(&opts.FlowHomeDir, "flow-home", opts.FlowHomeDir, "Google Flow Worker runtime home")
+	fs.StringVar(&opts.FlowSocketPath, "flow-sock", opts.FlowSocketPath, "Google Flow Worker UDS socket path")
+	fs.StringVar(&opts.FlowBinPath, "flow-bin", "", "Optional path to google-flow-mcp executable")
 	fs.BoolVar(&opts.TrustProxy, "trust-proxy", false, "Trust rightmost X-Forwarded-For from loopback peer")
 	fs.StringVar(&opts.TailscaleMode, "tailscale", "", "Tailscale mode (off or serve only; funnel is rejected)")
 	fs.Var(&origins, "allow-origin", "Allowed CORS origin (repeatable)")
@@ -396,6 +403,9 @@ func runSelfCheck() int {
 	// 3. Verify server initializes SQLite WAL v2 cleanly.
 	opts := config.DefaultOptions()
 	opts.DataDir = tmpDir
+	opts.FlowHomeDir = filepath.Join(tmpDir, "flow-home")
+	opts.FlowSocketPath = filepath.Join(tmpDir, "flow-home", "worker.sock")
+	opts.DisableFlowDiscovery = true
 	opts.Port = 0
 	srv, err := server.New(opts)
 	if err != nil {

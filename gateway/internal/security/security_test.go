@@ -135,14 +135,18 @@ func TestRedactorAndDirectiveGuard(t *testing.T) {
 		}
 	}
 
-	// Test spaced macOS absolute paths.
-	pathSample := "failed opening /Users/example/Library/Application Support/Gemini Worker/queue.sqlite and /Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker"
+	// Test spaced macOS absolute paths, emails, cookies, OAuth tokens, and stack traces.
+	pathSample := "failed opening /Users/example/Library/Application Support/Gemini Worker/queue.sqlite and /Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker for user@example.com Cookie: sid=abc ya29.a0AfH6SMabcdef123456\n    at submit (/Users/example/ipc.mjs:12:3)"
 	sanitizedPath := SanitizeText(pathSample)
 	if strings.Contains(sanitizedPath, "/Users/") ||
 		strings.Contains(sanitizedPath, "Application Support") ||
 		strings.Contains(sanitizedPath, "Gemini Worker.app") ||
-		strings.Contains(sanitizedPath, "queue.sqlite") {
-		t.Fatalf("failed to redact spaced macOS paths: %q", sanitizedPath)
+		strings.Contains(sanitizedPath, "queue.sqlite") ||
+		strings.Contains(sanitizedPath, "user@example.com") ||
+		strings.Contains(sanitizedPath, "sid=abc") ||
+		strings.Contains(sanitizedPath, "ya29.a0") ||
+		strings.Contains(sanitizedPath, "ipc.mjs:12") {
+		t.Fatalf("failed to redact sensitive paths/tokens/emails/stack: %q", sanitizedPath)
 	}
 
 	// Test # gemini-worker:run case & whitespace variants.
@@ -160,6 +164,32 @@ func TestRedactorAndDirectiveGuard(t *testing.T) {
 	}
 	if _, bad := DetectForbiddenDirective("Explain how gemini works in production"); bad {
 		t.Fatal("false positive on benign prompt")
+	}
+}
+
+func TestRedactorAuthSchemesAndQueryParamParity(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		input  string
+		secret string
+	}{
+		{"auth_basic", "Authorization: Basic dXNlcjpzZWNyZXRwYXNz", "dXNlcjpzZWNyZXRwYXNz"},
+		{"auth_digest", "authorization: Digest username_secret_nonce", "username_secret_nonce"},
+		{"auth_token", "Authorization: Token ghp_supersecretvalue12345", "ghp_supersecretvalue12345"},
+		{"auth_raw", "Authorization: rawsecretval999", "rawsecretval999"},
+		{"query_api_key", "https://example.test/v1?api_key=sk_live_secret123&ok=1", "sk_live_secret123"},
+		{"query_apikey", "https://example.test/v1?apikey=mysecretapikey456", "mysecretapikey456"},
+		{"query_refresh_token", "https://example.test/cb?refresh_token=rt_secret_789&state=ok", "rt_secret_789"},
+		{"query_id_token", "https://example.test/cb?id_token=eyJhbGciOiJSUzI1NiJ9.secret", "eyJhbGciOiJSUzI1NiJ9"},
+		{"query_client_secret", "https://example.test/oauth?client_secret=cs_topsecret_xyz", "cs_topsecret_xyz"},
+	}
+	for _, tc := range cases {
+		got := SanitizeText(tc.input)
+		if strings.Contains(got, tc.secret) {
+			t.Fatalf("%s: failed to redact %q from %q -> %q", tc.name, tc.secret, tc.input, got)
+		}
 	}
 }
 

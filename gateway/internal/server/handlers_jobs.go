@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/flow"
 	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/keystore"
 	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/media"
 	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/queue"
@@ -51,6 +52,14 @@ func (s *Server) serializeSanitizedJob(ctx context.Context, row *queue.JobRow, o
 		updatedTS = int64(row.Created)
 	}
 
+	links := map[string]any{
+		"self":   "/v1/jobs/" + row.ID,
+		"cancel": "/v1/jobs/" + row.ID + "/cancel",
+	}
+	if row.State == "done" && (kind == "generate_image" || kind == "generate_video") && extractUpstreamFlowJobID(row) != "" {
+		links["export"] = "/v1/jobs/" + row.ID + "/export"
+	}
+
 	out := map[string]any{
 		"job_id":           row.ID,
 		"object":           "job",
@@ -63,10 +72,100 @@ func (s *Server) serializeSanitizedJob(ctx context.Context, row *queue.JobRow, o
 		"created_at":       int64(row.Created),
 		"updated_at":       updatedTS,
 		"parent_job_id":    parentVal,
-		"links": map[string]any{
-			"self":   "/v1/jobs/" + row.ID,
-			"cancel": "/v1/jobs/" + row.ID + "/cancel",
-		},
+		"links":            links,
+	}
+
+	if isFlowJobRow(row) {
+		out["provider"] = "google_flow"
+		flowMeta := queue.ExtractFlowJobMetadata(row.Request)
+		var (
+			progressVal      any
+			estCreditsVal    any
+			creditsAfterVal  any
+			resetTextVal     any
+			blockedReasonVal any
+		)
+		exportsOut := make([]map[string]any, 0)
+		if flowMeta != nil {
+			if flowMeta.FlowState != "" {
+				out["flow_state"] = s.sanitize(flowMeta.FlowState)
+			}
+			if flowMeta.Progress != nil && strings.TrimSpace(*flowMeta.Progress) != "" {
+				progressVal = s.sanitize(*flowMeta.Progress)
+			}
+			if flowMeta.EstimatedCredits != nil {
+				estCreditsVal = *flowMeta.EstimatedCredits
+			}
+			if flowMeta.CreditsAfter != nil {
+				creditsAfterVal = *flowMeta.CreditsAfter
+			}
+			if flowMeta.CreditsResetText != nil && strings.TrimSpace(*flowMeta.CreditsResetText) != "" {
+				resetTextVal = s.sanitize(*flowMeta.CreditsResetText)
+			}
+			if flowMeta.BlockedReason != nil && strings.TrimSpace(*flowMeta.BlockedReason) != "" {
+				blockedReasonVal = s.sanitize(*flowMeta.BlockedReason)
+			}
+			for _, exp := range flowMeta.Exports {
+				item := map[string]any{
+					"export_job_id": exp.ExportJobID,
+					"clip_index":    exp.ClipIndex,
+					"quality":       exp.Quality,
+					"state":         exp.State,
+					"created_at":    exp.CreatedAt,
+				}
+				if exp.RequestID != "" {
+					item["request_id"] = exp.RequestID
+				}
+				if exp.SelectedOption != nil {
+					item["selected_option"] = s.sanitize(*exp.SelectedOption)
+				}
+				if exp.Filename != "" {
+					item["filename"] = exp.Filename
+				}
+				if exp.DownloadURL != "" {
+					item["download_url"] = exp.DownloadURL
+				}
+				if exp.PreviewURL != "" {
+					item["preview_image_url"] = exp.PreviewURL
+				}
+				if exp.MimeType != "" {
+					item["mime_type"] = exp.MimeType
+				}
+				if exp.Width > 0 {
+					item["width"] = exp.Width
+				}
+				if exp.Height > 0 {
+					item["height"] = exp.Height
+				}
+				if exp.DurationSeconds > 0 {
+					item["duration_seconds"] = exp.DurationSeconds
+				}
+				if exp.Bytes > 0 {
+					item["bytes"] = exp.Bytes
+				}
+				if exp.SHA256 != "" {
+					item["sha256"] = exp.SHA256
+				}
+				if exp.Error != nil {
+					item["error"] = s.sanitize(*exp.Error)
+				}
+				if exp.ErrorCode != nil {
+					item["error_code"] = s.sanitize(*exp.ErrorCode)
+				}
+				if exp.CompletedAt != nil {
+					item["completed_at"] = *exp.CompletedAt
+				}
+				exportsOut = append(exportsOut, item)
+			}
+		}
+		out["progress"] = progressVal
+		out["estimated_credits"] = estCreditsVal
+		out["credits_after"] = creditsAfterVal
+		if resetTextVal != nil {
+			out["credits_reset_text"] = resetTextVal
+		}
+		out["blocked_reason"] = blockedReasonVal
+		out["exports"] = exportsOut
 	}
 
 	if row.State == "queued" {
@@ -87,7 +186,8 @@ func (s *Server) serializeSanitizedJob(ctx context.Context, row *queue.JobRow, o
 		} else {
 			out["poll_after_seconds"] = 4
 		}
-		if s.queueStore.HasCancelMarker(row.ID) {
+		flowMeta := queue.ExtractFlowJobMetadata(row.Request)
+		if s.queueStore.HasCancelMarker(row.ID) || (flowMeta != nil && flowMeta.CancelRequested) {
 			out["cancel_requested"] = true
 		}
 	}
@@ -160,19 +260,58 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request, key key
 		return
 	}
 
-	rawPrompt, ok := body["prompt"].(string)
-	if !ok {
-		s.writeAPIError(w, errBadRequest("invalid_parameter", "prompt", "Parameter 'prompt' is required and must be a string."))
-		return
+	var (
+		startFrame  *media.DecodedImage
+		endFrame    *media.DecodedImage
+		decodedRefs []media.DecodedImage
+	)
+	if kind == "generate_video" {
+		startFrame, endFrame, decodedRefs, apiErr = decodeVideoMediaInputs(body)
+		if apiErr != nil {
+			s.writeAPIError(w, apiErr)
+			return
+		}
+	} else {
+		// Optional inline base64 reference images (never local paths or external URLs).
+		refEntries, apiErr := extractInlineImageEntries(body["reference_images"], "reference_images")
+		if apiErr != nil {
+			s.writeAPIError(w, apiErr)
+			return
+		}
+		if len(refEntries) > 0 {
+			var err error
+			decodedRefs, err = media.DecodeInlineImageBatch(refEntries)
+			if err != nil {
+				s.writeAPIError(w, mapInlineImageError(err, "reference_images"))
+				return
+			}
+		}
 	}
-	if apiErr := validatePromptSafety(rawPrompt, "prompt"); apiErr != nil {
-		s.writeAPIError(w, apiErr)
-		return
+
+	var cleanedPrompt string
+	if rawPromptVal, hasPrompt := body["prompt"]; hasPrompt && rawPromptVal != nil {
+		rawPrompt, ok := rawPromptVal.(string)
+		if !ok {
+			s.writeAPIError(w, errBadRequest("invalid_parameter", "prompt", "Parameter 'prompt' must be a string."))
+			return
+		}
+		if apiErr := validatePromptSafety(rawPrompt, "prompt"); apiErr != nil {
+			s.writeAPIError(w, apiErr)
+			return
+		}
+		cleanedPrompt = strings.TrimSpace(strings.ReplaceAll(rawPrompt, "\r\n", "\n"))
 	}
-	cleanedPrompt := strings.TrimSpace(strings.ReplaceAll(rawPrompt, "\r\n", "\n"))
 	if cleanedPrompt == "" {
-		s.writeAPIError(w, errBadRequest("invalid_prompt", "prompt", "Parameter 'prompt' must be non-empty."))
-		return
+		if kind == "generate_video" && startFrame != nil {
+			cleanedPrompt = flow.DefaultAnimatePrompt
+		} else {
+			if _, hasPrompt := body["prompt"]; !hasPrompt || body["prompt"] == nil {
+				s.writeAPIError(w, errBadRequest("invalid_parameter", "prompt", "Parameter 'prompt' is required and must be a string."))
+			} else {
+				s.writeAPIError(w, errBadRequest("invalid_prompt", "prompt", "Parameter 'prompt' must be non-empty."))
+			}
+			return
+		}
 	}
 	if len([]rune(cleanedPrompt)) > queue.MaxPromptChars {
 		s.writeAPIError(w, errBadRequest("context_length_exceeded", "prompt", fmt.Sprintf("Prompt length (%d) exceeds the 24000-character limit.", len([]rune(cleanedPrompt)))))
@@ -209,26 +348,12 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request, key key
 		return
 	}
 
-	// Optional inline base64 reference images (never local paths or external URLs).
-	refEntries, apiErr := extractInlineImageEntries(body["reference_images"], "reference_images")
-	if apiErr != nil {
-		s.writeAPIError(w, apiErr)
-		return
-	}
-	var decodedRefs []media.DecodedImage
-	if len(refEntries) > 0 {
-		var err error
-		decodedRefs, err = media.DecodeInlineImageBatch(refEntries)
-		if err != nil {
-			s.writeAPIError(w, mapInlineImageError(err, "reference_images"))
-			return
-		}
-	}
-
 	var (
 		reqPayload   map[string]any
 		canonicalObj map[string]any
 		isMedia      bool
+		useFlow      bool
+		flowSpec     flowMediaSubmitSpec
 	)
 
 	switch kind {
@@ -278,10 +403,23 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request, key key
 			s.writeAPIError(w, apiErr)
 			return
 		}
+		var explicitFlow bool
+		var flowSettings flow.Settings
+		useFlow, explicitFlow, flowSettings = s.shouldRouteFlowViaUDS(provider)
+		flowImgOpts, apiErr := s.parseFlowImageOptions(body, provider, flowSettings)
+		if apiErr != nil {
+			s.writeAPIError(w, apiErr)
+			return
+		}
 		aspectRatio, apiErr := parseImageAspectRatio(body["aspect_ratio"], body["size"])
 		if apiErr != nil {
 			s.writeAPIError(w, apiErr)
 			return
+		}
+		if useFlow && !explicitFlow {
+			if _, ok := flow.ImageAspectRatios[aspectRatio]; !ok {
+				useFlow = false
+			}
 		}
 		reqPayload = buildImageQueueRequest(cleanedPrompt, provider, aspectRatio, timeoutSec)
 		canonicalObj = map[string]any{
@@ -292,6 +430,26 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request, key key
 			"prompt":          cleanedPrompt,
 			"timeout_seconds": timeoutSec,
 		}
+		if flowImgOpts.HasFlowSpecific {
+			canonicalObj["flow_model"] = flowImgOpts.FlowModel
+			canonicalObj["resolution"] = flowImgOpts.Resolution
+			canonicalObj["thinking"] = flowImgOpts.Thinking
+			canonicalObj["download_quality"] = flowImgOpts.DownloadQuality
+			canonicalObj["n"] = flowImgOpts.Count
+			if flowImgOpts.ExplicitMaxCredits {
+				canonicalObj["max_credits"] = flowImgOpts.MaxCredits
+			}
+		}
+		flowSpec = flowMediaSubmitSpec{
+			Kind:               "image",
+			Prompt:             cleanedPrompt,
+			AspectRatio:        aspectRatio,
+			TimeoutSec:         timeoutSec,
+			ExplicitFlow:       explicitFlow,
+			ExplicitMaxCredits: flowImgOpts.ExplicitMaxCredits,
+			ImageOpts:          flowImgOpts,
+			ExtraRefs:          decodedRefs,
+		}
 
 	case "generate_video":
 		isMedia = true
@@ -300,10 +458,25 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request, key key
 			s.writeAPIError(w, apiErr)
 			return
 		}
+		var explicitFlow bool
+		var flowSettings flow.Settings
+		useFlow, explicitFlow, flowSettings = s.shouldRouteFlowViaUDS(provider)
 		format, apiErr := parseVideoFormat(body["format"])
 		if apiErr != nil {
 			s.writeAPIError(w, apiErr)
 			return
+		}
+		flowVidOpts, apiErr := s.parseFlowVideoOptions(body, provider, format, flowSettings)
+		if apiErr != nil {
+			s.writeAPIError(w, apiErr)
+			return
+		}
+		if startFrame != nil && len(decodedRefs) > 0 {
+			if explicitFlow {
+				s.writeAPIError(w, errUnprocessable("invalid_parameter", "reference_images", "Google Flow /animate accepts start_frame and optional end_frame without extra reference_images.", nil))
+				return
+			}
+			useFlow = false
 		}
 		duration, apiErr := parseVideoDuration(body["duration"], provider, format)
 		if apiErr != nil {
@@ -326,8 +499,43 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request, key key
 			"prompt":          cleanedPrompt,
 			"timeout_seconds": timeoutSec,
 		}
+		if flowVidOpts.HasFlowSpecific {
+			canonicalObj["flow_model"] = flowVidOpts.FlowModel
+			canonicalObj["resolution"] = flowVidOpts.Resolution
+			canonicalObj["download_quality"] = flowVidOpts.DownloadQuality
+			canonicalObj["n"] = flowVidOpts.Count
+			if flowVidOpts.ExplicitMaxCredits {
+				canonicalObj["max_credits"] = flowVidOpts.MaxCredits
+			}
+		}
+		flowKind := "video"
+		if startFrame != nil {
+			flowKind = "animate"
+		}
+		flowSpec = flowMediaSubmitSpec{
+			Kind:               flowKind,
+			Prompt:             cleanedPrompt,
+			AspectRatio:        aspectRatio,
+			VideoFormat:        format,
+			Duration:           duration,
+			TimeoutSec:         timeoutSec,
+			ExplicitFlow:       explicitFlow,
+			ExplicitMaxCredits: flowVidOpts.ExplicitMaxCredits,
+			VideoOpts:          flowVidOpts,
+			StartFrame:         startFrame,
+			EndFrame:           endFrame,
+			ExtraRefs:          decodedRefs,
+		}
 	}
 
+	if startFrame != nil {
+		h := sha256.Sum256(startFrame.Bytes)
+		canonicalObj["start_frame_hash"] = hex.EncodeToString(h[:])
+	}
+	if endFrame != nil {
+		h := sha256.Sum256(endFrame.Bytes)
+		canonicalObj["end_frame_hash"] = hex.EncodeToString(h[:])
+	}
 	if len(decodedRefs) > 0 {
 		hashes := make([]string, 0, len(decodedRefs))
 		for _, img := range decodedRefs {
@@ -345,7 +553,23 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request, key key
 	reqPayload["gateway_payload_sha256"] = payloadHash
 	dedup := scopedDedupKey(key.KeyID, "jobs.create", idemKey)
 
-	enqueued, apiErr := s.enqueueWithOptionalStaging(r.Context(), key, dedup, payloadHash, parentJobID, reqPayload, isMedia, decodedRefs)
+	var enqueued queue.EnqueueResult
+	if isMedia && useFlow {
+		flowSpec.ScopedDedup = dedup
+		flowSpec.PayloadHash = payloadHash
+		flowSpec.BaseQueueReq = reqPayload
+		enqueued, apiErr = s.submitFlowMediaJob(r.Context(), key, flowSpec)
+	} else {
+		var flatRefs []media.DecodedImage
+		if startFrame != nil {
+			flatRefs = append(flatRefs, *startFrame)
+		}
+		if endFrame != nil {
+			flatRefs = append(flatRefs, *endFrame)
+		}
+		flatRefs = append(flatRefs, decodedRefs...)
+		enqueued, apiErr = s.enqueueWithOptionalStaging(r.Context(), key, dedup, payloadHash, parentJobID, reqPayload, isMedia, flatRefs)
+	}
 	if apiErr != nil {
 		s.writeAPIError(w, apiErr)
 		return
@@ -440,14 +664,16 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request, jobID stri
 		return
 	}
 
-	if waitSeconds > 0 && queue.IsBusyState(current.State) {
+	s.maybeResumeFlowSyncers(current, key.KeyID)
+
+	if waitSeconds > 0 && (queue.IsBusyState(current.State) || hasPendingFlowExports(current)) {
 		timer := time.NewTimer(time.Duration(waitSeconds) * time.Second)
 		defer timer.Stop()
 		ticker := time.NewTicker(s.pollInterval())
 		defer ticker.Stop()
 
 	waitLoop:
-		for queue.IsBusyState(current.State) {
+		for queue.IsBusyState(current.State) || hasPendingFlowExports(current) {
 			select {
 			case <-r.Context().Done():
 				return
@@ -486,6 +712,37 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request, jobID stri
 }
 
 func (s *Server) handleCancelJob(w http.ResponseWriter, r *http.Request, jobID string, key keystore.Record, clientIP string) {
+	existing, qErr := s.queueStore.GetOwnedJob(r.Context(), jobID, key.KeyID)
+	if qErr != nil {
+		s.writeAPIError(w, errInternal("Failed to query job."))
+		return
+	}
+	if existing == nil {
+		s.writeAPIError(w, errNotFound("job_not_found", "Job not found."))
+		return
+	}
+	// Gateway-managed Flow UDS jobs are NEVER canceled via Swift .cancel files.
+	if existing.Conversation != nil && strings.HasPrefix(*existing.Conversation, queue.FlowGatewayConversationPrefix) {
+		if !queue.IsBusyState(existing.State) {
+			s.writeAPIError(w, errConflict("job_not_cancellable", "", fmt.Sprintf("Job '%s' is already in terminal state '%s' and cannot be canceled.", jobID, existing.State)))
+			return
+		}
+		updatedFlow, apiErr := s.cancelGatewayFlowJob(r.Context(), existing, key.KeyID)
+		if apiErr != nil {
+			s.writeAPIError(w, apiErr)
+			return
+		}
+		payload, err := s.serializeSanitizedJob(r.Context(), updatedFlow, key.KeyID, true)
+		if err != nil {
+			s.writeAPIError(w, errInternal("Failed to serialize canceled job."))
+			return
+		}
+		s.audit.Log("job_cancel_flow ip=%s key=%s job=%s state=%s", clientIP, key.KeyID, jobID, updatedFlow.State)
+		w.Header().Set("X-Gemini-Job-Id", updatedFlow.ID)
+		s.writeJSON(w, http.StatusOK, payload)
+		return
+	}
+
 	updated, signaled, err := s.queueStore.CancelOwnedJob(r.Context(), jobID, key.KeyID)
 	if err != nil {
 		if errors.Is(err, queue.ErrJobNotFound) {

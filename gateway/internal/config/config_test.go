@@ -1,6 +1,7 @@
 package config
 
 import (
+	"path/filepath"
 	"testing"
 )
 
@@ -97,5 +98,31 @@ func TestValidateTailscaleAndRawCLIArgsRejectFunnel(t *testing.T) {
 	opts.TailscaleMode = "serve"
 	if err := opts.ValidateAndNormalize(); err != nil {
 		t.Fatalf("expected TailscaleMode=serve to succeed, got: %v", err)
+	}
+}
+
+func TestValidateAndNormalizeAbsolutePaths(t *testing.T) {
+	t.Parallel()
+
+	opts := DefaultOptions()
+	opts.DataDir = "./rel-runtime-data"
+	opts.ConfigPath = "./rel-runtime-data/settings.json"
+	opts.FlowHomeDir = "./rel-flow-home"
+	opts.FlowSocketPath = "./rel-flow-home/worker.sock"
+	opts.FlowBinPath = "./bin/google-flow-mcp"
+
+	if err := opts.ValidateAndNormalize(); err != nil {
+		t.Fatalf("ValidateAndNormalize failed: %v", err)
+	}
+	for name, val := range map[string]string{
+		"DataDir":        opts.DataDir,
+		"ConfigPath":     opts.ConfigPath,
+		"FlowHomeDir":    opts.FlowHomeDir,
+		"FlowSocketPath": opts.FlowSocketPath,
+		"FlowBinPath":    opts.FlowBinPath,
+	} {
+		if !filepath.IsAbs(val) {
+			t.Fatalf("expected %s to be normalized to an absolute path, got %q", name, val)
+		}
 	}
 }

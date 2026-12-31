@@ -508,8 +508,9 @@ final class QueueStore {
       "UPDATE jobs SET state='unconfirmed', error='runner_interrupted_check_gemini', changed=? WHERE state IN ('starting','sending')",
       [.double(nowTS)])
     // A daemon restart mid-Google-Flow call must never double-spend Flow credits or leave an unpolled zombie row.
+    // Gateway-managed Flow UDS jobs (`google-flow:gw:%`) are owned and resumed by gemini-worker-gateway independently.
     try exec(
-      "UPDATE jobs SET state='unconfirmed', error='google_flow_interrupted_check_flow', changed=? WHERE state='running' AND conversation LIKE 'google-flow:%'",
+      "UPDATE jobs SET state='unconfirmed', error='google_flow_interrupted_check_flow', changed=? WHERE state='running' AND conversation LIKE 'google-flow:%' AND conversation NOT LIKE 'google-flow:gw:%'",
       [.double(nowTS)])
     _ = try expireStaleQueued(
       maxAge: TimeInterval(queueExpireSeconds),
