@@ -30,7 +30,9 @@
     - `images`: `/v1/images/generations`, `POST /v1/jobs` (`kind=generate_image`), job cancel & own media download
     - `videos`: `/v1/videos/generations`, `POST /v1/jobs` (`kind=generate_video`), job cancel & own media download
     - `media`: P1 compatibility umbrella granting both `images` and `videos`
-    - `jobs:read` / `jobs` / `read`: job list/get/long-poll & own media download (`read` also grants `usage:read`)
+    - `jobs` / `local_jobs`: **loopback-only** local async job orchestration (`mode=task` with existing local `project`, Orca callbacks, `dry_run`, task `followup`, `cancel --force`, interactive `answer`, read-only `recover`, plus implies `jobs:read`). Any non-loopback peer, `X-Forwarded-For` / `Forwarded` / `Tailscale-User-*` proxied request, or non-`jobs` key calling `mode=task` or registering a `callback` is unconditionally rejected with **`403 Forbidden`**.
+    - `jobs:admin`: explicit **loopback-only** operator scope for cross-key inspection (`GET /v1/jobs?all=true`) and management (never granted by default).
+    - `jobs:read` / `read`: job list/get/long-poll & own media download (`read` also grants `usage:read`)
     - `usage:read`: `GET /v1/usage`
     - A `chat`-only key calling `/v1/images/generations` or `/v1/videos/generations` is unconditionally denied with **`403 insufficient_scope`**.
   - Enforces per-key `allowed_cidrs`, `rpm_limit`, `max_concurrent_jobs`, `daily_job_quota`, and atomic UTC `daily_media_quota` (`429 key_quota_exceeded` + `Retry-After`).
@@ -57,10 +59,39 @@
 - `GET /v1/models` — Lists `gemini-thinking`, `gemini-pro`, `gemini-fast`, `gemini-auto`, `gemini-image`, `gemini-video`, plus configured custom models.
 - `GET /v1/usage` — Per-key quota usage (`jobs_used_today`, `media_jobs_used_today`, etc.) + sanitized `usage.json` windows (`raw_texts` stripped).
 - `POST /v1/chat/completions` — Mode A stateless multi-turn transcript, Mode B `X-Gemini-Parent-Job-Id` continuation, optional inline Base64 vision inputs, and SSE (`stream: true`) with `12s` `: keepalive` heartbeats and disconnect cancellation.
-- `POST /v1/jobs` — Async job submission (`kind`: `ask`, `generate_image`, `generate_video`) returning `202 Accepted`.
-- `GET /v1/jobs` — Tenant-isolated job listing (`?limit=1..100&state=...`).
-- `GET /v1/jobs/{job_id}` — Status/result with long-polling (`?wait=0..30` or `?wait_seconds=0..30`) and sanitized relative `media` URLs.
-- `DELETE /v1/jobs/{job_id}` & `POST /v1/jobs/{job_id}/cancel` — Tenant-isolated cancellation.
+- `POST /v1/jobs` — Async job submission (`kind`: `ask`, `generate_image`, `generate_video`, or loopback `jobs`-scoped `mode`: `task` | `chat` with `project`, `thinking`, `request_id`, `timeout`, `dry_run`, and optional Orca `callback`) returning `202 Accepted` (or `200 OK` for `dry_run: true` / completed replay with `replayed: true`).
+- `GET /v1/jobs` — Tenant-isolated job listing (`?limit=1..100&state=...`; loopback `jobs:admin` supports `?all=true`).
+- `GET /v1/jobs/{job_id}` — Status/result with bounded long-polling (`?wait=0..45` or `?wait_seconds=0..45`), live runtime telemetry (`blocked_reason`, `awaiting_approval`, `awaiting_question`, `question_sha256`), `result_path` (loopback `jobs` scope only), `callback_status`, and sanitized relative `media` URLs.
+- `POST /v1/jobs/{job_id}/followup` — Same-conversation follow-up on a completed job (`prompt`, `request_id`, `timeout`, `dry_run`, optional `callback`; task follow-ups require direct loopback + `jobs` scope).
+- `DELETE /v1/jobs/{job_id}` & `POST /v1/jobs/{job_id}/cancel` — Tenant-isolated cancellation (`POST` accepts optional `{"force": true}` for direct loopback `jobs`-scoped keys).
+- `POST /v1/jobs/{job_id}/answer` — Direct loopback + `jobs`-scoped remote answer for an interactive Gemini question card (`choice` | `text` | `dismiss`, optional `expected_question_sha256`).
+- `POST /v1/jobs/{job_id}/recover` — Direct loopback + `jobs`-scoped read-only recovery for `unconfirmed` or `done` conversations (never resends prompts).
+
+### Local Orca Callback Wakeups, Result Persistence & Zero-MCP `job` CLI
+- **Sidecar State Store (`<dataDir>/gateway-callbacks.sqlite`, `0600` + WAL)**: Persists callback registrations and delivery state (`pending` / `delivering` / `delivered` / `failed`, `attempts`, `last_error`, `result_path`, `notified_event`) without altering Swift `queue.sqlite`. Automatically recovers interrupted `delivering` / `pending` callbacks on gateway restart.
+- **Result Persistence (`<dataDir>/job-results/<job_id>.md`, `0600`)**: Atomically writes full untruncated output to disk. Answers `<= 8 KiB` are inlined inside `[Untrusted Gemini Worker Output] ... [/Untrusted Gemini Worker Output]` boundaries; answers `> 8 KiB` include a UTF-8 safe preview plus exact `result_path` (0 truncation loss).
+- **Zero-Command-Injection Delivery**: Executes `--orca-bin` (default `$ORCA_CLI_COMMAND` or auto-detected `orca`) strictly via `exec.CommandContext` fixed argv (`orchestration send --from plugin:gemini-worker-gateway --to ... --type handoff --subject ... --body-file <0600-temp>`), deleting the temp body file immediately afterward. Retries failures with bounded backoff (`2s`, `10s`, `30s`).
+- **Least-Privilege Local Key & Zero-MCP Client**:
+  ```sh
+  # Mint a loopback-only least-privilege key for local Orca / agent scripts
+  ./gemini-worker-gateway key create \
+    --key-id local-orca \
+    --label "Local Orca Orchestrator" \
+    --scopes "jobs,usage:read" \
+    --cidr "127.0.0.1/32,::1/128" \
+    --daily-media-quota 0
+  # Save printed api_key to ~/.config/gemini-worker/local-gateway.key (chmod 600)
+
+  # Zero-MCP CLI usage (outputs compact JSON; never puts API key in argv)
+  ./gemini-worker-gateway job submit --mode task --project /abs/path/to/repo --prompt "Audit module" --dry-run
+  ./gemini-worker-gateway job submit --mode task --project /abs/path/to/repo --prompt "Audit module" \
+    --request-id audit-001 --callback-bot ops --callback-item 42
+  ./gemini-worker-gateway job status <job_id> --wait 30
+  ./gemini-worker-gateway job followup <job_id> --prompt "Apply fix" --callback-bot ops --callback-chat new
+  ./gemini-worker-gateway job answer <job_id> --choice 1 --expected-question-sha256 <hash>
+  ./gemini-worker-gateway job recover <job_id>
+  ./gemini-worker-gateway job cancel <job_id> --force
+  ```
 
 ### P2 Multimodal, Google Flow UDS IPC v1 & Streaming Media Endpoints
 - **Resident Google Flow UDS IPC v1 Integration (Zero Per-Job MCP Subprocess Spawn)**:

@@ -494,6 +494,100 @@ func (s *Store) GetOwnedJob(ctx context.Context, id, ownerKeyID string) (*JobRow
 	return &row, nil
 }
 
+// GetJobByID fetches a job by ID without owner filtering via readDB (zero write lock).
+// Callers MUST enforce authorization (internal callback watcher or direct-loopback jobs:admin).
+func (s *Store) GetJobByID(ctx context.Context, id string) (*JobRow, error) {
+	row, err := scanJobRow(s.readDB.QueryRowContext(
+		ctx,
+		"SELECT "+jobSelectCols+" FROM jobs WHERE id=?",
+		id,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &row, nil
+}
+
+// ListAllJobs lists jobs across all owners ordered by newest first (read-only; for loopback jobs:admin).
+func (s *Store) ListAllJobs(ctx context.Context, stateFilter string, limit int) ([]JobRow, error) {
+	if limit < 1 {
+		limit = 20
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if stateFilter != "" {
+		rows, err = s.readDB.QueryContext(
+			ctx,
+			"SELECT "+jobSelectCols+" FROM jobs WHERE state=? ORDER BY COALESCE(changed, created, 0) DESC, rowid DESC LIMIT ?",
+			stateFilter, limit,
+		)
+	} else {
+		rows, err = s.readDB.QueryContext(
+			ctx,
+			"SELECT "+jobSelectCols+" FROM jobs ORDER BY COALESCE(changed, created, 0) DESC, rowid DESC LIMIT ?",
+			limit,
+		)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]JobRow, 0, limit)
+	for rows.Next() {
+		r, err := scanJobRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ListActiveAndQueuedJobs returns all in-flight (starting/sending/running) and queued rows ordered by rowid ASC (read-only).
+func (s *Store) ListActiveAndQueuedJobs(ctx context.Context) (inflight []JobRow, queued []JobRow, err error) {
+	rows, err := s.readDB.QueryContext(
+		ctx,
+		"SELECT "+jobSelectCols+" FROM jobs WHERE state IN ('queued','starting','sending','running') ORDER BY rowid ASC",
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		r, scanErr := scanJobRow(rows)
+		if scanErr != nil {
+			return nil, nil, scanErr
+		}
+		if r.State == "queued" {
+			queued = append(queued, r)
+		} else {
+			inflight = append(inflight, r)
+		}
+	}
+	return inflight, queued, rows.Err()
+}
+
+// HasChildJob checks whether parentJobID already has a follow-up child job (read-only).
+func (s *Store) HasChildJob(ctx context.Context, parentJobID string) (childID string, exists bool, err error) {
+	err = s.readDB.QueryRowContext(ctx, "SELECT id FROM jobs WHERE parent=?", parentJobID).Scan(&childID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return childID, true, nil
+}
+
 // GetJobState returns the current state of any job ID (internal use only, e.g., staging cleanup GC).
 func (s *Store) GetJobState(ctx context.Context, id string) (state string, exists bool, err error) {
 	err = s.readDB.QueryRowContext(ctx, "SELECT COALESCE(state, '') FROM jobs WHERE id=?", id).Scan(&state)
@@ -764,16 +858,18 @@ func ExtractStoredPayloadHash(raw string) string {
 
 // EnqueueParams contains validated parameters for atomic tenant-scoped job insertion.
 type EnqueueParams struct {
-	JobID             string // Optional pre-generated 32-hex ID (required when staging attachments before insert).
-	OwnerKeyID        string
-	ScopedDedup       string
-	PayloadSHA256     string
-	ParentJobID       string
-	RequestPayload    map[string]any
-	IsMedia           bool
-	MaxConcurrentJobs int
-	DailyJobQuota     int
-	DailyMediaQuota   int
+	JobID                   string // Optional pre-generated 32-hex ID (required when staging attachments before insert).
+	OwnerKeyID              string
+	AllowCrossOwnerParent   bool // Only true for direct-loopback jobs:admin callers.
+	ScopedDedup             string
+	PayloadSHA256           string
+	ParentJobID             string
+	FollowupPromptFormatter func(prompt, project string) (string, error)
+	RequestPayload          map[string]any
+	IsMedia                 bool
+	MaxConcurrentJobs       int
+	DailyJobQuota           int
+	DailyMediaQuota         int
 }
 
 // EnqueueResult reports the enqueued or replayed job row.
@@ -839,11 +935,23 @@ func (s *Store) EnqueueJob(ctx context.Context, params EnqueueParams) (EnqueueRe
 
 	finalReq := cloneMap(params.RequestPayload)
 	if params.ParentJobID != "" {
-		prior, err := scanJobRow(conn.QueryRowContext(
-			ctx,
-			"SELECT "+jobSelectCols+" FROM jobs WHERE id=? AND owner_key_id=?",
-			params.ParentJobID, params.OwnerKeyID,
-		))
+		var (
+			prior JobRow
+			err   error
+		)
+		if params.AllowCrossOwnerParent {
+			prior, err = scanJobRow(conn.QueryRowContext(
+				ctx,
+				"SELECT "+jobSelectCols+" FROM jobs WHERE id=?",
+				params.ParentJobID,
+			))
+		} else {
+			prior, err = scanJobRow(conn.QueryRowContext(
+				ctx,
+				"SELECT "+jobSelectCols+" FROM jobs WHERE id=? AND owner_key_id=?",
+				params.ParentJobID, params.OwnerKeyID,
+			))
+		}
 		if errors.Is(err, sql.ErrNoRows) {
 			return EnqueueResult{UTCDay: utc}, ErrJobNotFound
 		}
@@ -864,10 +972,23 @@ func (s *Store) EnqueueJob(ctx context.Context, params EnqueueParams) (EnqueueRe
 
 		oldDict := DecodeRequestMap(prior.Request)
 		oldPrompt, _ := oldDict["prompt"].(string)
+		parentMode, _ := oldDict["mode"].(string)
+		if parentMode != "task" {
+			parentMode = "chat"
+		}
+		oldProject, _ := oldDict["project"].(string)
+
 		effectivePrompt, _ := finalReq["prompt"].(string)
+		if parentMode == "task" && oldProject != "" && params.FollowupPromptFormatter != nil {
+			formatted, fmtErr := params.FollowupPromptFormatter(effectivePrompt, oldProject)
+			if fmtErr != nil {
+				return EnqueueResult{UTCDay: utc}, fmtErr
+			}
+			effectivePrompt = formatted
+		}
 		if effectivePrompt == oldPrompt {
 			const marker = "\n\n[turn-followup]"
-			if len([]rune(effectivePrompt))+len([]rune(marker)) > MaxPromptChars {
+			if UTF16Len(effectivePrompt)+UTF16Len(marker) > MaxPromptChars {
 				return EnqueueResult{UTCDay: utc}, ErrContextLengthExceeded
 			}
 			effectivePrompt += marker
@@ -878,13 +999,19 @@ func (s *Store) EnqueueJob(ctx context.Context, params EnqueueParams) (EnqueueRe
 			"imageOutputDirectory", "expectImage", "imageAspectRatio",
 			"videoOutputDirectory", "expectVideo", "videoDuration", "videoAspectRatio", "videoFormat",
 			"mediaRawPrompt", "mediaProvider", "flowAttempted", "flowFallbackReason",
-			"attachments", "project",
+			"attachments",
 		} {
 			delete(merged, dropKey)
 		}
 		merged["op"] = "submit"
-		merged["mode"] = "chat"
-		merged["folder"] = nil
+		if parentMode == "task" {
+			merged["mode"] = "task"
+			merged["thinking"] = nil
+		} else {
+			delete(merged, "project")
+			merged["mode"] = "chat"
+			merged["folder"] = nil
+		}
 		merged["prompt"] = effectivePrompt
 		if t, ok := finalReq["timeout"]; ok {
 			merged["timeout"] = t
@@ -985,6 +1112,13 @@ func (s *Store) EnqueueJob(ctx context.Context, params EnqueueParams) (EnqueueRe
 
 // CancelOwnedJob cancels an owned queued job directly or writes <job_id>.cancel for an in-flight job.
 func (s *Store) CancelOwnedJob(ctx context.Context, jobID, ownerKeyID string) (row JobRow, signaledRunner bool, err error) {
+	return s.CancelJob(ctx, jobID, ownerKeyID, false, false)
+}
+
+// CancelJob cancels a queued job directly, writes <job_id>.cancel for an in-flight job,
+// or force-cancels any busy job when force=true (matching Swift WorkerClient.cancel(force: true)).
+// When allowAnyOwner is false, strict owner_key_id isolation is enforced.
+func (s *Store) CancelJob(ctx context.Context, jobID, ownerKeyID string, force, allowAnyOwner bool) (row JobRow, signaledRunner bool, err error) {
 	conn, err := s.writeDB.Conn(ctx)
 	if err != nil {
 		return JobRow{}, false, err
@@ -1001,11 +1135,20 @@ func (s *Store) CancelOwnedJob(ctx context.Context, jobID, ownerKeyID string) (r
 		}
 	}()
 
-	cur, err := scanJobRow(conn.QueryRowContext(
-		ctx,
-		"SELECT "+jobSelectCols+" FROM jobs WHERE id=? AND owner_key_id=?",
-		jobID, ownerKeyID,
-	))
+	var cur JobRow
+	if allowAnyOwner {
+		cur, err = scanJobRow(conn.QueryRowContext(
+			ctx,
+			"SELECT "+jobSelectCols+" FROM jobs WHERE id=?",
+			jobID,
+		))
+	} else {
+		cur, err = scanJobRow(conn.QueryRowContext(
+			ctx,
+			"SELECT "+jobSelectCols+" FROM jobs WHERE id=? AND owner_key_id=?",
+			jobID, ownerKeyID,
+		))
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return JobRow{}, false, ErrJobNotFound
 	}
@@ -1017,25 +1160,63 @@ func (s *Store) CancelOwnedJob(ctx context.Context, jobID, ownerKeyID string) (r
 		return cur, false, ErrJobNotCancellable
 	}
 
+	nowTS := float64(s.now().UnixNano()) / 1e9
 	if cur.State == "queued" {
-		nowTS := float64(s.now().UnixNano()) / 1e9
-		if _, err := conn.ExecContext(
-			ctx,
-			"UPDATE jobs SET state='canceled', changed=?, parent=NULL WHERE id=? AND owner_key_id=? AND state='queued'",
-			nowTS, jobID, ownerKeyID,
-		); err != nil {
+		if allowAnyOwner {
+			_, err = conn.ExecContext(
+				ctx,
+				"UPDATE jobs SET state='canceled', changed=?, parent=NULL WHERE id=? AND state='queued'",
+				nowTS, jobID,
+			)
+		} else {
+			_, err = conn.ExecContext(
+				ctx,
+				"UPDATE jobs SET state='canceled', changed=?, parent=NULL WHERE id=? AND owner_key_id=? AND state='queued'",
+				nowTS, jobID, ownerKeyID,
+			)
+		}
+		if err != nil {
 			return JobRow{}, false, err
 		}
 	} else if IsBusyState(cur.State) {
-		_ = writeCancelMarker(s.dataDir, jobID)
-		signaledRunner = true
+		if force {
+			if allowAnyOwner {
+				_, err = conn.ExecContext(
+					ctx,
+					"UPDATE jobs SET state='canceled', changed=?, error='force_canceled', parent=NULL WHERE id=? AND state IN ('queued','starting','sending','running')",
+					nowTS, jobID,
+				)
+			} else {
+				_, err = conn.ExecContext(
+					ctx,
+					"UPDATE jobs SET state='canceled', changed=?, error='force_canceled', parent=NULL WHERE id=? AND owner_key_id=? AND state IN ('queued','starting','sending','running')",
+					nowTS, jobID, ownerKeyID,
+				)
+			}
+			if err != nil {
+				return JobRow{}, false, err
+			}
+			_ = os.Remove(filepath.Join(s.dataDir, jobID+".cancel"))
+		} else {
+			_ = writeCancelMarker(s.dataDir, jobID)
+			signaledRunner = true
+		}
 	}
 
-	updated, err := scanJobRow(conn.QueryRowContext(
-		ctx,
-		"SELECT "+jobSelectCols+" FROM jobs WHERE id=? AND owner_key_id=?",
-		jobID, ownerKeyID,
-	))
+	var updated JobRow
+	if allowAnyOwner {
+		updated, err = scanJobRow(conn.QueryRowContext(
+			ctx,
+			"SELECT "+jobSelectCols+" FROM jobs WHERE id=?",
+			jobID,
+		))
+	} else {
+		updated, err = scanJobRow(conn.QueryRowContext(
+			ctx,
+			"SELECT "+jobSelectCols+" FROM jobs WHERE id=? AND owner_key_id=?",
+			jobID, ownerKeyID,
+		))
+	}
 	if err != nil {
 		return JobRow{}, false, err
 	}
@@ -1045,6 +1226,130 @@ func (s *Store) CancelOwnedJob(ctx context.Context, jobID, ownerKeyID string) (r
 	committed = true
 	s.notify()
 	return updated, signaledRunner, nil
+}
+
+// EnqueueMaintenance inserts a maintenance command (such as answer_question) for Swift GeminiWorker.app
+// without modifying the queue.sqlite schema.
+func (s *Store) EnqueueMaintenance(ctx context.Context, op string, payload map[string]any) (string, error) {
+	reqID, err := NewJobID()
+	if err != nil {
+		return "", err
+	}
+	var payloadVal any
+	if payload != nil {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return "", fmt.Errorf("marshal maintenance payload: %w", err)
+		}
+		payloadVal = string(b)
+	}
+	nowTS := float64(s.now().UnixNano()) / 1e9
+	if _, err := s.writeDB.ExecContext(
+		ctx,
+		"INSERT INTO maintenance(id,op,requested,payload) VALUES(?,?,?,?)",
+		reqID, op, nowTS, payloadVal,
+	); err != nil {
+		return "", err
+	}
+	_ = s.touchProbeFile()
+	s.notify()
+	return reqID, nil
+}
+
+// GetMaintenanceResult polls the maintenance table read-only for completion of reqID.
+func (s *Store) GetMaintenanceResult(ctx context.Context, reqID string) (done bool, resultJSON string, errText string, err error) {
+	var doneTS sql.NullFloat64
+	var res, errCol sql.NullString
+	err = s.readDB.QueryRowContext(
+		ctx,
+		"SELECT done, result, error FROM maintenance WHERE id=?",
+		reqID,
+	).Scan(&doneTS, &res, &errCol)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, "", "", nil
+	}
+	if err != nil {
+		return false, "", "", err
+	}
+	if !doneTS.Valid {
+		return false, "", "", nil
+	}
+	return true, res.String, errCol.String, nil
+}
+
+// RequestRecovery inserts or replaces a read-only recovery row for jobID in queue.sqlite.
+// Never resends a prompt; instructs Swift GeminiWorker.app to re-read the existing conversation.
+func (s *Store) RequestRecovery(ctx context.Context, jobID string, allowSwitch bool) error {
+	nowTS := float64(s.now().UnixNano()) / 1e9
+	sw := 0
+	if allowSwitch {
+		sw = 1
+	}
+	if _, err := s.writeDB.ExecContext(
+		ctx,
+		"INSERT OR REPLACE INTO recovery(id,requested,error,allow_switch) VALUES(?,?,NULL,?)",
+		jobID, nowTS, sw,
+	); err != nil {
+		return err
+	}
+	s.notify()
+	return nil
+}
+
+// GetRecoveryState polls the recovery table read-only for jobID.
+// When Swift GeminiWorker.app completes recovery, it deletes the row (exists == false).
+func (s *Store) GetRecoveryState(ctx context.Context, jobID string) (exists bool, errText string, err error) {
+	var errCol sql.NullString
+	err = s.readDB.QueryRowContext(
+		ctx,
+		"SELECT error FROM recovery WHERE id=?",
+		jobID,
+	).Scan(&errCol)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, "", nil
+	}
+	if err != nil {
+		return false, "", err
+	}
+	return true, errCol.String, nil
+}
+
+// CompleteFirstPendingMaintenanceForTest marks the oldest pending maintenance row done (exported for integration tests).
+func (s *Store) CompleteFirstPendingMaintenanceForTest(ctx context.Context, resultJSON, errText string) bool {
+	var id string
+	if err := s.readDB.QueryRowContext(ctx, "SELECT id FROM maintenance WHERE done IS NULL ORDER BY requested ASC LIMIT 1").Scan(&id); err != nil {
+		return false
+	}
+	nowTS := float64(s.now().UnixNano()) / 1e9
+	var errVal any
+	if strings.TrimSpace(errText) != "" {
+		errVal = errText
+	}
+	res, err := s.writeDB.ExecContext(
+		ctx,
+		"UPDATE maintenance SET done=?, result=?, error=? WHERE id=? AND done IS NULL",
+		nowTS, resultJSON, errVal, id,
+	)
+	if err != nil {
+		return false
+	}
+	n, _ := res.RowsAffected()
+	return n > 0
+}
+
+// ClearRecoveryForTest deletes a recovery row to simulate Swift runner completing read-only recovery (exported for integration tests).
+func (s *Store) ClearRecoveryForTest(ctx context.Context, jobID string) error {
+	_, err := s.writeDB.ExecContext(ctx, "DELETE FROM recovery WHERE id=?", jobID)
+	return err
+}
+
+func (s *Store) touchProbeFile() error {
+	p := filepath.Join(s.dataDir, "probe")
+	now := time.Now()
+	if err := os.Chtimes(p, now, now); err == nil {
+		return nil
+	}
+	return os.WriteFile(p, nil, 0o600)
 }
 
 // CancelOnDisconnect cancels a queued job immediately (or signals .cancel for a running job) when
