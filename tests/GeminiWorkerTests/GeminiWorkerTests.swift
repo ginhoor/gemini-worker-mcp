@@ -3199,12 +3199,18 @@ final class GeminiWorkerTests: XCTestCase {
     )
     XCTAssertNil(parseGeminiTaskLimitReply("All unit tests passed. Task limit updated to 15."))
 
-    // 2. SidebarQueue active task detection (in progress + needs attention).
+    // 2. SidebarQueue slot vs attention decoupling: only genuine in-progress tasks occupy slots;
+    // orange "Needs attention" / "需要注意" badges do NOT count as active concurrency slots.
     XCTAssertTrue(SidebarQueue.isInProgress("“Layout Standardization”，进行中"))
     XCTAssertTrue(SidebarQueue.isActiveTask("“Layout Standardization”，进行中"))
-    XCTAssertTrue(SidebarQueue.isActiveTask("“Build Fix”，需要注意"))
+    XCTAssertTrue(SidebarQueue.needsAttention("“Build Fix”，需要注意"))
+    XCTAssertFalse(SidebarQueue.isInProgress("“Build Fix”，需要注意"))
+    XCTAssertFalse(SidebarQueue.isActiveTask("“Build Fix”，需要注意"))
     XCTAssertTrue(SidebarQueue.isInProgress("Build feature, In progress"))
-    XCTAssertTrue(SidebarQueue.isActiveTask("Build feature, Needs attention"))
+    XCTAssertTrue(SidebarQueue.isActiveTask("Build feature, In progress"))
+    XCTAssertTrue(SidebarQueue.needsAttention("Build feature, Needs attention"))
+    XCTAssertFalse(SidebarQueue.isInProgress("Build feature, Needs attention"))
+    XCTAssertFalse(SidebarQueue.isActiveTask("Build feature, Needs attention"))
     XCTAssertFalse(SidebarQueue.isActiveTask("超出任务数量上限"))
     XCTAssertFalse(SidebarQueue.isActiveTask("Completed Architecture Review"))
 
@@ -5040,5 +5046,441 @@ final class GeminiWorkerTests: XCTestCase {
       jobIDs: [jid], pollSeconds: 0.1, maxWait: 5.0, blockerGrace: 5.0)
     XCTAssertEqual(watchEvt["event"] as? String, "job_finished")
     XCTAssertEqual(watchEvt["triggered_ids"] as? [String], [jid])
+  }
+
+  func testP0StarvationAuditNewlyLaunchedVsGenuineStarvation() throws {
+    let daemonStart: Double = 1_000.0
+    let nowUp: Double = 15_400.0 // Daemon has been running for 4 hours.
+    let nowWall: Double = 1_767_175_200.0
+
+    // 1. Newly launched job (6s ago) with lastPolledAt populated by launch() -> 0 false starvation.
+    let freshJob = ActiveJobAuditRecord(
+      id: "job-fresh",
+      changedWallTime: nowWall - 6.0,
+      timeoutSeconds: 900.0
+    )
+    let freshMetrics = computeActiveJobStarvationMetrics(
+      active: [freshJob],
+      lastPolledAt: ["job-fresh": nowUp - 6.0],
+      lastActivity: ["job-fresh": nowUp - 6.0],
+      daemonStartedAt: daemonStart,
+      nowUptime: nowUp,
+      nowWallTime: nowWall,
+      overdueGraceSeconds: QueueWatchdogPolicy.default.activeOverdueGraceSeconds
+    )
+    XCTAssertEqual(freshMetrics.maxPollStarvationSeconds, 6.0, accuracy: 0.01)
+    let freshAudit = QueueAuditInput(
+      state: "busy",
+      paused: false,
+      activeCount: 1,
+      queuedCount: 0,
+      allActiveAwaitingUser: false,
+      hasGenuineUserDraft: false,
+      userInteracting: false,
+      boxEmpty: true,
+      hasAttachment: false,
+      hasStopButton: true,
+      modelName: "carbon",
+      maxActivePollStarvationSeconds: freshMetrics.maxPollStarvationSeconds,
+      maxActiveOverdueStallSeconds: freshMetrics.maxOverdueStallSeconds,
+      pollIntervalSeconds: pollIntervalSeconds(activeCount: 1),
+      secondsSinceQueueProgress: 6.0,
+      secondsInUnexpectedUIState: 0
+    )
+    XCTAssertTrue(detectQueueAnomalies(freshAudit).isEmpty)
+
+    // 2. Defensive fallback: even if lastPolledAt is missing on a newly launched job,
+    // fallback uses max(daemonStartedAt, lastActivity, changed) instead of 4-hour-old daemonStartedAt.
+    let fallbackMetrics = computeActiveJobStarvationMetrics(
+      active: [freshJob],
+      lastPolledAt: [:],
+      lastActivity: [:],
+      daemonStartedAt: daemonStart,
+      nowUptime: nowUp,
+      nowWallTime: nowWall,
+      overdueGraceSeconds: QueueWatchdogPolicy.default.activeOverdueGraceSeconds
+    )
+    XCTAssertEqual(fallbackMetrics.maxPollStarvationSeconds, 6.0, accuracy: 0.01)
+    XCTAssertEqual(fallbackMetrics.maxOverdueStallSeconds, 0.0, accuracy: 0.01)
+
+    // 3. Genuinely unpolled running job (lastPolledAt 120s ago) STILL triggers active_job_starvation.
+    let starvedJob = ActiveJobAuditRecord(
+      id: "job-starved",
+      changedWallTime: nowWall - 300.0,
+      timeoutSeconds: 900.0
+    )
+    let starvedMetrics = computeActiveJobStarvationMetrics(
+      active: [starvedJob],
+      lastPolledAt: ["job-starved": nowUp - 120.0],
+      lastActivity: ["job-starved": nowUp - 120.0],
+      daemonStartedAt: daemonStart,
+      nowUptime: nowUp,
+      nowWallTime: nowWall,
+      overdueGraceSeconds: QueueWatchdogPolicy.default.activeOverdueGraceSeconds
+    )
+    XCTAssertEqual(starvedMetrics.maxPollStarvationSeconds, 120.0, accuracy: 0.01)
+    let starvedAudit = QueueAuditInput(
+      state: "busy",
+      paused: false,
+      activeCount: 1,
+      queuedCount: 0,
+      allActiveAwaitingUser: false,
+      hasGenuineUserDraft: false,
+      userInteracting: false,
+      boxEmpty: true,
+      hasAttachment: false,
+      hasStopButton: true,
+      modelName: "carbon",
+      maxActivePollStarvationSeconds: starvedMetrics.maxPollStarvationSeconds,
+      maxActiveOverdueStallSeconds: starvedMetrics.maxOverdueStallSeconds,
+      pollIntervalSeconds: pollIntervalSeconds(activeCount: 1),
+      secondsSinceQueueProgress: 120.0,
+      secondsInUnexpectedUIState: 0
+    )
+    XCTAssertEqual(detectQueueAnomalies(starvedAudit), [.activeJobStarvation])
+
+    // 4. Restored in-flight job after daemon restart (changed predates restart, never polled for 95s since restart)
+    // still triggers active_job_starvation via daemonStartedAt fallback.
+    let restartedDaemonAt = nowUp - 95.0
+    let restoredJob = ActiveJobAuditRecord(
+      id: "job-restored",
+      changedWallTime: nowWall - 500.0,
+      timeoutSeconds: 900.0
+    )
+    let restoredMetrics = computeActiveJobStarvationMetrics(
+      active: [restoredJob],
+      lastPolledAt: [:],
+      lastActivity: [:],
+      daemonStartedAt: restartedDaemonAt,
+      nowUptime: nowUp,
+      nowWallTime: nowWall,
+      overdueGraceSeconds: QueueWatchdogPolicy.default.activeOverdueGraceSeconds
+    )
+    XCTAssertEqual(restoredMetrics.maxPollStarvationSeconds, 95.0, accuracy: 0.01)
+    let restoredAudit = QueueAuditInput(
+      state: "busy",
+      paused: false,
+      activeCount: 1,
+      queuedCount: 0,
+      allActiveAwaitingUser: false,
+      hasGenuineUserDraft: false,
+      userInteracting: false,
+      boxEmpty: true,
+      hasAttachment: false,
+      hasStopButton: true,
+      modelName: "carbon",
+      maxActivePollStarvationSeconds: restoredMetrics.maxPollStarvationSeconds,
+      maxActiveOverdueStallSeconds: restoredMetrics.maxOverdueStallSeconds,
+      pollIntervalSeconds: pollIntervalSeconds(activeCount: 1),
+      secondsSinceQueueProgress: 95.0,
+      secondsInUnexpectedUIState: 0
+    )
+    XCTAssertEqual(detectQueueAnomalies(restoredAudit), [.activeJobStarvation])
+  }
+
+  func testP1OrangeFlagSlotDecouplingAndTerminalWorkerFilter() throws {
+    // (a) Terminated sessions carrying orange "Needs attention" / "需要注意" badges contribute 0 external_running.
+    let sidebarRows: [(id: String, label: String)] = [
+      ("conv-stalled-zh", "“审计任务”，需要注意"),
+      ("conv-stalled-en", "Build check, Needs attention"),
+      ("conv-managed-attention", "“在途受管任务”，需要注意"),
+      ("conv-manual-running", "“手动任务”，进行中"),
+      ("conv-stale-worker-error", "“已终止残标”，进行中"),
+      ("conv-done-plain", "“已完成会话”"),
+    ]
+    let inProgressIDs = Set(sidebarRows.filter { SidebarQueue.isInProgress($0.label) }.map(\.id))
+    let attentionIDs = Set(sidebarRows.filter { SidebarQueue.needsAttention($0.label) }.map(\.id))
+
+    XCTAssertEqual(inProgressIDs, Set(["conv-manual-running", "conv-stale-worker-error"]))
+    XCTAssertEqual(
+      attentionIDs,
+      Set(["conv-stalled-zh", "conv-stalled-en", "conv-managed-attention"])
+    )
+
+    // Verify QueueStore.terminalConversationIDs filters error/canceled/done/unconfirmed,
+    // while NOT filtering conversations whose latest job is running (e.g. active followup).
+    let dir = try makeTempDir("p1-terminal-filter")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let cfg = dir.appendingPathComponent("settings.json")
+    WorkerPaths.ensureDefaultSettingsIfNeeded(at: cfg)
+    let client = WorkerClient(dataDir: dir, configURL: cfg, allowLaunch: false)
+    let db = try QueueStore(inDataDir: dir)
+
+    let jErr = try XCTUnwrap(
+      (try client.enqueue(request: try client.plan(prompt: "err job"), requestID: "p1-err"))["job_id"]
+        as? String)
+    try db.exec(
+      "UPDATE jobs SET state='error', error='stalled_timeout', conversation='conv-stale-worker-error' WHERE id=?",
+      [.text(jErr)])
+
+    let jDone = try XCTUnwrap(
+      (try client.enqueue(request: try client.plan(prompt: "done job"), requestID: "p1-done"))["job_id"]
+        as? String)
+    try db.exec(
+      "UPDATE jobs SET state='done', answer='ok', conversation='conv-done-then-running' WHERE id=?",
+      [.text(jDone)])
+    let jFollow = try XCTUnwrap(
+      (try client.followup(jobID: jDone, prompt: "continue", requestID: "p1-follow"))["job_id"]
+        as? String)
+    try db.exec(
+      "UPDATE jobs SET state='running', conversation='conv-done-then-running' WHERE id=?",
+      [.text(jFollow)])
+
+    let terminalMatches = try db.terminalConversationIDs(
+      matching: Set(["conv-stale-worker-error", "conv-manual-running", "conv-done-then-running"])
+    )
+    XCTAssertEqual(terminalMatches, Set(["conv-stale-worker-error"]))
+
+    // (a)+(b) Orange-flagged terminated sessions contribute 0; stale terminal Worker conversation
+    // filtered defensively; genuinely in-progress manual session counts as external_running = 1.
+    let gate = evaluateConcurrencyGate(
+      managedRunningCount: 1,
+      managedConversationIDs: Set(["conv-managed-attention"]),
+      observedActiveSidebarIDs: inProgressIDs,
+      terminalWorkerConversationIDs: terminalMatches,
+      configuredCapacity: 5,
+      now: 100,
+      cooldownUntil: 0,
+      cooldownObservedRunning: nil
+    )
+    XCTAssertEqual(gate.externalRunning, 1)
+    XCTAssertEqual(gate.effectiveRunning, 2)
+    XCTAssertTrue(gate.allowed)
+
+    // When only orange-flagged terminated sessions exist, external_running is strictly 0.
+    let onlyOrangeRows = Set(
+      [
+        ("c-err-1", "“中断任务1”，需要注意"),
+        ("c-err-2", "Stalled Task 2, Needs attention"),
+        ("c-err-3", "“中断任务3”，需要注意！"),
+      ]
+      .filter { SidebarQueue.isInProgress($0.1) }
+      .map(\.0)
+    )
+    let orangeOnlyGate = evaluateConcurrencyGate(
+      managedRunningCount: 0,
+      managedConversationIDs: [],
+      observedActiveSidebarIDs: onlyOrangeRows,
+      terminalWorkerConversationIDs: [],
+      configuredCapacity: 5,
+      now: 100,
+      cooldownUntil: 0,
+      cooldownObservedRunning: nil
+    )
+    XCTAssertEqual(orangeOnlyGate.externalRunning, 0)
+    XCTAssertEqual(orangeOnlyGate.effectiveRunning, 0)
+    XCTAssertTrue(orangeOnlyGate.allowed)
+
+    // (c) Managed running job with "Needs attention" still preempts normal polling immediately.
+    let managedCandidates = [
+      ActivePollCandidate(
+        jobID: "job-other", conversationID: "conv-other", nextPollAt: 90, lastPolledAt: 80,
+        attentionCooldownUntil: 0, awaitingQuestion: false),
+      ActivePollCandidate(
+        jobID: "job-managed-attn", conversationID: "conv-managed-attention", nextPollAt: 120,
+        lastPolledAt: 99, attentionCooldownUntil: 0, awaitingQuestion: false),
+    ]
+    let preemptPick = try XCTUnwrap(
+      selectNextPollJob(
+        candidates: managedCandidates,
+        now: 100,
+        sidebarOrder: sidebarRows.map(\.id),
+        attentionConversations: attentionIDs,
+        lastCursorIndex: -1
+      ))
+    XCTAssertEqual(preemptPick.jobID, "job-managed-attn")
+    XCTAssertTrue(preemptPick.isAttentionPreemption)
+  }
+
+  func testP2TaskDefaultTimeoutWorkspaceLivenessAndL2StallThrottle() throws {
+    // 1. Default timeout policy: mode=task -> 900s, mode=chat -> 600s, explicit overrides respected.
+    XCTAssertEqual(JobTimeoutPolicy.defaultSeconds(forMode: "task"), 900)
+    XCTAssertEqual(JobTimeoutPolicy.defaultSeconds(forMode: "chat"), 600)
+    XCTAssertEqual(JobTimeoutPolicy.defaultSeconds(forMode: nil), 600)
+
+    let dir = try makeTempDir("p2-timeout-and-liveness")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let projDir = dir.appendingPathComponent("sample-repo")
+    try FileManager.default.createDirectory(at: projDir, withIntermediateDirectories: true)
+    let cfg = dir.appendingPathComponent("settings.json")
+    try Data(
+      #"{"chat":{"model":"carbon","thinking":"high"},"task":{"model":"carbon","fixed_home":false},"max_running":5,"folders":{}}"#
+        .utf8
+    ).write(to: cfg)
+    let client = WorkerClient(dataDir: dir, configURL: cfg, allowLaunch: false)
+    let db = try QueueStore(inDataDir: dir)
+
+    let taskPlanDefault = try client.plan(
+      prompt: "Audit repo", mode: "task", folder: projDir.path, project: projDir.path)
+    XCTAssertEqual(taskPlanDefault["timeout"] as? Int, 900)
+
+    let chatPlanDefault = try client.plan(prompt: "Quick question", mode: "chat")
+    XCTAssertEqual(chatPlanDefault["timeout"] as? Int, 600)
+
+    let taskPlanExplicit = try client.plan(
+      prompt: "Fast task", mode: "task", folder: projDir.path, timeout: 420, project: projDir.path)
+    XCTAssertEqual(taskPlanExplicit["timeout"] as? Int, 420)
+
+    let chatPlanExplicit = try client.plan(
+      prompt: "Long chat", mode: "chat", timeout: 1200)
+    XCTAssertEqual(chatPlanExplicit["timeout"] as? Int, 1200)
+
+    // Followup inherits parent mode default (900 for task, 600 for chat) when timeout is omitted.
+    let taskEnq = try client.enqueue(request: taskPlanDefault, requestID: "p2-task-parent")
+    let taskID = try XCTUnwrap(taskEnq["job_id"] as? String)
+    try db.exec(
+      "UPDATE jobs SET state='done', answer='done', conversation='conv-p2-task' WHERE id=?",
+      [.text(taskID)])
+    let taskFollow = try client.followup(
+      jobID: taskID, prompt: "Second step", requestID: "p2-task-follow")
+    let taskFollowRow = try db.getJob(try XCTUnwrap(taskFollow["job_id"] as? String))
+    let taskFollowReq = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: Data(taskFollowRow.request.utf8)) as? [String: Any])
+    XCTAssertEqual(taskFollowReq["timeout"] as? Int, 900)
+
+    let chatEnq = try client.enqueue(request: chatPlanDefault, requestID: "p2-chat-parent")
+    let chatID = try XCTUnwrap(chatEnq["job_id"] as? String)
+    try db.exec(
+      "UPDATE jobs SET state='done', answer='done', conversation='conv-p2-chat' WHERE id=?",
+      [.text(chatID)])
+    let chatFollow = try client.followup(
+      jobID: chatID, prompt: "Follow chat", requestID: "p2-chat-follow")
+    let chatFollowRow = try db.getJob(try XCTUnwrap(chatFollow["job_id"] as? String))
+    let chatFollowReq = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: Data(chatFollowRow.request.utf8)) as? [String: Any])
+    XCTAssertEqual(chatFollowReq["timeout"] as? Int, 600)
+
+    // 2. Bounded workspace mtime scanner ignores .git/node_modules/.build/DerivedData/.venv and enforces bounds.
+    let fm = FileManager.default
+    let srcDir = projDir.appendingPathComponent("Sources")
+    try fm.createDirectory(at: srcDir, withIntermediateDirectories: true)
+    let srcFile = srcDir.appendingPathComponent("App.swift")
+    try Data("let a = 1\n".utf8).write(to: srcFile)
+    let baseTime = Date(timeIntervalSince1970: 1_767_100_000)
+    try fm.setAttributes([.modificationDate: baseTime], ofItemAtPath: srcDir.path)
+    try fm.setAttributes([.modificationDate: baseTime], ofItemAtPath: srcFile.path)
+
+    for ignored in [".git", "node_modules", ".build", "DerivedData", ".venv"] {
+      let ignoredDir = projDir.appendingPathComponent(ignored)
+      try fm.createDirectory(at: ignoredDir, withIntermediateDirectories: true)
+      let f = ignoredDir.appendingPathComponent("noise.tmp")
+      try Data("noise".utf8).write(to: f)
+      let newerNoise = Date(timeIntervalSince1970: 1_767_105_000)
+      try fm.setAttributes([.modificationDate: newerNoise], ofItemAtPath: f.path)
+      try fm.setAttributes([.modificationDate: newerNoise], ofItemAtPath: ignoredDir.path)
+    }
+
+    let scan1 = WorkspaceMtimeScanner.scanMaxMtime(
+      at: projDir.path, nowWallTime: 1_767_110_000)
+    XCTAssertNotNil(scan1.maxMtime)
+    XCTAssertEqual(scan1.maxMtime ?? 0, 1_767_100_000, accuracy: 1.0)
+    XCTAssertFalse(scan1.truncated)
+
+    // Modifying a real source file advances maxMtime.
+    let editedTime = Date(timeIntervalSince1970: 1_767_102_500)
+    try fm.setAttributes([.modificationDate: editedTime], ofItemAtPath: srcFile.path)
+    let scan2 = WorkspaceMtimeScanner.scanMaxMtime(
+      at: projDir.path, nowWallTime: 1_767_110_000)
+    XCTAssertGreaterThan(scan2.maxMtime ?? 0, scan1.maxMtime ?? 0)
+    XCTAssertEqual(scan2.maxMtime ?? 0, 1_767_102_500, accuracy: 1.0)
+
+    // Entry cap truncates cleanly without traversing unboundedly.
+    let cappedScan = WorkspaceMtimeScanner.scanMaxMtime(
+      at: projDir.path, maxDepth: 4, maxEntries: 1, nowWallTime: 1_767_110_000)
+    XCTAssertTrue(cappedScan.truncated)
+    XCTAssertLessThanOrEqual(cappedScan.scannedEntries, 1)
+
+    // Never scans filesystem root or home directory.
+    XCTAssertFalse(WorkspaceMtimeScanner.isEligibleProjectDirectory("/"))
+    XCTAssertFalse(
+      WorkspaceMtimeScanner.isEligibleProjectDirectory(
+        FileManager.default.homeDirectoryForCurrentUser.path))
+
+    // 3. evaluateTaskStall: workspace liveness extends past 900s, stops if workspace goes idle,
+    // and enforces hard cap against infinite temp-file loops.
+    let noWsStalled = evaluateTaskStall(
+      axIdleSeconds: 900, workspaceActivityUptime: nil, lastAXActivityUptime: 1_000,
+      nowUptime: 1_900, timeoutSeconds: 900)
+    XCTAssertTrue(noWsStalled.shouldStop)
+    XCTAssertFalse(noWsStalled.extendedByWorkspace)
+
+    let wsAlive = evaluateTaskStall(
+      axIdleSeconds: 1_100, workspaceActivityUptime: 2_050, lastAXActivityUptime: 1_000,
+      nowUptime: 2_100, timeoutSeconds: 900)
+    XCTAssertFalse(wsAlive.shouldStop)
+    XCTAssertTrue(wsAlive.extendedByWorkspace)
+    XCTAssertFalse(wsAlive.hitWorkspaceHardCap)
+    XCTAssertEqual(wsAlive.effectiveIdleSeconds, 50, accuracy: 0.01)
+
+    let wsGoneIdle = evaluateTaskStall(
+      axIdleSeconds: 1_050, workspaceActivityUptime: 1_100, lastAXActivityUptime: 1_000,
+      nowUptime: 2_050, timeoutSeconds: 900)
+    XCTAssertTrue(wsGoneIdle.shouldStop)
+    XCTAssertFalse(wsGoneIdle.hitWorkspaceHardCap)
+
+    // Runaway temp-file writer at t=2800 (1800s without AX change, hard cap = 900 + 900 = 1800s) MUST stop!
+    let wsHardCapHit = evaluateTaskStall(
+      axIdleSeconds: 1_800, workspaceActivityUptime: 2_799, lastAXActivityUptime: 1_000,
+      nowUptime: 2_800, timeoutSeconds: 900)
+    XCTAssertTrue(wsHardCapHit.shouldStop)
+    XCTAssertTrue(wsHardCapHit.hitWorkspaceHardCap)
+
+    // 4. L2 reconcileStarvedRunningJobs single-tick stall-stop throttling:
+    // Scenario A: 3 overdue candidates -> all 3 inspected, ONLY 1st stops, 2nd & 3rd deferred.
+    var seenAllowFlagsA: [(String, Bool)] = []
+    let sumA = runBoundedL2Reconcile(
+      candidates: ["job-1", "job-2", "job-3"],
+      maxCandidates: 3,
+      maxStallStopsPerTick: 1
+    ) { job, allowStop in
+      seenAllowFlagsA.append((job, allowStop))
+      return L2ReconcilePollOutcome(
+        inspected: true,
+        triggeredStallStop: allowStop,
+        wasStallEligible: true
+      )
+    }
+    XCTAssertEqual(sumA.inspectedCount, 3)
+    XCTAssertEqual(sumA.stallStopsTriggered, 1)
+    XCTAssertEqual(sumA.deferredStallCandidates, 2)
+    XCTAssertEqual(seenAllowFlagsA.map(\.0), ["job-1", "job-2", "job-3"])
+    XCTAssertEqual(seenAllowFlagsA.map(\.1), [true, false, false])
+
+    // Scenario B: 1st completes normally (no stop), 2nd triggers stall stop, 3rd deferred with allowStop=false.
+    var seenAllowFlagsB: [(String, Bool)] = []
+    let sumB = runBoundedL2Reconcile(
+      candidates: ["done-1", "stalled-2", "stalled-3"],
+      maxCandidates: 3,
+      maxStallStopsPerTick: 1
+    ) { job, allowStop in
+      seenAllowFlagsB.append((job, allowStop))
+      if job == "done-1" {
+        return L2ReconcilePollOutcome(inspected: true, triggeredStallStop: false, wasStallEligible: false)
+      }
+      return L2ReconcilePollOutcome(
+        inspected: true,
+        triggeredStallStop: allowStop,
+        wasStallEligible: true
+      )
+    }
+    XCTAssertEqual(sumB.inspectedCount, 3)
+    XCTAssertEqual(sumB.stallStopsTriggered, 1)
+    XCTAssertEqual(sumB.deferredStallCandidates, 1)
+    XCTAssertEqual(seenAllowFlagsB.map(\.1), [true, true, false])
+
+    // Scenario C: 1st triggers stall stop, 2nd finishes cleanly during non-stop inspection, 3rd progresses.
+    let sumC = runBoundedL2Reconcile(
+      candidates: ["stalled-1", "completed-2", "progressed-3"],
+      maxCandidates: 3,
+      maxStallStopsPerTick: 1
+    ) { job, allowStop in
+      if job == "stalled-1" {
+        return L2ReconcilePollOutcome(inspected: true, triggeredStallStop: allowStop, wasStallEligible: true)
+      }
+      return L2ReconcilePollOutcome(inspected: true, triggeredStallStop: false, wasStallEligible: false)
+    }
+    XCTAssertEqual(sumC.inspectedCount, 3)
+    XCTAssertEqual(sumC.stallStopsTriggered, 1)
+    XCTAssertEqual(sumC.deferredStallCandidates, 0)
   }
 }

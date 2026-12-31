@@ -619,3 +619,310 @@ enum SelfHealIncidentRecorder {
     try? FileManager.default.removeItem(at: file)
   }
 }
+
+// MARK: - Job Timeout Policy, Starvation Audit, Workspace Liveness & L2 Stall Throttling
+
+enum JobTimeoutPolicy {
+  static let defaultChatSeconds: Int = 600
+  static let defaultTaskSeconds: Int = 900
+  static let validRange: ClosedRange<Int> = 30...3600
+
+  static func defaultSeconds(forMode mode: String?) -> Int {
+    let normalized = mode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return normalized == "task" ? defaultTaskSeconds : defaultChatSeconds
+  }
+}
+
+struct ActiveJobAuditRecord: Equatable {
+  let id: String
+  let changedWallTime: Double?
+  let timeoutSeconds: Double
+}
+
+struct ActiveJobStarvationMetrics: Equatable {
+  let maxPollStarvationSeconds: Double
+  let maxOverdueStallSeconds: Double
+  let allActiveOverdue: Bool
+}
+
+struct TaskStallEvaluation: Equatable {
+  let effectiveIdleSeconds: Double
+  let shouldStop: Bool
+  let extendedByWorkspace: Bool
+  let hitWorkspaceHardCap: Bool
+  /// Overdue seconds past the active stall deadline (<= 0 when not yet overdue).
+  let overdueSeconds: Double
+}
+
+/// Evaluates inactivity stall for a running job, optionally factoring in recent bounded
+/// workspace mtime activity (for `mode == "task"` jobs with a structured `project` directory).
+/// Workspace mtime can keep a job alive past a single `timeoutSeconds` window when Gemini's
+/// folded task AX tail is static, while enforcing a strict hard cap
+/// (`effectiveTimeout + min(effectiveTimeout, maxWorkspaceExtensionCapSeconds)`) since the
+/// last AX progress so runaway temp-file loops can never extend a job forever.
+func evaluateTaskStall(
+  axIdleSeconds: Double,
+  workspaceActivityUptime: Double?,
+  lastAXActivityUptime: Double,
+  nowUptime: Double,
+  timeoutSeconds: Double,
+  maxWorkspaceExtensionCapSeconds: Double = 900.0
+) -> TaskStallEvaluation {
+  let effectiveTimeout = max(30.0, timeoutSeconds)
+  let clampedAXIdle = max(0.0, axIdleSeconds)
+  guard let wsAt = workspaceActivityUptime, wsAt > lastAXActivityUptime else {
+    let stop = shouldStopForStall(
+      idleSeconds: clampedAXIdle, timeoutSeconds: effectiveTimeout, progressed: false)
+    return TaskStallEvaluation(
+      effectiveIdleSeconds: clampedAXIdle,
+      shouldStop: stop,
+      extendedByWorkspace: false,
+      hitWorkspaceHardCap: false,
+      overdueSeconds: clampedAXIdle - effectiveTimeout
+    )
+  }
+  let maxExtension = min(effectiveTimeout, max(30.0, maxWorkspaceExtensionCapSeconds))
+  let hardNoAXCap = effectiveTimeout + maxExtension
+  if clampedAXIdle >= hardNoAXCap {
+    return TaskStallEvaluation(
+      effectiveIdleSeconds: clampedAXIdle,
+      shouldStop: true,
+      extendedByWorkspace: false,
+      hitWorkspaceHardCap: true,
+      overdueSeconds: clampedAXIdle - hardNoAXCap
+    )
+  }
+  let wsIdle = max(0.0, nowUptime - wsAt)
+  let effectiveIdle = min(clampedAXIdle, wsIdle)
+  let stop = shouldStopForStall(
+    idleSeconds: effectiveIdle, timeoutSeconds: effectiveTimeout, progressed: false)
+  let extended = !stop && clampedAXIdle >= effectiveTimeout
+  return TaskStallEvaluation(
+    effectiveIdleSeconds: effectiveIdle,
+    shouldStop: stop,
+    extendedByWorkspace: extended,
+    hitWorkspaceHardCap: false,
+    overdueSeconds: effectiveIdle - effectiveTimeout
+  )
+}
+
+/// Computes poll-starvation and stall-overdue metrics for active running jobs.
+/// When `lastPolledAt[id]` is missing (e.g., defensive fallback for a newly launched job or a
+/// running job restored from `queue.sqlite` across a daemon restart), falls back to the newest
+/// of `daemonStartedAt`, `lastActivity[id]`, and the job's `changed` timestamp projected onto
+/// the monotonic uptime clock — ensuring newly launched jobs never inherit a stale multi-hour
+/// `daemonStartedAt` while genuinely unpolled restored jobs still trip starvation once the
+/// post-restart threshold elapses.
+func computeActiveJobStarvationMetrics(
+  active: [ActiveJobAuditRecord],
+  lastPolledAt: [String: Double],
+  lastActivity: [String: Double],
+  lastWorkspaceActivity: [String: Double] = [:],
+  daemonStartedAt: Double,
+  nowUptime: Double,
+  nowWallTime: Double,
+  overdueGraceSeconds: Double
+) -> ActiveJobStarvationMetrics {
+  var maxPollStarvation = 0.0
+  var maxOverdueStall = 0.0
+  var allActiveOverdue = !active.isEmpty
+
+  for job in active {
+    let changedUptime: Double? = job.changedWallTime.map { changedWall in
+      let age = max(0.0, nowWallTime - changedWall)
+      return min(nowUptime, nowUptime - age)
+    }
+    let fallbackPollBaseline =
+      [daemonStartedAt, lastActivity[job.id], changedUptime]
+      .compactMap { $0 }
+      .max() ?? daemonStartedAt
+    let effectiveLastPolled = lastPolledAt[job.id] ?? fallbackPollBaseline
+    maxPollStarvation = max(maxPollStarvation, max(0.0, nowUptime - effectiveLastPolled))
+
+    let fallbackActivityBaseline = max(daemonStartedAt, changedUptime ?? daemonStartedAt)
+    let effectiveLastActivity = lastActivity[job.id] ?? fallbackActivityBaseline
+    let stallEval = evaluateTaskStall(
+      axIdleSeconds: max(0.0, nowUptime - effectiveLastActivity),
+      workspaceActivityUptime: lastWorkspaceActivity[job.id],
+      lastAXActivityUptime: effectiveLastActivity,
+      nowUptime: nowUptime,
+      timeoutSeconds: job.timeoutSeconds
+    )
+    if stallEval.overdueSeconds > maxOverdueStall {
+      maxOverdueStall = stallEval.overdueSeconds
+    }
+    if stallEval.overdueSeconds < overdueGraceSeconds {
+      allActiveOverdue = false
+    }
+  }
+
+  return ActiveJobStarvationMetrics(
+    maxPollStarvationSeconds: maxPollStarvation,
+    maxOverdueStallSeconds: maxOverdueStall,
+    allActiveOverdue: allActiveOverdue
+  )
+}
+
+struct WorkspaceMtimeScanResult: Equatable {
+  let maxMtime: Double?
+  let scannedEntries: Int
+  let truncated: Bool
+}
+
+enum WorkspaceMtimeScanner {
+  static let ignoredNames: Set<String> = [
+    ".git",
+    "node_modules",
+    ".build",
+    "DerivedData",
+    ".venv",
+    ".DS_Store",
+  ]
+  static let defaultMaxDepth: Int = 4
+  static let defaultMaxEntries: Int = 1000
+  static let defaultMaxDurationSeconds: Double = 0.05
+  static let minProbeIntervalSeconds: Double = 30.0
+
+  static func isEligibleProjectDirectory(_ path: String) -> Bool {
+    let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, trimmed != "/" else { return false }
+    let resolved = URL(fileURLWithPath: trimmed).resolvingSymlinksInPath().path
+    let homeResolved =
+      FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath().path
+    guard resolved != "/", resolved != homeResolved else { return false }
+    var isDir: ObjCBool = false
+    return FileManager.default.fileExists(atPath: resolved, isDirectory: &isDir) && isDir.boolValue
+  }
+
+  /// Performs a strictly bounded, non-symlink-following BFS scan of `rootPath` to find the
+  /// newest modification timestamp among non-ignored files and subdirectories.
+  /// Always intended to run off `DesktopQueue.shared` (e.g. on a background utility queue).
+  static func scanMaxMtime(
+    at rootPath: String,
+    maxDepth: Int = defaultMaxDepth,
+    maxEntries: Int = defaultMaxEntries,
+    maxDurationSeconds: Double = defaultMaxDurationSeconds,
+    nowWallTime: Double = Date().timeIntervalSince1970
+  ) -> WorkspaceMtimeScanResult {
+    guard isEligibleProjectDirectory(rootPath), maxDepth >= 1, maxEntries >= 1 else {
+      return WorkspaceMtimeScanResult(maxMtime: nil, scannedEntries: 0, truncated: false)
+    }
+    let fm = FileManager.default
+    let rootURL = URL(fileURLWithPath: rootPath).resolvingSymlinksInPath()
+    let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey]
+    let startUptime = now
+    let maxAcceptableWall = nowWallTime + 5.0
+
+    var queue: [(url: URL, depth: Int)] = [(rootURL, 0)]
+    var head = 0
+    var scanned = 0
+    var truncated = false
+    var maxMtime: Double? = nil
+
+    while head < queue.count {
+      if now - startUptime >= maxDurationSeconds {
+        truncated = true
+        break
+      }
+      let current = queue[head]
+      head += 1
+      guard current.depth < maxDepth else { continue }
+      guard
+        let children = try? fm.contentsOfDirectory(
+          at: current.url,
+          includingPropertiesForKeys: keys,
+          options: [.skipsPackageDescendants]
+        )
+      else { continue }
+
+      for child in children {
+        if scanned >= maxEntries {
+          truncated = true
+          break
+        }
+        if scanned > 0 && (scanned % 64) == 0 && (now - startUptime >= maxDurationSeconds) {
+          truncated = true
+          break
+        }
+        let name = child.lastPathComponent
+        if ignoredNames.contains(name) { continue }
+        scanned += 1
+
+        guard
+          let values = try? child.resourceValues(forKeys: Set(keys))
+        else { continue }
+        if values.isSymbolicLink == true { continue }
+
+        if let modDate = values.contentModificationDate {
+          let ts = modDate.timeIntervalSince1970
+          if ts <= maxAcceptableWall {
+            if let prev = maxMtime {
+              if ts > prev { maxMtime = ts }
+            } else {
+              maxMtime = ts
+            }
+          }
+        }
+        if values.isDirectory == true && current.depth + 1 < maxDepth {
+          queue.append((child, current.depth + 1))
+        }
+      }
+      if truncated { break }
+    }
+
+    return WorkspaceMtimeScanResult(
+      maxMtime: maxMtime,
+      scannedEntries: scanned,
+      truncated: truncated
+    )
+  }
+}
+
+struct L2ReconcilePollOutcome: Equatable {
+  let inspected: Bool
+  let triggeredStallStop: Bool
+  let wasStallEligible: Bool
+}
+
+struct L2ReconcileSummary: Equatable {
+  let inspectedCount: Int
+  let stallStopsTriggered: Int
+  let deferredStallCandidates: Int
+}
+
+/// Runs bounded L2 reconciliation over up to `maxCandidates` starved jobs while allowing
+/// at most `maxStallStopsPerTick` (default 1) `stalled_timeout` stops in a single L2 tick.
+/// Remaining candidates are still inspected for completion/progress/approvals with
+/// `allowStallStop = false` so overdue peers are re-verified on subsequent normal poll ticks
+/// instead of being cascade-stopped in one burst.
+func runBoundedL2Reconcile<Candidate>(
+  candidates: [Candidate],
+  maxCandidates: Int = 3,
+  maxStallStopsPerTick: Int = 1,
+  poll: (_ candidate: Candidate, _ allowStallStop: Bool) -> L2ReconcilePollOutcome
+) -> L2ReconcileSummary {
+  let candidateLimit = max(0, maxCandidates)
+  let stopLimit = max(0, maxStallStopsPerTick)
+  var inspectedCount = 0
+  var stallStopsTriggered = 0
+  var deferredStallCandidates = 0
+
+  for candidate in candidates.prefix(candidateLimit) {
+    let allowStallStop = stallStopsTriggered < stopLimit
+    let outcome = poll(candidate, allowStallStop)
+    if outcome.inspected {
+      inspectedCount += 1
+    }
+    if outcome.triggeredStallStop {
+      stallStopsTriggered += 1
+    } else if !allowStallStop && outcome.wasStallEligible {
+      deferredStallCandidates += 1
+    }
+  }
+
+  return L2ReconcileSummary(
+    inspectedCount: inspectedCount,
+    stallStopsTriggered: stallStopsTriggered,
+    deferredStallCandidates: deferredStallCandidates
+  )
+}

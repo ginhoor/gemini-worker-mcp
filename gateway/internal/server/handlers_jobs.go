@@ -558,7 +558,7 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request, key key
 		return
 	}
 
-	timeoutSec, apiErr := parseTimeoutSeconds(body)
+	timeoutSec, apiErr := parseTimeoutSeconds(body, defaultTimeoutForMode(mode))
 	if apiErr != nil {
 		s.writeAPIError(w, apiErr)
 		return

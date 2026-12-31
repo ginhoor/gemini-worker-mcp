@@ -1070,6 +1070,109 @@ func TestP1ResolveLocalTaskProjectTildeAliasesAndDryRunFlowExclusion(t *testing.
 	}
 }
 
+func TestDefaultTimeoutsByModeAndExplicitOverride(t *testing.T) {
+	env := newTestEnv(t, nil)
+	ctx := context.Background()
+	keyJobs := mintTestKey(t, env.srv, "local-timeouts", []string{"jobs", "chat", "usage:read"}, []string{"127.0.0.1/32"})
+	projRoot := t.TempDir()
+
+	// 1. mode=task without explicit timeout defaults to 900s.
+	rTask := env.doReq(http.MethodPost, "/v1/jobs", keyJobs.APIKey, map[string]any{
+		"mode":    "task",
+		"project": projRoot,
+		"prompt":  "Long task with default timeout",
+	}, nil, "")
+	if rTask.Code != http.StatusAccepted {
+		t.Fatalf("task submit failed: %d body=%s", rTask.Code, rTask.Body.String())
+	}
+	taskID := decodeJSON(t, rTask)["job_id"].(string)
+	taskRow, err := env.srv.QueueStore().GetOwnedJob(ctx, taskID, "local-timeouts")
+	if err != nil || taskRow == nil {
+		t.Fatalf("load task job: %v", err)
+	}
+	taskReq := queue.DecodeRequestMap(taskRow.Request)
+	if got, _ := taskReq["timeout"].(float64); got != 900 {
+		t.Fatalf("expected default task timeout=900, got %v", taskReq["timeout"])
+	}
+
+	// 2. mode=chat without explicit timeout keeps 600s.
+	rChat := env.doReq(http.MethodPost, "/v1/jobs", keyJobs.APIKey, map[string]any{
+		"mode":   "chat",
+		"prompt": "Chat with default timeout",
+	}, nil, "")
+	if rChat.Code != http.StatusAccepted {
+		t.Fatalf("chat submit failed: %d body=%s", rChat.Code, rChat.Body.String())
+	}
+	chatID := decodeJSON(t, rChat)["job_id"].(string)
+	chatRow, err := env.srv.QueueStore().GetOwnedJob(ctx, chatID, "local-timeouts")
+	if err != nil || chatRow == nil {
+		t.Fatalf("load chat job: %v", err)
+	}
+	chatReq := queue.DecodeRequestMap(chatRow.Request)
+	if got, _ := chatReq["timeout"].(float64); got != 600 {
+		t.Fatalf("expected default chat timeout=600, got %v", chatReq["timeout"])
+	}
+
+	// 3. Explicit timeout on mode=task is strictly respected.
+	rTaskExp := env.doReq(http.MethodPost, "/v1/jobs", keyJobs.APIKey, map[string]any{
+		"mode":    "task",
+		"project": projRoot,
+		"prompt":  "Task with explicit timeout",
+		"timeout": 420,
+	}, nil, "")
+	if rTaskExp.Code != http.StatusAccepted {
+		t.Fatalf("explicit task submit failed: %d body=%s", rTaskExp.Code, rTaskExp.Body.String())
+	}
+	taskExpID := decodeJSON(t, rTaskExp)["job_id"].(string)
+	taskExpRow, _ := env.srv.QueueStore().GetOwnedJob(ctx, taskExpID, "local-timeouts")
+	if got, _ := queue.DecodeRequestMap(taskExpRow.Request)["timeout"].(float64); got != 420 {
+		t.Fatalf("expected explicit task timeout=420, got %v", queue.DecodeRequestMap(taskExpRow.Request)["timeout"])
+	}
+
+	// 4. Followups inherit parent mode default (900 for task, 600 for chat) unless explicitly overridden.
+	_ = env.srv.QueueStore().UpdateJobForTest(ctx, taskID, "done", strPtr("done"), nil, strPtr("carbon"), strPtr("conv-t-to"), nil, nil, false)
+	_ = env.srv.QueueStore().UpdateJobForTest(ctx, chatID, "done", strPtr("done"), nil, strPtr("neon"), strPtr("conv-c-to"), nil, nil, false)
+
+	rTaskFollow := env.doReq(http.MethodPost, "/v1/jobs/"+taskID+"/followup", keyJobs.APIKey, map[string]any{
+		"prompt": "Continue task default timeout",
+	}, nil, "")
+	if rTaskFollow.Code != http.StatusAccepted {
+		t.Fatalf("task followup failed: %d body=%s", rTaskFollow.Code, rTaskFollow.Body.String())
+	}
+	tfID := decodeJSON(t, rTaskFollow)["job_id"].(string)
+	tfRow, _ := env.srv.QueueStore().GetOwnedJob(ctx, tfID, "local-timeouts")
+	if got, _ := queue.DecodeRequestMap(tfRow.Request)["timeout"].(float64); got != 900 {
+		t.Fatalf("expected task followup default timeout=900, got %v", queue.DecodeRequestMap(tfRow.Request)["timeout"])
+	}
+
+	rChatFollow := env.doReq(http.MethodPost, "/v1/jobs/"+chatID+"/followup", keyJobs.APIKey, map[string]any{
+		"prompt": "Continue chat default timeout",
+	}, nil, "")
+	if rChatFollow.Code != http.StatusAccepted {
+		t.Fatalf("chat followup failed: %d body=%s", rChatFollow.Code, rChatFollow.Body.String())
+	}
+	cfID := decodeJSON(t, rChatFollow)["job_id"].(string)
+	cfRow, _ := env.srv.QueueStore().GetOwnedJob(ctx, cfID, "local-timeouts")
+	if got, _ := queue.DecodeRequestMap(cfRow.Request)["timeout"].(float64); got != 600 {
+		t.Fatalf("expected chat followup default timeout=600, got %v", queue.DecodeRequestMap(cfRow.Request)["timeout"])
+	}
+
+	// Explicit followup override on task parent is strictly respected.
+	_ = env.srv.QueueStore().UpdateJobForTest(ctx, taskExpID, "done", strPtr("done"), nil, strPtr("carbon"), strPtr("conv-t-exp"), nil, nil, false)
+	rTaskFollowExp := env.doReq(http.MethodPost, "/v1/jobs/"+taskExpID+"/followup", keyJobs.APIKey, map[string]any{
+		"prompt":  "Continue task explicit timeout",
+		"timeout": 360,
+	}, nil, "")
+	if rTaskFollowExp.Code != http.StatusAccepted {
+		t.Fatalf("explicit task followup failed: %d body=%s", rTaskFollowExp.Code, rTaskFollowExp.Body.String())
+	}
+	tfeID := decodeJSON(t, rTaskFollowExp)["job_id"].(string)
+	tfeRow, _ := env.srv.QueueStore().GetOwnedJob(ctx, tfeID, "local-timeouts")
+	if got, _ := queue.DecodeRequestMap(tfeRow.Request)["timeout"].(float64); got != 360 {
+		t.Fatalf("expected explicit task followup timeout=360, got %v", queue.DecodeRequestMap(tfeRow.Request)["timeout"])
+	}
+}
+
 func failPendingMaintenanceForTest(t *testing.T, dataDir, errText string) bool {
 	t.Helper()
 	q, err := queue.Open(dataDir)

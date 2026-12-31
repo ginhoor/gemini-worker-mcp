@@ -760,8 +760,12 @@ struct SidebarQueue {
         return suffixes.contains { lower.hasSuffix($0) }
     }
 
+    /// Whether a sidebar row label represents a genuinely running task occupying a concurrency slot.
+    /// Orange "Needs attention" / "需要注意" badges persist on stopped, timed-out, or abandoned
+    /// sessions and MUST NOT be counted as active concurrency slots; callers that preempt managed
+    /// running jobs for approval/question cards must check `needsAttention(_:)` directly.
     static func isActiveTask(_ label: String) -> Bool {
-        isInProgress(label) || needsAttention(label)
+        isInProgress(label)
     }
 
     mutating func next(_ ids: [String], now: TimeInterval, excluding visible: Set<String> = []) -> String? {

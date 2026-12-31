@@ -619,6 +619,28 @@ final class QueueStore {
     return (expiredUnblocked, expiredSerialized)
   }
 
+  /// Returns the subset of `conversationIDs` whose latest recorded Worker job is in a terminal state
+  /// (`error`, `canceled`, `done`, `unconfirmed`). Used as a defensive filter so stale sidebar labels
+  /// left behind by terminated Worker conversations never permanently occupy `external_running` slots.
+  func terminalConversationIDs(matching conversationIDs: Set<String>) throws -> Set<String> {
+    guard !conversationIDs.isEmpty else { return [] }
+    let ids = Array(conversationIDs)
+    let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
+    let sql = """
+      SELECT j.conversation
+      FROM jobs j
+      INNER JOIN (
+        SELECT conversation, MAX(rowid) AS max_rowid
+        FROM jobs
+        WHERE conversation IN (\(placeholders))
+        GROUP BY conversation
+      ) latest ON j.rowid = latest.max_rowid
+      WHERE j.state IN ('error', 'canceled', 'done', 'unconfirmed')
+      """
+    let rows = try query(sql, ids.map(SQLValue.text))
+    return Set(rows.compactMap { $0["conversation"] as? String })
+  }
+
   func claim(_ id: String) throws -> Bool {
     try exec(
       "UPDATE jobs SET state='starting', changed=? WHERE id=? AND state='queued'",

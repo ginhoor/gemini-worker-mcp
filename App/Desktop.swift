@@ -709,14 +709,16 @@ struct Screen {
   struct SidebarVisibilitySnapshot {
     let orderedIDs: [String]
     let attentionIDs: Set<String>
-    let activeIDs: Set<String>
+    /// Conversations visibly marked as genuinely running (`isInProgress`).
+    /// Never includes orange-flagged "Needs attention" ("需要注意") rows that are not in progress.
+    let inProgressIDs: Set<String>
   }
 
   func visibleSidebarSnapshot() -> SidebarVisibilitySnapshot {
     var ordered: [String] = []
     var seen: Set<String> = []
     var attention: Set<String> = []
-    var active: Set<String> = []
+    var inProgress: Set<String> = []
     if let visibleRows = ax(outline, kAXVisibleRowsAttribute) as? [AX] {
       for row in visibleRows {
         guard let btn = sidebarConversationButton(fromRow: row, includeDescription: true) else {
@@ -729,21 +731,22 @@ struct Screen {
           if SidebarQueue.needsAttention(label) {
             attention.insert(btn.id)
           }
-          if SidebarQueue.isActiveTask(label) {
-            active.insert(btn.id)
+          if SidebarQueue.isInProgress(label) {
+            inProgress.insert(btn.id)
           }
         }
       }
     }
     return SidebarVisibilitySnapshot(
-      orderedIDs: ordered, attentionIDs: attention, activeIDs: active)
+      orderedIDs: ordered, attentionIDs: attention, inProgressIDs: inProgress)
   }
 
-  /// Scans sidebar rows (including scrolled rows up to `maxRows`) for conversations marked active
-  /// ("进行中" / "需要注意" / "In progress" / "Needs attention") so pre-dispatch concurrency checks
-  /// account for both Worker-managed and manually launched Gemini tasks.
-  func allActiveSidebarConversationIDs(maxRows: Int = 120) -> Set<String> {
-    var active: Set<String> = []
+  /// Scans sidebar rows (including scrolled rows up to `maxRows`) for conversations marked genuinely
+  /// in progress ("进行中" / "In progress" / "Running") so pre-dispatch concurrency checks account
+  /// for both Worker-managed and manually launched Gemini tasks without counting stale orange-flagged
+  /// "Needs attention" ("需要注意") sessions.
+  func allInProgressSidebarConversationIDs(maxRows: Int = 120) -> Set<String> {
+    var inProgress: Set<String> = []
     let rows =
       (ax(outline, kAXRowsAttribute) as? [AX])
       ?? (ax(outline, kAXVisibleRowsAttribute) as? [AX])
@@ -752,11 +755,11 @@ struct Screen {
       guard let btn = sidebarConversationButton(fromRow: row, includeDescription: true),
         let label = btn.description
       else { continue }
-      if SidebarQueue.isActiveTask(label) {
-        active.insert(btn.id)
+      if SidebarQueue.isInProgress(label) {
+        inProgress.insert(btn.id)
       }
     }
-    return active
+    return inProgress
   }
 
   func visibleConversationButtons() -> [String: AX] {
