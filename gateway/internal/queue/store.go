@@ -34,6 +34,7 @@ var (
 	ErrJobNotFound           = errors.New("job_not_found")
 	ErrIdempotencyConflict   = errors.New("idempotency_key_conflict")
 	ErrParentNotReady        = errors.New("parent_job_not_ready")
+	ErrTaskParentForbidden   = errors.New("task_parent_forbidden")
 	ErrConversationBranched  = errors.New("conversation_already_branched")
 	ErrConcurrencyLimit      = errors.New("max_concurrent_jobs_exceeded")
 	ErrDailyJobQuota         = errors.New("daily_job_quota_exceeded")
@@ -861,6 +862,7 @@ type EnqueueParams struct {
 	JobID                   string // Optional pre-generated 32-hex ID (required when staging attachments before insert).
 	OwnerKeyID              string
 	AllowCrossOwnerParent   bool // Only true for direct-loopback jobs:admin callers.
+	AllowTaskParent         bool // Only true for POST /v1/jobs/{id}/followup after direct-loopback + jobs scope verification.
 	ScopedDedup             string
 	PayloadSHA256           string
 	ParentJobID             string
@@ -958,6 +960,19 @@ func (s *Store) EnqueueJob(ctx context.Context, params EnqueueParams) (EnqueueRe
 		if err != nil {
 			return EnqueueResult{UTCDay: utc}, err
 		}
+
+		oldDict := DecodeRequestMap(prior.Request)
+		oldPrompt, _ := oldDict["prompt"].(string)
+		parentMode, _ := oldDict["mode"].(string)
+		if parentMode != "task" {
+			parentMode = "chat"
+		}
+		// P0-1 fail-closed gate: never allow follow-ups onto mode='task' parents unless caller
+		// explicitly passed loopback + jobs scope authorization via POST /v1/jobs/{id}/followup.
+		if parentMode == "task" && !params.AllowTaskParent {
+			return EnqueueResult{UTCDay: utc}, ErrTaskParentForbidden
+		}
+
 		if prior.State != "done" || prior.Conversation == nil || strings.TrimSpace(*prior.Conversation) == "" || strings.HasPrefix(*prior.Conversation, "google-flow:") {
 			return EnqueueResult{UTCDay: utc}, ErrParentNotReady
 		}
@@ -970,12 +985,6 @@ func (s *Store) EnqueueJob(ctx context.Context, params EnqueueParams) (EnqueueRe
 			return EnqueueResult{UTCDay: utc}, err
 		}
 
-		oldDict := DecodeRequestMap(prior.Request)
-		oldPrompt, _ := oldDict["prompt"].(string)
-		parentMode, _ := oldDict["mode"].(string)
-		if parentMode != "task" {
-			parentMode = "chat"
-		}
 		oldProject, _ := oldDict["project"].(string)
 
 		effectivePrompt, _ := finalReq["prompt"].(string)

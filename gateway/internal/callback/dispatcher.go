@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,37 +19,69 @@ import (
 	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/security"
 )
 
+// inheritedOrcaSessionEnvVars are stripped when spawning `orca orchestration send` so a gateway
+// started from an Orca agent/terminal session is never fenced (consumer_fenced) or misrouted.
+var inheritedOrcaSessionEnvVars = map[string]struct{}{
+	"ORCA_AGENT_SESSION_ID":          {},
+	"ORCA_AGENT_SESSION_SPAWN_TOKEN": {},
+	"ORCA_TERMINAL_HANDLE":           {},
+	"ORCA_STRUCTURED_SESSION":        {},
+	"ORCA_ENVIRONMENT":               {},
+	"ORCA_PAIRING_CODE":              {},
+}
+
+func sanitizedOrcaEnv(base []string) []string {
+	out := make([]string, 0, len(base))
+	for _, entry := range base {
+		k, _, ok := strings.Cut(entry, "=")
+		if ok {
+			if _, strip := inheritedOrcaSessionEnvVars[k]; strip {
+				continue
+			}
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
 // Dispatcher watches queue.sqlite read-only for registered callback jobs,
 // writes full results to <data-dir>/job-results/<job_id>.md, and executes the local
 // Orca CLI via exec.CommandContext with strict whitelist arguments and 0600 temp --body-file.
 type Dispatcher struct {
-	dataDir       string
-	orcaBin       string
-	pollInterval  time.Duration
-	retryBackoffs []time.Duration
-	execTimeout   time.Duration
-	queueStore    *queue.Store
-	cbStore       *Store
-	audit         *security.AuditLogger
-	extraPaths    []string
+	dataDir        string
+	orcaBin        string
+	pollInterval   time.Duration
+	retryBackoffs  []time.Duration
+	execTimeout    time.Duration
+	retentionAge   time.Duration
+	maxSettledRows int
+	pruneInterval  time.Duration
+	queueStore     *queue.Store
+	cbStore        *Store
+	audit          *security.AuditLogger
+	extraPaths     []string
 
 	triggerCh chan struct{}
 
-	mu    sync.RWMutex
-	nowFn func() time.Time
+	mu          sync.RWMutex
+	nowFn       func() time.Time
+	lastPruneAt time.Time
 }
 
 // DispatcherConfig configures a Callback Dispatcher.
 type DispatcherConfig struct {
-	DataDir       string
-	OrcaBinPath   string
-	PollInterval  time.Duration
-	RetryBackoffs []time.Duration
-	ExecTimeout   time.Duration
-	QueueStore    *queue.Store
-	CallbackStore *Store
-	AuditLogger   *security.AuditLogger
-	ExtraPaths    []string
+	DataDir        string
+	OrcaBinPath    string
+	PollInterval   time.Duration
+	RetryBackoffs  []time.Duration
+	ExecTimeout    time.Duration
+	RetentionAge   time.Duration
+	MaxSettledRows int
+	PruneInterval  time.Duration
+	QueueStore     *queue.Store
+	CallbackStore  *Store
+	AuditLogger    *security.AuditLogger
+	ExtraPaths     []string
 }
 
 // NewDispatcher constructs a Dispatcher without starting its background loop yet.
@@ -64,19 +98,46 @@ func NewDispatcher(cfg DispatcherConfig) *Dispatcher {
 	if execTimeout <= 0 {
 		execTimeout = 30 * time.Second
 	}
-	return &Dispatcher{
-		dataDir:       cfg.DataDir,
-		orcaBin:       cfg.OrcaBinPath,
-		pollInterval:  poll,
-		retryBackoffs: backoffs,
-		execTimeout:   execTimeout,
-		queueStore:    cfg.QueueStore,
-		cbStore:       cfg.CallbackStore,
-		audit:         cfg.AuditLogger,
-		extraPaths:    cfg.ExtraPaths,
-		triggerCh:     make(chan struct{}, 1),
-		nowFn:         time.Now,
+	retAge := cfg.RetentionAge
+	if retAge <= 0 {
+		retAge = DefaultRetentionAge
 	}
+	maxSettled := cfg.MaxSettledRows
+	if maxSettled <= 0 {
+		maxSettled = DefaultMaxSettledRows
+	}
+	pruneInt := cfg.PruneInterval
+	if pruneInt <= 0 {
+		pruneInt = DefaultPruneInterval
+	}
+	return &Dispatcher{
+		dataDir:        cfg.DataDir,
+		orcaBin:        cfg.OrcaBinPath,
+		pollInterval:   poll,
+		retryBackoffs:  backoffs,
+		execTimeout:    execTimeout,
+		retentionAge:   retAge,
+		maxSettledRows: maxSettled,
+		pruneInterval:  pruneInt,
+		queueStore:     cfg.QueueStore,
+		cbStore:        cfg.CallbackStore,
+		audit:          cfg.AuditLogger,
+		extraPaths:     cfg.ExtraPaths,
+		triggerCh:      make(chan struct{}, 1),
+		nowFn:          time.Now,
+	}
+}
+
+// SetRetention configures retention bounds (used by tests for deterministic pruning verification).
+func (d *Dispatcher) SetRetention(maxAge time.Duration, maxSettledRows int) {
+	d.mu.Lock()
+	if maxAge > 0 {
+		d.retentionAge = maxAge
+	}
+	if maxSettledRows >= 0 {
+		d.maxSettledRows = maxSettledRows
+	}
+	d.mu.Unlock()
 }
 
 // SetClock overrides the wall clock for deterministic unit tests.
@@ -130,6 +191,7 @@ func (d *Dispatcher) RunLoop(ctx context.Context) {
 	}
 	d.RecoverOnStartup(ctx)
 	d.RunOnce(ctx)
+	d.pruneIfDue(ctx)
 
 	ticker := time.NewTicker(d.pollInterval)
 	defer ticker.Stop()
@@ -141,8 +203,111 @@ func (d *Dispatcher) RunLoop(ctx context.Context) {
 			d.RunOnce(ctx)
 		case <-ticker.C:
 			d.RunOnce(ctx)
+			d.pruneIfDue(ctx)
 		}
 	}
+}
+
+func (d *Dispatcher) pruneIfDue(ctx context.Context) {
+	now := d.now()
+	d.mu.Lock()
+	due := d.lastPruneAt.IsZero() || now.Sub(d.lastPruneAt) >= d.pruneInterval
+	if due {
+		d.lastPruneAt = now
+	}
+	d.mu.Unlock()
+	if !due {
+		return
+	}
+	prunedRows, prunedFiles, err := d.PruneNow(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			d.logAudit("callback_prune_err err=%v", err)
+		}
+		return
+	}
+	if prunedRows > 0 || prunedFiles > 0 {
+		d.logAudit("callback_pruned rows=%d result_files=%d", prunedRows, prunedFiles)
+	}
+}
+
+// PruneNow enforces bounded retention across settled job_callbacks rows and <dataDir>/job-results/*.md.
+func (d *Dispatcher) PruneNow(ctx context.Context) (prunedCallbacks int, prunedFiles int, err error) {
+	if d == nil || d.cbStore == nil {
+		return 0, 0, nil
+	}
+	now := d.now()
+	d.mu.RLock()
+	maxAge := d.retentionAge
+	maxKeep := d.maxSettledRows
+	d.mu.RUnlock()
+
+	deletedIDs, err := d.cbStore.PruneSettled(ctx, now, maxAge, maxKeep)
+	if err != nil {
+		return 0, 0, err
+	}
+	prunedCallbacks = len(deletedIDs)
+	for _, jid := range deletedIDs {
+		if p, pErr := ResultFilePath(d.dataDir, jid); pErr == nil {
+			if rmErr := os.Remove(p); rmErr == nil {
+				prunedFiles++
+			}
+		}
+	}
+
+	// Also bound orphan or non-callback result files inside <dataDir>/job-results/.
+	resultsDir := filepath.Join(d.dataDir, JobResultsDirName)
+	entries, readErr := os.ReadDir(resultsDir)
+	if readErr != nil {
+		return prunedCallbacks, prunedFiles, nil
+	}
+
+	activeCBs, _ := d.cbStore.ActiveJobIDSet(ctx)
+	type resultEntry struct {
+		jobID   string
+		path    string
+		modTime time.Time
+	}
+	var candidates []resultEntry
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".md") {
+			continue
+		}
+		jid := strings.TrimSuffix(ent.Name(), ".md")
+		if ValidateJobID(jid) != nil {
+			continue
+		}
+		if _, active := activeCBs[jid]; active {
+			continue
+		}
+		p, pErr := ResultFilePath(d.dataDir, jid)
+		if pErr != nil {
+			continue
+		}
+		info, stErr := os.Lstat(p)
+		if stErr != nil || info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if d.queueStore != nil {
+			if st, exists, qErr := d.queueStore.GetJobState(ctx, jid); qErr == nil && exists && queue.IsBusyState(st) {
+				continue
+			}
+		}
+		candidates = append(candidates, resultEntry{jobID: jid, path: p, modTime: info.ModTime()})
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].modTime.After(candidates[j].modTime)
+	})
+	for idx, c := range candidates {
+		overCap := maxKeep >= 0 && idx >= maxKeep
+		expired := maxAge > 0 && now.Sub(c.modTime) > maxAge
+		if overCap || expired {
+			if rmErr := os.Remove(c.path); rmErr == nil {
+				prunedFiles++
+			}
+		}
+	}
+	return prunedCallbacks, prunedFiles, nil
 }
 
 // RunOnce scans all active callbacks once and delivers any ready events.
@@ -219,13 +384,13 @@ func (d *Dispatcher) processRecord(ctx context.Context, rec Record, snap map[str
 	}
 	ev.ResultPath = resultPath
 
-	attempts, err := d.cbStore.BeginAttempt(ctx, rec.JobID, ev.EventKey, resultPath, now)
+	attempts, retryReqID, err := d.cbStore.BeginAttempt(ctx, rec.JobID, ev.EventKey, resultPath, now)
 	if err != nil {
 		d.logAudit("callback_begin_err job=%s err=%v", rec.JobID, err)
 		return
 	}
 
-	execErr := d.deliverViaOrca(ctx, rec.Spec, ev)
+	execErr := d.deliverViaOrca(ctx, rec.Spec, ev, retryReqID)
 	finishNow := d.now()
 	if execErr == nil {
 		if mErr := d.cbStore.MarkDelivered(ctx, rec.JobID, ev.EventKey, resultPath, ev.IsTerminal, finishNow); mErr != nil {
@@ -326,7 +491,7 @@ func (d *Dispatcher) detectEvent(row *queue.JobRow, snap map[string]any, paused 
 	return EventContext{}, false
 }
 
-func (d *Dispatcher) deliverViaOrca(ctx context.Context, spec Spec, ev EventContext) error {
+func (d *Dispatcher) deliverViaOrca(ctx context.Context, spec Spec, ev EventContext, retryRequestID string) error {
 	// Defense-in-depth re-validation before exec (guards against tampered DB rows).
 	if _, err := ValidateAndNormalizeSpec(&spec); err != nil {
 		return fmt.Errorf("invalid_callback_spec: %w", err)
@@ -372,6 +537,9 @@ func (d *Dispatcher) deliverViaOrca(ctx context.Context, spec Spec, ev EventCont
 		"--subject", subject,
 		"--body-file", tmpPath,
 	}
+	if strings.TrimSpace(retryRequestID) != "" {
+		args = append(args, "--retry-request", strings.TrimSpace(retryRequestID))
+	}
 	if spec.Chat != "" {
 		args = append(args, "--chat", spec.Chat)
 	} else if spec.Item > 0 {
@@ -381,8 +549,10 @@ func (d *Dispatcher) deliverViaOrca(ctx context.Context, spec Spec, ev EventCont
 	execCtx, cancel := context.WithTimeout(ctx, d.execTimeout)
 	defer cancel()
 
-	// Strictly fixed argv array via exec.CommandContext (NEVER sh -c).
+	// Strictly fixed argv array via exec.CommandContext (NEVER sh -c) with sanitized env
+	// (inherited Orca session/terminal/pairing env vars stripped to prevent consumer_fenced).
 	cmd := exec.CommandContext(execCtx, orcaBin, args...)
+	cmd.Env = sanitizedOrcaEnv(os.Environ())
 	var outBuf limitedBuffer
 	outBuf.limit = 4096
 	cmd.Stdout = &outBuf

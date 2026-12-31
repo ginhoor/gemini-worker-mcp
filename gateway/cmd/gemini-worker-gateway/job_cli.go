@@ -19,6 +19,7 @@ import (
 const (
 	defaultJobGatewayURL = "http://127.0.0.1:18489"
 	defaultJobKeyRelPath = ".config/gemini-worker/local-gateway.key"
+	maxCallbackItemNum   = 1_000_000_000
 )
 
 type jobCommonFlags struct {
@@ -57,7 +58,35 @@ func bindCallbackJobFlags(fs *flag.FlagSet, cb *jobCallbackFlags) {
 	fs.StringVar(&cb.subject, "callback-subject", "", "Optional callback subject line")
 }
 
-func (cb jobCallbackFlags) toPayload() (map[string]any, error) {
+func parseJobFlags(fs *flag.FlagSet, args []string, common *jobCommonFlags, stdout, stderr io.Writer) (map[string]bool, int, bool) {
+	fs.SetOutput(io.Discard)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			var helpBuf bytes.Buffer
+			fs.SetOutput(&helpBuf)
+			fs.Usage()
+			_, _ = io.WriteString(stdout, helpBuf.String())
+			return nil, 0, false
+		}
+		writeCLIErrorJSON(stderr, err.Error())
+		return nil, 2, false
+	}
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
+	})
+	if common != nil && visited["http-timeout"] && common.httpTimeout <= 0 {
+		writeCLIErrorJSON(stderr, "--http-timeout must be a positive duration")
+		return nil, 2, false
+	}
+	return visited, 0, true
+}
+
+func (cb jobCallbackFlags) toPayload(visited map[string]bool) (map[string]any, error) {
+	if visited["callback-item"] && (cb.item < 1 || cb.item > maxCallbackItemNum) {
+		return nil, fmt.Errorf("--callback-item must be an integer between 1 and %d", maxCallbackItemNum)
+	}
+
 	to := strings.TrimSpace(cb.to)
 	bot := strings.TrimSpace(cb.bot)
 	if bot != "" {
@@ -74,7 +103,7 @@ func (cb jobCallbackFlags) toPayload() (map[string]any, error) {
 	subject := strings.TrimSpace(cb.subject)
 
 	if to == "" {
-		if chat != "" || cb.item > 0 || msgType != "" || subject != "" {
+		if chat != "" || visited["callback-item"] || cb.item > 0 || msgType != "" || subject != "" {
 			return nil, errors.New("callback options require --callback-bot or --callback-to")
 		}
 		return nil, nil
@@ -83,7 +112,7 @@ func (cb jobCallbackFlags) toPayload() (map[string]any, error) {
 	if chat != "" {
 		out["chat"] = chat
 	}
-	if cb.item > 0 {
+	if visited["callback-item"] || cb.item > 0 {
 		out["item"] = cb.item
 	}
 	if msgType != "" {
@@ -114,8 +143,18 @@ func resolveJobAPIKey(explicitKeyFile string) (string, error) {
 	}
 
 	if keyPath != "" {
-		data, err := os.ReadFile(keyPath)
-		if err == nil {
+		info, statErr := os.Stat(keyPath)
+		if statErr == nil {
+			if !info.Mode().IsRegular() {
+				return "", fmt.Errorf("API key file %q must be a regular file", keyPath)
+			}
+			if perm := info.Mode().Perm(); perm&0o077 != 0 {
+				return "", fmt.Errorf("API key file %q has insecure permissions %04o; restrict permissions to 0600 (chmod 600)", keyPath, perm)
+			}
+			data, err := os.ReadFile(keyPath)
+			if err != nil {
+				return "", fmt.Errorf("read API key file %q: %w", keyPath, err)
+			}
 			key := strings.TrimSpace(string(data))
 			if key == "" {
 				return "", fmt.Errorf("API key file %q is empty", keyPath)
@@ -127,14 +166,14 @@ func resolveJobAPIKey(explicitKeyFile string) (string, error) {
 			return key, nil
 		}
 		if explicit {
-			return "", fmt.Errorf("read API key file %q: %w", keyPath, err)
+			return "", fmt.Errorf("read API key file %q: %w", keyPath, statErr)
 		}
 	}
 
 	if envKey := strings.TrimSpace(os.Getenv("GEMINI_WORKER_GATEWAY_API_KEY")); envKey != "" {
 		return envKey, nil
 	}
-	return "", fmt.Errorf("missing gateway API key: create %s, pass --key-file, or set GEMINI_WORKER_GATEWAY_KEY_FILE", filepath.Join("~", defaultJobKeyRelPath))
+	return "", fmt.Errorf("missing gateway API key: create %s (chmod 600), pass --key-file, or set GEMINI_WORKER_GATEWAY_KEY_FILE", filepath.Join("~", defaultJobKeyRelPath))
 }
 
 func expandUserHome(p string) string {
@@ -218,7 +257,6 @@ func runJobCLIWithWriters(args []string, stdout, stderr io.Writer) int {
 
 func runJobSubmit(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("job submit", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 
 	var (
 		common     jobCommonFlags
@@ -245,11 +283,16 @@ func runJobSubmit(args []string, stdout, stderr io.Writer) int {
 	fs.IntVar(&timeoutSec, "timeout", 0, "Optional job timeout in seconds (30..3600)")
 	fs.BoolVar(&dryRun, "dry-run", false, "Zero-side-effect preflight check")
 
-	if err := fs.Parse(args); err != nil {
-		return 2
+	visited, code, ok := parseJobFlags(fs, args, &common, stdout, stderr)
+	if !ok {
+		return code
 	}
 	if fs.NArg() > 0 {
 		writeCLIErrorJSON(stderr, fmt.Sprintf("unexpected positional arguments: %v", fs.Args()))
+		return 2
+	}
+	if visited["timeout"] && (timeoutSec < 30 || timeoutSec > 3600) {
+		writeCLIErrorJSON(stderr, "--timeout must be an integer between 30 and 3600")
 		return 2
 	}
 
@@ -263,7 +306,7 @@ func runJobSubmit(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	cbPayload, err := cbFlags.toPayload()
+	cbPayload, err := cbFlags.toPayload(visited)
 	if err != nil {
 		writeCLIErrorJSON(stderr, err.Error())
 		return 2
@@ -294,7 +337,7 @@ func runJobSubmit(args []string, stdout, stderr io.Writer) int {
 	if strings.TrimSpace(requestID) != "" {
 		payload["request_id"] = strings.TrimSpace(requestID)
 	}
-	if timeoutSec > 0 {
+	if visited["timeout"] {
 		payload["timeout"] = timeoutSec
 	}
 	if dryRun {
@@ -310,7 +353,6 @@ func runJobSubmit(args []string, stdout, stderr io.Writer) int {
 func runJobStatus(args []string, stdout, stderr io.Writer) int {
 	posID, flagArgs := extractLeadingPositional(args)
 	fs := flag.NewFlagSet("job status", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 
 	var (
 		common      jobCommonFlags
@@ -322,7 +364,12 @@ func runJobStatus(args []string, stdout, stderr io.Writer) int {
 	fs.IntVar(&waitSeconds, "wait", 0, "Bounded long-poll seconds (0..45)")
 	fs.IntVar(&waitSeconds, "wait-seconds", 0, "Alias for --wait")
 
-	if err := fs.Parse(flagArgs); err != nil {
+	visited, code, ok := parseJobFlags(fs, flagArgs, &common, stdout, stderr)
+	if !ok {
+		return code
+	}
+	if (visited["wait"] || visited["wait-seconds"]) && (waitSeconds < 0 || waitSeconds > 45) {
+		writeCLIErrorJSON(stderr, "--wait must be an integer between 0 and 45")
 		return 2
 	}
 	if jobID == "" && fs.NArg() == 1 {
@@ -346,7 +393,6 @@ func runJobStatus(args []string, stdout, stderr io.Writer) int {
 
 func runJobList(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("job list", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 
 	var (
 		common jobCommonFlags
@@ -359,18 +405,21 @@ func runJobList(args []string, stdout, stderr io.Writer) int {
 	fs.IntVar(&limit, "limit", 20, "Max jobs to return (1..100)")
 	fs.BoolVar(&all, "all", false, "List jobs across all keys (requires loopback + jobs:admin scope)")
 
-	if err := fs.Parse(args); err != nil {
-		return 2
+	visited, code, ok := parseJobFlags(fs, args, &common, stdout, stderr)
+	if !ok {
+		return code
 	}
 	if fs.NArg() > 0 {
 		writeCLIErrorJSON(stderr, fmt.Sprintf("unexpected positional arguments: %v", fs.Args()))
 		return 2
 	}
+	if visited["limit"] && (limit < 1 || limit > 100) {
+		writeCLIErrorJSON(stderr, "--limit must be an integer between 1 and 100")
+		return 2
+	}
 
 	q := url.Values{}
-	if limit > 0 {
-		q.Set("limit", strconv.Itoa(limit))
-	}
+	q.Set("limit", strconv.Itoa(limit))
 	if strings.TrimSpace(state) != "" {
 		q.Set("state", strings.TrimSpace(state))
 	}
@@ -387,7 +436,6 @@ func runJobList(args []string, stdout, stderr io.Writer) int {
 func runJobFollowup(args []string, stdout, stderr io.Writer) int {
 	posID, flagArgs := extractLeadingPositional(args)
 	fs := flag.NewFlagSet("job followup", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 
 	var (
 		common     jobCommonFlags
@@ -408,7 +456,12 @@ func runJobFollowup(args []string, stdout, stderr io.Writer) int {
 	fs.IntVar(&timeoutSec, "timeout", 0, "Optional job timeout in seconds (30..3600)")
 	fs.BoolVar(&dryRun, "dry-run", false, "Zero-side-effect preflight check")
 
-	if err := fs.Parse(flagArgs); err != nil {
+	visited, code, ok := parseJobFlags(fs, flagArgs, &common, stdout, stderr)
+	if !ok {
+		return code
+	}
+	if visited["timeout"] && (timeoutSec < 30 || timeoutSec > 3600) {
+		writeCLIErrorJSON(stderr, "--timeout must be an integer between 30 and 3600")
 		return 2
 	}
 	if jobID == "" && fs.NArg() == 1 {
@@ -432,7 +485,7 @@ func runJobFollowup(args []string, stdout, stderr io.Writer) int {
 		writeCLIErrorJSON(stderr, "--prompt or --prompt-file is required")
 		return 2
 	}
-	cbPayload, err := cbFlags.toPayload()
+	cbPayload, err := cbFlags.toPayload(visited)
 	if err != nil {
 		writeCLIErrorJSON(stderr, err.Error())
 		return 2
@@ -442,7 +495,7 @@ func runJobFollowup(args []string, stdout, stderr io.Writer) int {
 	if strings.TrimSpace(requestID) != "" {
 		payload["request_id"] = strings.TrimSpace(requestID)
 	}
-	if timeoutSec > 0 {
+	if visited["timeout"] {
 		payload["timeout"] = timeoutSec
 	}
 	if dryRun {
@@ -458,7 +511,6 @@ func runJobFollowup(args []string, stdout, stderr io.Writer) int {
 func runJobCancel(args []string, stdout, stderr io.Writer) int {
 	posID, flagArgs := extractLeadingPositional(args)
 	fs := flag.NewFlagSet("job cancel", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 
 	var (
 		common jobCommonFlags
@@ -469,8 +521,9 @@ func runJobCancel(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&jobID, "job-id", posID, "Job ID to cancel")
 	fs.BoolVar(&force, "force", false, "Force-cancel an in-flight job immediately (loopback + jobs scope)")
 
-	if err := fs.Parse(flagArgs); err != nil {
-		return 2
+	_, code, ok := parseJobFlags(fs, flagArgs, &common, stdout, stderr)
+	if !ok {
+		return code
 	}
 	if jobID == "" && fs.NArg() == 1 {
 		jobID = fs.Arg(0)
@@ -494,7 +547,6 @@ func runJobCancel(args []string, stdout, stderr io.Writer) int {
 func runJobAnswer(args []string, stdout, stderr io.Writer) int {
 	posID, flagArgs := extractLeadingPositional(args)
 	fs := flag.NewFlagSet("job answer", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 
 	var (
 		common         jobCommonFlags
@@ -514,7 +566,16 @@ func runJobAnswer(args []string, stdout, stderr io.Writer) int {
 	fs.IntVar(&waitSeconds, "wait", 18, "Seconds to wait for answer delivery (1..45)")
 	fs.IntVar(&waitSeconds, "wait-seconds", 18, "Alias for --wait")
 
-	if err := fs.Parse(flagArgs); err != nil {
+	visited, code, ok := parseJobFlags(fs, flagArgs, &common, stdout, stderr)
+	if !ok {
+		return code
+	}
+	if visited["choice"] && (choice < 1 || choice > 20) {
+		writeCLIErrorJSON(stderr, "--choice must be an integer between 1 and 20")
+		return 2
+	}
+	if (visited["wait"] || visited["wait-seconds"]) && (waitSeconds < 1 || waitSeconds > 45) {
+		writeCLIErrorJSON(stderr, "--wait must be an integer between 1 and 45")
 		return 2
 	}
 	if jobID == "" && fs.NArg() == 1 {
@@ -530,7 +591,7 @@ func runJobAnswer(args []string, stdout, stderr io.Writer) int {
 	}
 
 	payload := map[string]any{}
-	if choice > 0 {
+	if visited["choice"] {
 		payload["choice"] = choice
 	}
 	if strings.TrimSpace(text) != "" {
@@ -542,16 +603,13 @@ func runJobAnswer(args []string, stdout, stderr io.Writer) int {
 	if strings.TrimSpace(expectedSHA256) != "" {
 		payload["expected_question_sha256"] = strings.TrimSpace(expectedSHA256)
 	}
-	if waitSeconds > 0 {
-		payload["wait_seconds"] = waitSeconds
-	}
+	payload["wait_seconds"] = waitSeconds
 	return doJobHTTP(common, http.MethodPost, "/v1/jobs/"+url.PathEscape(jobID)+"/answer", payload, stdout, stderr)
 }
 
 func runJobRecover(args []string, stdout, stderr io.Writer) int {
 	posID, flagArgs := extractLeadingPositional(args)
 	fs := flag.NewFlagSet("job recover", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 
 	var (
 		common      jobCommonFlags
@@ -565,7 +623,12 @@ func runJobRecover(args []string, stdout, stderr io.Writer) int {
 	fs.IntVar(&waitSeconds, "wait", 25, "Seconds to wait for read-only recovery (0..45)")
 	fs.IntVar(&waitSeconds, "wait-seconds", 25, "Alias for --wait")
 
-	if err := fs.Parse(flagArgs); err != nil {
+	visited, code, ok := parseJobFlags(fs, flagArgs, &common, stdout, stderr)
+	if !ok {
+		return code
+	}
+	if (visited["wait"] || visited["wait-seconds"]) && (waitSeconds < 0 || waitSeconds > 45) {
+		writeCLIErrorJSON(stderr, "--wait must be an integer between 0 and 45")
 		return 2
 	}
 	if jobID == "" && fs.NArg() == 1 {
@@ -625,7 +688,12 @@ func doJobHTTP(common jobCommonFlags, method, relPath string, payload map[string
 	if timeout <= 0 {
 		timeout = 75 * time.Second
 	}
-	client := &http.Client{Timeout: timeout}
+	client := &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return errors.New("HTTP redirects are disabled to prevent Authorization header leakage")
+		},
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		writeCLIErrorJSON(stderr, "gateway HTTP request failed: "+err.Error())

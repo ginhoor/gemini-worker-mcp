@@ -177,9 +177,29 @@ func isSubpath(child, parent string) bool {
 	return strings.HasPrefix(child, prefix)
 }
 
+func expandHomeDir(p, homeDir string) string {
+	if p == "~" {
+		if homeDir != "" {
+			return homeDir
+		}
+		return p
+	}
+	if strings.HasPrefix(p, "~/") {
+		if homeDir != "" {
+			return filepath.Join(homeDir, p[2:])
+		}
+	}
+	return p
+}
+
 // resolveLocalTaskProject validates a local absolute directory for mode='task' and computes
 // (folder, project) compatible with Swift GeminiWorker.app's fixed_home / task.folder invariants.
 func resolveLocalTaskProject(rawProject, configPath string) (folder string, project string, apiErr *apiError) {
+	home, _ := os.UserHomeDir()
+	return resolveLocalTaskProjectWithHome(rawProject, configPath, home)
+}
+
+func resolveLocalTaskProjectWithHome(rawProject, configPath, rawHome string) (folder string, project string, apiErr *apiError) {
 	trimmed := strings.TrimSpace(rawProject)
 	if trimmed == "" {
 		return "", "", errBadRequest("invalid_parameter", "project", "Parameter 'project' is required when mode='task'.")
@@ -212,18 +232,20 @@ func resolveLocalTaskProject(rawProject, configPath string) (folder string, proj
 	}
 
 	homeResolved := ""
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		if rHome, err := filepath.EvalSymlinks(home); err == nil && rHome != "" && rHome != "/" {
+	if trimmedHome := strings.TrimSpace(rawHome); trimmedHome != "" {
+		if rHome, err := filepath.EvalSymlinks(trimmedHome); err == nil && rHome != "" && rHome != "/" {
 			homeResolved = filepath.Clean(rHome)
-		} else if home != "/" {
-			homeResolved = filepath.Clean(home)
+		} else if trimmedHome != "/" {
+			homeResolved = filepath.Clean(trimmedHome)
 		}
 	}
 
 	cfg := queue.ReadJSONFileMap(configPath)
 	var taskCfg map[string]any
+	var aliases map[string]any
 	if cfg != nil {
 		taskCfg, _ = cfg["task"].(map[string]any)
+		aliases, _ = cfg["folders"].(map[string]any)
 	}
 
 	if taskCfg != nil {
@@ -237,11 +259,27 @@ func resolveLocalTaskProject(rawProject, configPath string) (folder string, proj
 			return homeResolved, resolved, nil
 		}
 		if rawRoot, ok := taskCfg["folder"].(string); ok && strings.TrimSpace(rawRoot) != "" {
-			rootClean := strings.TrimSpace(rawRoot)
-			if rRoot, err := filepath.EvalSymlinks(rootClean); err == nil && rRoot != "" {
+			rootSpec := strings.TrimSpace(rawRoot)
+			// Mirror Swift WorkerClient.resolveDirectory: look up settings.json `folders` alias first, then expand `~`.
+			if aliases != nil {
+				if aliasTarget, ok := aliases[rootSpec].(string); ok && strings.TrimSpace(aliasTarget) != "" {
+					rootSpec = strings.TrimSpace(aliasTarget)
+				}
+			}
+			rootExpanded := expandHomeDir(rootSpec, homeResolved)
+			if !strings.HasPrefix(rootExpanded, "/") {
+				return "", "", errBadRequest("invalid_parameter", "project", "Configured Gemini Task folder must resolve to an existing absolute directory.")
+			}
+			rootInfo, statErr := os.Stat(rootExpanded)
+			if statErr != nil || !rootInfo.IsDir() {
+				return "", "", errBadRequest("invalid_parameter", "project", "Configured Gemini Task folder does not exist or is not a directory.")
+			}
+			rootClean := filepath.Clean(rootExpanded)
+			if rRoot, err := filepath.EvalSymlinks(rootExpanded); err == nil && strings.TrimSpace(rRoot) != "" {
 				rootClean = filepath.Clean(rRoot)
-			} else {
-				rootClean = filepath.Clean(rootClean)
+			}
+			if rootClean == "/" {
+				return "", "", errBadRequest("invalid_parameter", "project", "Configured Gemini Task folder cannot be the filesystem root '/'.")
 			}
 			if !isSubpath(resolved, rootClean) {
 				return "", "", errBadRequest("invalid_parameter", "project", "Project directory is outside the configured Gemini Task folder.")

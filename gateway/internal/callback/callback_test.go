@@ -18,6 +18,7 @@ func TestParseAndValidateSpecWhitelist(t *testing.T) {
 	validCases := []map[string]any{
 		{"to": "bot:demo"},
 		{"to": "bot:demo", "chat": "new", "type": "handoff", "subject": "Audit PR #1"},
+		{"to": "bot:demo", "chat": "11111111-2222-3333-4444-555555555555", "type": "handoff"},
 		{"to": "bot:reviewer_01", "item": 42, "type": "question"},
 		{"to": "dispatch:ctx_abc123", "type": "status"},
 		{"to": "orca_session_id:11111111-2222-3333-4444-555555555555", "from": FixedFromHandle},
@@ -56,6 +57,10 @@ func TestParseAndValidateSpecWhitelist(t *testing.T) {
 		{"flag_injection_to", map[string]any{"to": "--evil"}},
 		{"unsupported_prefix_to", map[string]any{"to": "run:123"}},
 		{"bad_chat_traversal", map[string]any{"to": "bot:demo", "chat": "../etc"}},
+		{"chat_flag_dash", map[string]any{"to": "bot:demo", "chat": "-"}},
+		{"chat_flag_short", map[string]any{"to": "bot:demo", "chat": "-f"}},
+		{"chat_flag_hex_smuggle", map[string]any{"to": "bot:demo", "chat": "--face"}},
+		{"chat_short_hex_not_uuid", map[string]any{"to": "bot:demo", "chat": "deadbeef"}},
 		{"chat_on_dispatch", map[string]any{"to": "dispatch:abc", "chat": "new"}},
 		{"item_on_session", map[string]any{"to": "orca_session_id:11111111-2222-3333-4444-555555555555", "item": 1}},
 		{"chat_and_item_both", map[string]any{"to": "bot:demo", "chat": "new", "item": 1}},
@@ -166,12 +171,13 @@ func TestSidecarStorePermissionsAndStartupRecovery(t *testing.T) {
 	if err := st.Register(ctx, "job_rec_01", "key-jobs", spec, now); err != nil {
 		t.Fatalf("Register: %v", err)
 	}
-	if _, err := st.BeginAttempt(ctx, "job_rec_01", "terminal:done", "", now); err != nil {
-		t.Fatalf("BeginAttempt: %v", err)
+	attempts1, retryID1, err := st.BeginAttempt(ctx, "job_rec_01", "terminal:done", "", now)
+	if err != nil || attempts1 != 1 || retryID1 == "" {
+		t.Fatalf("BeginAttempt #1: attempts=%d retryID=%q err=%v", attempts1, retryID1, err)
 	}
 	rec, err := st.Get(ctx, "job_rec_01")
-	if err != nil || rec == nil || rec.Status != "delivering" {
-		t.Fatalf("expected delivering status, got %+v err=%v", rec, err)
+	if err != nil || rec == nil || rec.Status != "delivering" || rec.RetryRequestID != retryID1 {
+		t.Fatalf("expected delivering status with retry_request_id, got %+v err=%v", rec, err)
 	}
 
 	n, err := st.ResetDeliveringOnStartup(ctx, now.Add(time.Second))
@@ -179,7 +185,151 @@ func TestSidecarStorePermissionsAndStartupRecovery(t *testing.T) {
 		t.Fatalf("expected 1 recovered delivering row, got n=%d err=%v", n, err)
 	}
 	rec2, _ := st.Get(ctx, "job_rec_01")
-	if rec2 == nil || rec2.Status != "pending" {
-		t.Fatalf("expected pending after startup reset, got %+v", rec2)
+	if rec2 == nil || rec2.Status != "pending" || rec2.RetryRequestID != retryID1 {
+		t.Fatalf("expected pending with preserved retry_request_id after startup reset, got %+v", rec2)
+	}
+
+	// Same (job_id, event_key) on retry/recovery reuses exact same retry_request_id UUID!
+	attempts2, retryID2, err := st.BeginAttempt(ctx, "job_rec_01", "terminal:done", "", now.Add(2*time.Second))
+	if err != nil || attempts2 != 2 || retryID2 != retryID1 {
+		t.Fatalf("expected same retry_request_id across retry: got (%d,%q) want (2,%q) err=%v", attempts2, retryID2, retryID1, err)
+	}
+
+	// New event_key mints a fresh distinct retry_request_id UUID!
+	attempts3, retryID3, err := st.BeginAttempt(ctx, "job_rec_01", "terminal:error", "", now.Add(3*time.Second))
+	if err != nil || attempts3 != 1 || retryID3 == "" || retryID3 == retryID1 {
+		t.Fatalf("expected fresh retry_request_id on event change: got (%d,%q) prev=%q err=%v", attempts3, retryID3, retryID1, err)
+	}
+}
+
+func TestDeliverViaOrcaStripsInheritedOrcaEnvVars(t *testing.T) {
+	// Not parallel because t.Setenv mutates process env.
+	for envKey := range inheritedOrcaSessionEnvVars {
+		t.Setenv(envKey, "should-not-leak-"+envKey)
+	}
+	t.Setenv("GEMINI_TEST_KEEP_ENV", "keep-me-42")
+
+	dataDir := t.TempDir()
+	envDump := filepath.Join(t.TempDir(), "child.env")
+	mockBin := filepath.Join(t.TempDir(), "mock-orca-env")
+	script := "#!/bin/sh\nenv > " + envDump + "\nexit 0\n"
+	if err := os.WriteFile(mockBin, []byte(script), 0o700); err != nil {
+		t.Fatalf("write mock orca: %v", err)
+	}
+
+	d := NewDispatcher(DispatcherConfig{
+		DataDir:     dataDir,
+		OrcaBinPath: mockBin,
+	})
+	spec := Spec{To: "bot:demo", Type: "handoff", From: FixedFromHandle}
+	ev := EventContext{
+		EventName:  "done",
+		EventKey:   "terminal:done",
+		IsTerminal: true,
+		Job:        &queue.JobRow{ID: "job_env_01", State: "done", Request: `{"mode":"chat","model":"neon"}`},
+		AnswerText: "ok",
+	}
+	if err := d.deliverViaOrca(context.Background(), spec, ev, "11111111-2222-4333-8444-555555555555"); err != nil {
+		t.Fatalf("deliverViaOrca failed: %v", err)
+	}
+
+	rawEnv, err := os.ReadFile(envDump)
+	if err != nil {
+		t.Fatalf("read child env dump: %v", err)
+	}
+	envText := string(rawEnv)
+	for envKey := range inheritedOrcaSessionEnvVars {
+		if strings.Contains(envText, envKey+"=") {
+			t.Fatalf("inherited Orca env var %s leaked to child orca process!", envKey)
+		}
+	}
+	if !strings.Contains(envText, "GEMINI_TEST_KEEP_ENV=keep-me-42") {
+		t.Fatalf("expected non-Orca env var preserved in child process")
+	}
+}
+
+func TestPruneSettledCallbacksAndResultFiles(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	qStore, err := queue.Open(dir)
+	if err != nil {
+		t.Fatalf("queue.Open: %v", err)
+	}
+	defer qStore.Close()
+	cbStore, err := Open(dir)
+	if err != nil {
+		t.Fatalf("callback.Open: %v", err)
+	}
+	defer cbStore.Close()
+
+	baseNow := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	ctx := context.Background()
+	spec := Spec{To: "bot:demo", Type: "handoff", From: FixedFromHandle}
+
+	// Create 4 settled callbacks at different timestamps + 1 active callback + 1 old orphan file.
+	for i, jid := range []string{"settled_old", "settled_cap_drop", "settled_keep_1", "settled_keep_2"} {
+		ts := baseNow.Add(-time.Duration(4-i) * time.Hour)
+		if i == 0 {
+			ts = baseNow.Add(-40 * 24 * time.Hour) // older than 30d retention
+		}
+		if err := cbStore.Register(ctx, jid, "k1", spec, ts); err != nil {
+			t.Fatalf("Register %s: %v", jid, err)
+		}
+		resPath, err := PersistResultFile(dir, jid, "result "+jid)
+		if err != nil {
+			t.Fatalf("PersistResultFile %s: %v", jid, err)
+		}
+		if err := cbStore.MarkDelivered(ctx, jid, "terminal:done", resPath, true, ts); err != nil {
+			t.Fatalf("MarkDelivered %s: %v", jid, err)
+		}
+	}
+	if err := cbStore.Register(ctx, "active_keep", "k1", spec, baseNow.Add(-50*24*time.Hour)); err != nil {
+		t.Fatalf("Register active_keep: %v", err)
+	}
+	activeRes, _ := PersistResultFile(dir, "active_keep", "active")
+	orphanPath, _ := PersistResultFile(dir, "orphan_expired", "old orphan")
+	oldMTime := baseNow.Add(-45 * 24 * time.Hour)
+	_ = os.Chtimes(orphanPath, oldMTime, oldMTime)
+
+	d := NewDispatcher(DispatcherConfig{
+		DataDir:        dir,
+		QueueStore:     qStore,
+		CallbackStore:  cbStore,
+		RetentionAge:   30 * 24 * time.Hour,
+		MaxSettledRows: 2,
+	})
+	d.SetClock(func() time.Time { return baseNow })
+
+	prunedRows, prunedFiles, err := d.PruneNow(ctx)
+	if err != nil {
+		t.Fatalf("PruneNow: %v", err)
+	}
+	if prunedRows != 2 {
+		t.Fatalf("expected 2 pruned settled rows (expired + over-cap), got %d", prunedRows)
+	}
+	if prunedFiles != 3 {
+		t.Fatalf("expected 3 pruned result files (2 settled + 1 expired orphan), got %d", prunedFiles)
+	}
+
+	// Verify kept vs removed rows and files.
+	for _, gone := range []string{"settled_old", "settled_cap_drop"} {
+		if r, _ := cbStore.Get(ctx, gone); r != nil {
+			t.Fatalf("expected %s pruned from sqlite", gone)
+		}
+		if ExistingResultFilePath(dir, gone) != "" {
+			t.Fatalf("expected %s result file removed", gone)
+		}
+	}
+	if ExistingResultFilePath(dir, "orphan_expired") != "" {
+		t.Fatal("expected orphan_expired file pruned")
+	}
+	for _, kept := range []string{"settled_keep_1", "settled_keep_2", "active_keep"} {
+		if r, _ := cbStore.Get(ctx, kept); r == nil {
+			t.Fatalf("expected %s preserved in sqlite", kept)
+		}
+	}
+	if _, err := os.Stat(activeRes); err != nil {
+		t.Fatalf("expected active callback result file preserved: %v", err)
 	}
 }

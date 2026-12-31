@@ -154,6 +154,17 @@ func (s *Server) respondJobDryRun(
 		}
 	}
 
+	// Exclude Google Flow parallel jobs from Gemini App concurrency capacity (aligning with App/Queue.swift).
+	geminiInflight := 0
+	flowInflight := 0
+	for i := range inflight {
+		if inflight[i].Conversation != nil && strings.HasPrefix(*inflight[i].Conversation, "google-flow:") {
+			flowInflight++
+		} else {
+			geminiInflight++
+		}
+	}
+
 	externalRunning := 0
 	cooldownS := 0
 	if snap != nil {
@@ -197,9 +208,9 @@ func (s *Server) respondJobDryRun(
 	case cooldownS > 0:
 		wouldWaitReason = "capacity_limit"
 		wouldWaitHint = fmt.Sprintf("Gemini concurrent task limit cooldown active (~%ds remaining).", cooldownS)
-	case len(inflight)+externalRunning >= maxRunning:
+	case geminiInflight+externalRunning >= maxRunning:
 		wouldWaitReason = "capacity_limit"
-		wouldWaitHint = fmt.Sprintf("Active tasks (%d) reached max_running (%d); job will wait for an open slot.", len(inflight)+externalRunning, maxRunning)
+		wouldWaitHint = fmt.Sprintf("Active Gemini tasks (%d) reached max_running (%d); job will wait for an open slot.", geminiInflight+externalRunning, maxRunning)
 	case key.MaxConcurrentJobs > 0 && myActive >= key.MaxConcurrentJobs:
 		wouldWaitReason = "per_key_concurrency_limit"
 		wouldWaitHint = fmt.Sprintf("Caller API key active jobs (%d) reached max_concurrent_jobs (%d).", myActive, key.MaxConcurrentJobs)
@@ -241,6 +252,8 @@ func (s *Server) respondJobDryRun(
 		"paused":                paused || workerState == "paused",
 		"worker_state":          workerState,
 		"running":               len(inflight),
+		"gemini_running":        geminiInflight,
+		"flow_running":          flowInflight,
 		"queued":                len(queued),
 		"active_total":          len(inflight),
 		"queued_total":          len(queued),
@@ -443,7 +456,8 @@ func (s *Server) handleFollowupJob(w http.ResponseWriter, r *http.Request, paren
 		"gateway_kind":           "ask",
 	}
 
-	enqueued, apiErr := s.enqueueFollowupJob(r.Context(), key, dedup, payloadHash, parentJobID, reqPayload, isAdmin)
+	// Only permit task parent follow-ups here because direct-loopback + jobs scope was enforced above when parentMode == "task".
+	enqueued, apiErr := s.enqueueFollowupJob(r.Context(), key, dedup, payloadHash, parentJobID, reqPayload, isAdmin, parentMode == "task")
 	if apiErr != nil {
 		s.writeAPIError(w, apiErr)
 		return
@@ -488,6 +502,7 @@ func (s *Server) enqueueFollowupJob(
 	parentJobID string,
 	reqPayload map[string]any,
 	allowCrossOwnerParent bool,
+	allowTaskParent bool,
 ) (queue.EnqueueResult, *apiError) {
 	if scopedDedup != "" {
 		existing, lookupErr := s.queueStore.LookupIdempotent(ctx, scopedDedup, key.KeyID, payloadHash)
@@ -506,6 +521,7 @@ func (s *Server) enqueueFollowupJob(
 	enqueued, err := s.queueStore.EnqueueJob(ctx, queue.EnqueueParams{
 		OwnerKeyID:            key.KeyID,
 		AllowCrossOwnerParent: allowCrossOwnerParent,
+		AllowTaskParent:       allowTaskParent,
 		ScopedDedup:           scopedDedup,
 		PayloadSHA256:         payloadHash,
 		ParentJobID:           parentJobID,
@@ -682,7 +698,7 @@ func (s *Server) handleAnswerJob(w http.ResponseWriter, r *http.Request, jobID s
 				safeErr := s.sanitize(strings.TrimSpace(errText))
 				lower := strings.ToLower(safeErr)
 				s.audit.Log("job_answer_err ip=%s key=%s job=%s err=%s", clientIP, key.KeyID, jobID, safeErr)
-				if strings.Contains(lower, "mismatch") || strings.Contains(lower, "stale") || strings.Contains(lower, "not_running") || strings.Contains(lower, "no_question") {
+				if strings.Contains(lower, "mismatch") || strings.Contains(lower, "stale") || strings.Contains(lower, "not_running") || strings.Contains(lower, "no_question") || strings.Contains(lower, "no_pending_question_card") {
 					s.writeAPIError(w, errConflict("answer_question_rejected", "", safeErr))
 					return
 				}

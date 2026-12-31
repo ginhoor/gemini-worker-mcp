@@ -154,16 +154,14 @@ var proxyForwardingHeaders = []string{
 }
 
 // HasProxyForwardingHeaders reports whether any reverse-proxy or Tailscale Serve forwarding header
-// is present with a non-empty value on the request.
+// key is present on the request (even with an empty value, failing closed against proxy header stripping).
 func HasProxyForwardingHeaders(h http.Header) bool {
 	if h == nil {
 		return false
 	}
 	for _, name := range proxyForwardingHeaders {
-		for _, val := range h.Values(name) {
-			if strings.TrimSpace(val) != "" {
-				return true
-			}
+		if _, exists := h[http.CanonicalHeaderKey(name)]; exists {
+			return true
 		}
 	}
 	return false

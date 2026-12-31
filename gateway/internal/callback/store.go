@@ -2,6 +2,7 @@ package callback
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -13,7 +14,12 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const SidecarDBFileName = "gateway-callbacks.sqlite"
+const (
+	SidecarDBFileName     = "gateway-callbacks.sqlite"
+	DefaultRetentionAge   = 30 * 24 * time.Hour
+	DefaultMaxSettledRows = 1000
+	DefaultPruneInterval  = 1 * time.Hour
+)
 
 // Record mirrors one persisted row in <data-dir>/gateway-callbacks.sqlite.
 type Record struct {
@@ -27,6 +33,7 @@ type Record struct {
 	ResultPath        string
 	NotifiedEvent     string
 	LastPauseEvent    string
+	RetryRequestID    string
 	TerminalDelivered bool
 	CreatedAt         float64
 	UpdatedAt         float64
@@ -98,6 +105,7 @@ func Open(dataDir string) (*Store, error) {
 			result_path         TEXT NOT NULL DEFAULT '',
 			notified_event      TEXT NOT NULL DEFAULT '',
 			last_pause_event    TEXT NOT NULL DEFAULT '',
+			retry_request_id    TEXT NOT NULL DEFAULT '',
 			terminal_delivered  INTEGER NOT NULL DEFAULT 0,
 			created_at          REAL NOT NULL,
 			updated_at          REAL NOT NULL
@@ -107,6 +115,10 @@ func Open(dataDir string) (*Store, error) {
 	`); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("init callback schema: %w", err)
+	}
+	if err := ensureCallbackColumn(ctx, db, "retry_request_id", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate callback schema: %w", err)
 	}
 
 	// Tighten file permissions on main DB and WAL/SHM sidecars if present.
@@ -151,8 +163,8 @@ func (s *Store) Register(ctx context.Context, jobID, ownerKeyID string, spec Spe
 		`INSERT OR IGNORE INTO job_callbacks(
 			job_id, owner_key_id, target_to, target_chat, target_item, msg_type, subject,
 			status, attempts, next_retry_at, last_error, result_path, notified_event, last_pause_event,
-			terminal_delivered, created_at, updated_at
-		) VALUES(?,?,?,?,?,?,?,'pending',0,0,'','','','',0,?,?)`,
+			retry_request_id, terminal_delivered, created_at, updated_at
+		) VALUES(?,?,?,?,?,?,?,'pending',0,0,'','','','','',0,?,?)`,
 		jobID, ownerKeyID, spec.To, spec.Chat, spec.Item, spec.Type, spec.Subject, ts, ts,
 	)
 	return err
@@ -160,7 +172,7 @@ func (s *Store) Register(ctx context.Context, jobID, ownerKeyID string, spec Spe
 
 const selectCols = `job_id, owner_key_id, target_to, target_chat, target_item, msg_type, subject,
 	status, attempts, next_retry_at, last_error, result_path, notified_event, last_pause_event,
-	terminal_delivered, created_at, updated_at`
+	retry_request_id, terminal_delivered, created_at, updated_at`
 
 type scanner interface {
 	Scan(dest ...any) error
@@ -184,6 +196,7 @@ func scanRecord(sc scanner) (Record, error) {
 		&r.ResultPath,
 		&r.NotifiedEvent,
 		&r.LastPauseEvent,
+		&r.RetryRequestID,
 		&term,
 		&r.CreatedAt,
 		&r.UpdatedAt,
@@ -251,12 +264,14 @@ func (s *Store) ListActive(ctx context.Context) ([]Record, error) {
 	return out, rows.Err()
 }
 
-// BeginAttempt transitions a callback row to 'delivering' for eventKey, resetting attempts if eventKey changed.
-func (s *Store) BeginAttempt(ctx context.Context, jobID, eventKey, resultPath string, now time.Time) (int, error) {
+// BeginAttempt transitions a callback row to 'delivering' for eventKey, resetting attempts and
+// minting a fresh retry_request_id UUID when eventKey changes while preserving the same retry_request_id
+// across retries and crash recoveries for the same (job_id, event_key) pair.
+func (s *Store) BeginAttempt(ctx context.Context, jobID, eventKey, resultPath string, now time.Time) (int, string, error) {
 	ts := float64(now.UnixNano()) / 1e9
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	committed := false
 	defer func() {
@@ -267,33 +282,42 @@ func (s *Store) BeginAttempt(ctx context.Context, jobID, eventKey, resultPath st
 
 	var prevEvent string
 	var prevAttempts int
+	var prevRetryReqID string
 	if err := tx.QueryRowContext(
 		ctx,
-		"SELECT notified_event, attempts FROM job_callbacks WHERE job_id=?",
+		"SELECT notified_event, attempts, retry_request_id FROM job_callbacks WHERE job_id=?",
 		jobID,
-	).Scan(&prevEvent, &prevAttempts); err != nil {
-		return 0, err
+	).Scan(&prevEvent, &prevAttempts, &prevRetryReqID); err != nil {
+		return 0, "", err
 	}
 	attempts := prevAttempts + 1
+	retryReqID := strings.TrimSpace(prevRetryReqID)
 	if prevEvent != eventKey {
 		attempts = 1
+		retryReqID = ""
+	}
+	if retryReqID == "" {
+		retryReqID, err = newUUIDv4()
+		if err != nil {
+			return 0, "", err
+		}
 	}
 	if _, err := tx.ExecContext(
 		ctx,
 		`UPDATE job_callbacks
-		 SET status='delivering', attempts=?, notified_event=?,
+		 SET status='delivering', attempts=?, notified_event=?, retry_request_id=?,
 		     result_path=CASE WHEN ?!='' THEN ? ELSE result_path END,
 		     next_retry_at=0, updated_at=?
 		 WHERE job_id=?`,
-		attempts, eventKey, resultPath, resultPath, ts, jobID,
+		attempts, eventKey, retryReqID, resultPath, resultPath, ts, jobID,
 	); err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	committed = true
-	return attempts, nil
+	return attempts, retryReqID, nil
 }
 
 // MarkDelivered records successful Orca delivery for eventKey.
@@ -383,9 +407,129 @@ func (s *Store) ClearStalePauseRetry(ctx context.Context, jobID string, now time
 	_, err := s.db.ExecContext(
 		ctx,
 		`UPDATE job_callbacks
-		 SET status='pending', notified_event='', attempts=0, next_retry_at=0, updated_at=?
+		 SET status='pending', notified_event='', retry_request_id='', attempts=0, next_retry_at=0, updated_at=?
 		 WHERE job_id=? AND terminal_delivered=0`,
 		ts, jobID,
 	)
 	return err
+}
+
+// ActiveJobIDSet returns the set of job IDs with unsettled callbacks (terminal_delivered = 0).
+func (s *Store) ActiveJobIDSet(ctx context.Context) (map[string]struct{}, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT job_id FROM job_callbacks WHERE terminal_delivered=0")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]struct{})
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = struct{}{}
+	}
+	return out, rows.Err()
+}
+
+// PruneSettled removes settled callback rows (terminal_delivered = 1) that are older than maxAge
+// or exceed the newest maxKeep settled rows, returning the pruned job IDs.
+func (s *Store) PruneSettled(ctx context.Context, now time.Time, maxAge time.Duration, maxKeep int) ([]string, error) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	var cutoffTS float64
+	if maxAge > 0 {
+		cutoffTS = float64(now.Add(-maxAge).UnixNano()) / 1e9
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	rows, err := tx.QueryContext(
+		ctx,
+		"SELECT job_id, updated_at FROM job_callbacks WHERE terminal_delivered=1 ORDER BY updated_at DESC, created_at DESC",
+	)
+	if err != nil {
+		return nil, err
+	}
+	var toDelete []string
+	idx := 0
+	for rows.Next() {
+		var jid string
+		var updatedAt float64
+		if scanErr := rows.Scan(&jid, &updatedAt); scanErr != nil {
+			_ = rows.Close()
+			return nil, scanErr
+		}
+		overCap := maxKeep >= 0 && idx >= maxKeep
+		expired := maxAge > 0 && updatedAt < cutoffTS
+		if overCap || expired {
+			toDelete = append(toDelete, jid)
+		}
+		idx++
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	for _, jid := range toDelete {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM job_callbacks WHERE job_id=? AND terminal_delivered=1", jid); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	committed = true
+	return toDelete, nil
+}
+
+func ensureCallbackColumn(ctx context.Context, db *sql.DB, colName, colDDL string) error {
+	rows, err := db.QueryContext(ctx, "PRAGMA table_info(job_callbacks)")
+	if err != nil {
+		return err
+	}
+	exists := false
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if scanErr := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); scanErr != nil {
+			_ = rows.Close()
+			return scanErr
+		}
+		if name == colName {
+			exists = true
+		}
+	}
+	_ = rows.Close()
+	if exists {
+		return nil
+	}
+	_, err = db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE job_callbacks ADD COLUMN %s %s", colName, colDDL))
+	return err
+}
+
+func newUUIDv4() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate retry_request_id: %w", err)
+	}
+	b[6] = (b[6] & 0x0f) | 0x40 // version 4
+	b[8] = (b[8] & 0x3f) | 0x80 // variant 10
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
 }

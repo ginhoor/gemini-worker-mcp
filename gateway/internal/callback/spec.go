@@ -33,7 +33,7 @@ var (
 	toBotRx      = regexp.MustCompile(`^bot:[A-Za-z0-9_-]{1,64}$`)
 	toDispatchRx = regexp.MustCompile(`^dispatch:[A-Za-z0-9_-]{1,96}$`)
 	toSessionRx  = regexp.MustCompile(`^orca_session_id:[0-9a-fA-F-]{8,64}$`)
-	chatIDRx     = regexp.MustCompile(`^(new|[0-9a-fA-F-]{1,64})$`)
+	chatIDRx     = regexp.MustCompile(`^(new|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$`)
 	safeJobIDRx  = regexp.MustCompile(`^[A-Za-z0-9_-]{1,96}$`)
 )
 
@@ -142,8 +142,8 @@ func ValidateAndNormalizeSpec(spec *Spec) (string, error) {
 		if !isBot {
 			return "callback.chat", errors.New("callback.chat is only allowed when callback.to targets bot:<name>")
 		}
-		if !chatIDRx.MatchString(spec.Chat) {
-			return "callback.chat", errors.New("callback.chat must be 'new' or a valid chat UUID")
+		if strings.HasPrefix(spec.Chat, "-") || !chatIDRx.MatchString(spec.Chat) {
+			return "callback.chat", errors.New("callback.chat must be 'new' or a valid 36-character UUID")
 		}
 	}
 	if spec.Item < 0 || spec.Item > MaxItemNumber {

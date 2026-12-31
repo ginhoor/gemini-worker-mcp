@@ -843,6 +843,35 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request, key key
 	exposeLocal := s.isDirectLoopback(r, clientIP) && key.HasLocalJobsScope()
 
 	if dryRun {
+		dryConv := ""
+		if parentJobID != "" {
+			parent, pErr := s.queueStore.GetOwnedJob(r.Context(), parentJobID, key.KeyID)
+			if pErr != nil {
+				s.writeAPIError(w, errInternal("Failed to query parent job for dry_run."))
+				return
+			}
+			if parent == nil {
+				s.writeAPIError(w, errNotFound("job_not_found", fmt.Sprintf("Parent job '%s' not found.", parentJobID)))
+				return
+			}
+			parentReq := queue.DecodeRequestMap(parent.Request)
+			if pm, _ := parentReq["mode"].(string); pm == "task" {
+				s.writeAPIError(w, errForbidden("task_parent_forbidden", "Follow-ups on mode='task' jobs are strictly restricted to POST /v1/jobs/{id}/followup over direct loopback with 'jobs' scope."))
+				return
+			}
+			if parent.State != "done" || parent.Conversation == nil || strings.TrimSpace(*parent.Conversation) == "" || strings.HasPrefix(*parent.Conversation, "google-flow:") {
+				s.writeAPIError(w, errConflict("parent_job_not_ready", "parent_job_id", "Parent job must be in 'done' state with an active Gemini chat conversation."))
+				return
+			}
+			if _, branched, bErr := s.queueStore.HasChildJob(r.Context(), parentJobID); bErr != nil {
+				s.writeAPIError(w, errInternal("Failed to check follow-up branch state."))
+				return
+			} else if branched {
+				s.writeAPIError(w, errConflict("conversation_already_branched", "parent_job_id", fmt.Sprintf("Parent job '%s' already has a follow-up turn; continue from the latest job ID.", parentJobID)))
+				return
+			}
+			dryConv = strings.TrimSpace(*parent.Conversation)
+		}
 		s.respondJobDryRun(w, r, key, clientIP, dryRunInput{
 			Mode:          mode,
 			Kind:          kind,
@@ -851,6 +880,7 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request, key key
 			Thinking:      thinkingVal,
 			Project:       taskProject,
 			ParentJobID:   parentJobID,
+			Conversation:  dryConv,
 			ScopedDedup:   dedup,
 			PayloadHash:   payloadHash,
 			HasCallback:   cbSpec != nil,

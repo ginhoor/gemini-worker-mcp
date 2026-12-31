@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -161,5 +163,94 @@ func TestJobCLIEndToEnd(t *testing.T) {
 	code, out, errOut = execJob("cancel", folID, "--force")
 	if code != 0 || !strings.Contains(out, `"state":"canceled"`) {
 		t.Fatalf("job cancel failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+}
+
+func TestJobCLISecurityKeyPermsBoundsRedirectsAndJSONErrors(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	goodKeyFile := filepath.Join(dir, "good.key")
+	if err := os.WriteFile(goodKeyFile, []byte("gw_sk_test_0123456789abcdef012345\n"), 0o600); err != nil {
+		t.Fatalf("write goodKeyFile: %v", err)
+	}
+	badPermKeyFile := filepath.Join(dir, "world-readable.key")
+	if err := os.WriteFile(badPermKeyFile, []byte("gw_sk_test_0123456789abcdef012345\n"), 0o644); err != nil {
+		t.Fatalf("write badPermKeyFile: %v", err)
+	}
+	_ = os.Chmod(badPermKeyFile, 0o644)
+
+	runCLI := func(args ...string) (int, string, string) {
+		var outBuf, errBuf bytes.Buffer
+		code := runJobCLIWithWriters(args, &outBuf, &errBuf)
+		return code, strings.TrimSpace(outBuf.String()), strings.TrimSpace(errBuf.String())
+	}
+	assertValidErrJSON := func(name string, errOut string) {
+		t.Helper()
+		var m map[string]any
+		if err := json.Unmarshal([]byte(errOut), &m); err != nil || m["error"] == nil {
+			t.Fatalf("%s: expected structured JSON error on stderr, got %q (err=%v)", name, errOut, err)
+		}
+	}
+
+	// 1. P1-5: Insecure 0644 key file rejected fail-closed.
+	code, _, errOut := runCLI("list", "--base-url", "http://127.0.0.1:18489", "--key-file", badPermKeyFile)
+	if code != 1 || !strings.Contains(errOut, "insecure permissions") {
+		t.Fatalf("expected 0644 key file rejected with exit 1, got code=%d stderr=%s", code, errOut)
+	}
+	assertValidErrJSON("bad_perm_key", errOut)
+
+	// Directory passed as --key-file rejected.
+	code, _, errOut = runCLI("list", "--base-url", "http://127.0.0.1:18489", "--key-file", dir)
+	if code != 1 || !strings.Contains(errOut, "regular file") {
+		t.Fatalf("expected directory key-file rejected, got code=%d stderr=%s", code, errOut)
+	}
+	assertValidErrJSON("dir_key", errOut)
+
+	// 2. P1-5 & P2-3: Negative/out-of-bounds numeric flags & FlagSet parse errors ALL return exit 2 + JSON error!
+	badFlagCases := []struct {
+		name string
+		args []string
+	}{
+		{"negative_callback_item", []string{"submit", "--prompt", "hi", "--callback-bot", "demo", "--callback-item", "-1", "--key-file", goodKeyFile}},
+		{"zero_callback_item", []string{"submit", "--prompt", "hi", "--callback-bot", "demo", "--callback-item", "0", "--key-file", goodKeyFile}},
+		{"low_timeout", []string{"submit", "--prompt", "hi", "--timeout", "10", "--key-file", goodKeyFile}},
+		{"high_timeout", []string{"submit", "--prompt", "hi", "--timeout", "9999", "--key-file", goodKeyFile}},
+		{"negative_status_wait", []string{"status", "job123", "--wait", "-1", "--key-file", goodKeyFile}},
+		{"over_status_wait", []string{"status", "job123", "--wait", "60", "--key-file", goodKeyFile}},
+		{"zero_answer_wait", []string{"answer", "job123", "--choice", "1", "--wait", "0", "--key-file", goodKeyFile}},
+		{"negative_answer_choice", []string{"answer", "job123", "--choice", "-2", "--key-file", goodKeyFile}},
+		{"zero_list_limit", []string{"list", "--limit", "0", "--key-file", goodKeyFile}},
+		{"negative_recover_wait", []string{"recover", "job123", "--wait", "-5", "--key-file", goodKeyFile}},
+		{"unknown_flag_parse_error", []string{"list", "--definitely-unknown-flag", "--key-file", goodKeyFile}},
+	}
+	for _, tc := range badFlagCases {
+		c, _, eo := runCLI(tc.args...)
+		if c != 2 {
+			t.Fatalf("%s: expected exit 2, got %d stderr=%q", tc.name, c, eo)
+		}
+		assertValidErrJSON(tc.name, eo)
+	}
+
+	// 3. P1-5: 3xx HTTP redirect MUST be refused without forwarding Authorization header!
+	trapHit := false
+	trapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		trapHit = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer trapSrv.Close()
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, trapSrv.URL+"/steal", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+
+	code, _, errOut = runCLI("status", "job123", "--base-url", redirSrv.URL, "--key-file", goodKeyFile)
+	if code != 1 {
+		t.Fatalf("expected 3xx redirect rejected with exit 1, got %d stderr=%q", code, errOut)
+	}
+	assertValidErrJSON("redirect_rejected", errOut)
+	if trapHit {
+		t.Fatal("HTTP redirect was followed to trap server!")
 	}
 }

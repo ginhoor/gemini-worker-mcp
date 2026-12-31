@@ -126,6 +126,7 @@ func TestAsyncJobsSecurityLoopbackProxyBypassAndScopeMatrix(t *testing.T) {
 		{"remote_xff_task", taskBody, map[string]string{"X-Forwarded-For": "100.64.10.22"}, "127.0.0.1:50001"},
 		{"remote_xff_callback", callbackBody, map[string]string{"X-Forwarded-For": "100.64.10.22"}, "127.0.0.1:50002"},
 		{"spoofed_loopback_xff_task", taskBody, map[string]string{"X-Forwarded-For": "127.0.0.1"}, "127.0.0.1:50003"},
+		{"empty_xff_header_task", taskBody, map[string]string{"X-Forwarded-For": ""}, "127.0.0.1:50007"},
 		{"forwarded_header_task", taskBody, map[string]string{"Forwarded": "for=127.0.0.1"}, "127.0.0.1:50004"},
 		{"tailscale_header_callback", callbackBody, map[string]string{"Tailscale-User-Login": "user@example.com"}, "127.0.0.1:50005"},
 		{"remote_peer_addr_task", taskBody, nil, "100.64.10.22:50006"},
@@ -628,10 +629,13 @@ func TestAsyncJobsLongResultDiskPersistMockOrcaCallbackAndRestartRecovery(t *tes
 		args[10] != "--body-file" {
 		t.Fatalf("unexpected mock orca argv: %v", args)
 	}
-	// Verify --item 42 passed cleanly.
+	// Verify --item 42 and --retry-request <uuid> passed cleanly.
 	joinedArgs := strings.Join(args, " ")
 	if !strings.Contains(joinedArgs, "--item 42") {
 		t.Fatalf("expected --item 42 in argv: %v", args)
+	}
+	if !strings.Contains(joinedArgs, "--retry-request ") {
+		t.Fatalf("expected --retry-request <uuid> in argv: %v", args)
 	}
 	// Verify temp --body-file had 0600 permissions and was DELETED immediately after execution!
 	tmpBodyPath := args[11]
@@ -695,8 +699,9 @@ func TestAsyncJobsLongResultDiskPersistMockOrcaCallbackAndRestartRecovery(t *tes
 	delivID := decodeJSON(t, rDeliv)["job_id"].(string)
 
 	// Force delivID row into 'delivering' to simulate abrupt crash mid-exec.
-	if _, err := srv1.CallbackStore().BeginAttempt(ctx, delivID, "terminal:done", "", time.Now()); err != nil {
-		t.Fatalf("simulate delivering crash row: %v", err)
+	_, crashRetryID, err := srv1.CallbackStore().BeginAttempt(ctx, delivID, "terminal:done", "", time.Now())
+	if err != nil || crashRetryID == "" {
+		t.Fatalf("simulate delivering crash row: retryID=%q err=%v", crashRetryID, err)
 	}
 
 	// Stop Gateway #1 cleanly.
@@ -737,6 +742,9 @@ func TestAsyncJobsLongResultDiskPersistMockOrcaCallbackAndRestartRecovery(t *tes
 	}
 	if r2Final == nil || r2Final.Status != "delivered" || !r2Final.TerminalDelivered {
 		t.Fatalf("expected interrupted delivering callback recovered on restart, got %+v", r2Final)
+	}
+	if r2Final.RetryRequestID != crashRetryID {
+		t.Fatalf("expected crash-recovered delivery to preserve retry_request_id %q, got %q", crashRetryID, r2Final.RetryRequestID)
 	}
 
 	// Verify total mock orca invocations == 3 (1 before restart + 2 recovered after restart).
@@ -821,6 +829,255 @@ func TestAsyncJobsLongResultDiskPersistMockOrcaCallbackAndRestartRecovery(t *tes
 	if strings.TrimSpace(string(seqEnd)) != "5" {
 		t.Fatalf("expected exact final delivery count 5, got %q", strings.TrimSpace(string(seqEnd)))
 	}
+	// Verify pause event (#4) and terminal event (#5) used DISTINCT --retry-request UUIDs!
+	call4Args, _ := os.ReadFile(filepath.Join(logDir, "call-4.args"))
+	call5Args, _ := os.ReadFile(filepath.Join(logDir, "call-5.args"))
+	req4 := extractFlagArg(string(call4Args), "--retry-request")
+	req5 := extractFlagArg(string(call5Args), "--retry-request")
+	if req4 == "" || req5 == "" || req4 == req5 {
+		t.Fatalf("expected distinct --retry-request UUIDs for pause (%q) vs terminal (%q)", req4, req5)
+	}
+}
+
+func extractFlagArg(argsNewlineSeparated, flagName string) string {
+	lines := strings.Split(strings.TrimSpace(argsNewlineSeparated), "\n")
+	for i := 0; i < len(lines)-1; i++ {
+		if lines[i] == flagName {
+			return lines[i+1]
+		}
+	}
+	return ""
+}
+
+func TestP0TaskParentBypassBlockedAndDryRunParentAndAnswer409(t *testing.T) {
+	t.Parallel()
+
+	env := newTestEnv(t, func(o *config.Options) {
+		o.TrustProxy = true
+	})
+	ctx := context.Background()
+	projDir := t.TempDir()
+
+	// Key with BOTH jobs + chat scopes and Tailscale CGNAT allowed_cidrs.
+	keyDual := mintTestKey(t, env.srv, "dual-tailnet", []string{"jobs", "chat", "jobs:read"}, []string{"127.0.0.1/32", "::1/128", "100.64.0.0/10"})
+
+	// 1. Create and finish a mode=task job on direct loopback.
+	rTask := env.doReq(http.MethodPost, "/v1/jobs", keyDual.APIKey, map[string]any{
+		"mode":    "task",
+		"project": projDir,
+		"prompt":  "seed local task",
+	}, nil, "127.0.0.1:52001")
+	if rTask.Code != http.StatusAccepted {
+		t.Fatalf("seed task: expected 202, got %d body=%s", rTask.Code, rTask.Body.String())
+	}
+	taskID := decodeJSON(t, rTask)["job_id"].(string)
+	_ = env.srv.QueueStore().UpdateJobForTest(ctx, taskID, "done", strPtr("task done"), nil, strPtr("carbon"), strPtr("conv-p0-task"), nil, nil, false)
+
+	// 2. P0-1 adversarial test: remote X-Forwarded-For trying to branch onto mode=task via POST /v1/jobs parent_job_id
+	//    AND via POST /v1/chat/completions X-Gemini-Parent-Job-Id MUST both return 403 and enqueue ZERO rows!
+	remoteHdr := map[string]string{"X-Forwarded-For": "100.64.42.7"}
+
+	rBypassJobs := env.doReq(http.MethodPost, "/v1/jobs", keyDual.APIKey, map[string]any{
+		"mode":          "chat",
+		"parent_job_id": taskID,
+		"prompt":        "remote bypass via /v1/jobs parent_job_id",
+	}, remoteHdr, "127.0.0.1:52002")
+	if rBypassJobs.Code != http.StatusForbidden {
+		t.Fatalf("P0-1 remote POST /v1/jobs parent_job_id must return 403, got %d body=%s", rBypassJobs.Code, rBypassJobs.Body.String())
+	}
+
+	rBypassDry := env.doReq(http.MethodPost, "/v1/jobs", keyDual.APIKey, map[string]any{
+		"mode":          "chat",
+		"parent_job_id": taskID,
+		"prompt":        "remote bypass dry_run",
+		"dry_run":       true,
+	}, remoteHdr, "127.0.0.1:52003")
+	if rBypassDry.Code != http.StatusForbidden {
+		t.Fatalf("P2-1 remote POST /v1/jobs dry_run with task parent_job_id must return 403, got %d body=%s", rBypassDry.Code, rBypassDry.Body.String())
+	}
+
+	rBypassChat := env.doReq(http.MethodPost, "/v1/chat/completions", keyDual.APIKey, map[string]any{
+		"model":    "gemini-pro",
+		"messages": []any{map[string]any{"role": "user", "content": "remote bypass via /v1/chat/completions"}},
+	}, map[string]string{
+		"X-Forwarded-For":        "100.64.42.7",
+		"X-Gemini-Parent-Job-Id": taskID,
+	}, "127.0.0.1:52004")
+	if rBypassChat.Code != http.StatusForbidden {
+		t.Fatalf("P0-1 remote POST /v1/chat/completions X-Gemini-Parent-Job-Id must return 403, got %d body=%s", rBypassChat.Code, rBypassChat.Body.String())
+	}
+
+	// Even on direct loopback, POST /v1/jobs parent_job_id and POST /v1/chat/completions MUST NOT allow task parents.
+	rLocalJobsBypass := env.doReq(http.MethodPost, "/v1/jobs", keyDual.APIKey, map[string]any{
+		"mode":          "chat",
+		"parent_job_id": taskID,
+		"prompt":        "local bypass via /v1/jobs",
+	}, nil, "127.0.0.1:52005")
+	if rLocalJobsBypass.Code != http.StatusForbidden {
+		t.Fatalf("local POST /v1/jobs parent_job_id onto task must return 403, got %d body=%s", rLocalJobsBypass.Code, rLocalJobsBypass.Body.String())
+	}
+
+	// Verify ZERO child jobs were inserted into queue.sqlite!
+	if rows, _ := env.srv.QueueStore().ListOwnedJobs(ctx, "dual-tailnet", "", 20); len(rows) != 1 {
+		t.Fatalf("P0-1 bypass leaked rows into queue.sqlite: expected 1 row, got %d", len(rows))
+	}
+
+	// 3. P2-1: POST /v1/jobs dry_run with valid chat parent_job_id detects same_conversation!
+	rChatParent := env.doReq(http.MethodPost, "/v1/jobs", keyDual.APIKey, map[string]any{
+		"mode":   "chat",
+		"prompt": "parent chat turn",
+	}, nil, "127.0.0.1:52006")
+	chatParentID := decodeJSON(t, rChatParent)["job_id"].(string)
+	_ = env.srv.QueueStore().UpdateJobForTest(ctx, chatParentID, "done", strPtr("ok"), nil, strPtr("neon"), strPtr("conv-shared-chat"), nil, nil, false)
+
+	// Seed an unrelated running job occupying the same conversation to verify same_conversation detection in dry_run.
+	rPeer := env.doReq(http.MethodPost, "/v1/jobs", keyDual.APIKey, map[string]any{"mode": "chat", "prompt": "peer"}, nil, "127.0.0.1:52007")
+	peerID := decodeJSON(t, rPeer)["job_id"].(string)
+	_ = env.srv.QueueStore().UpdateJobForTest(ctx, peerID, "running", nil, nil, strPtr("neon"), strPtr("conv-shared-chat"), nil, nil, false)
+
+	rDrySameConv := env.doReq(http.MethodPost, "/v1/jobs", keyDual.APIKey, map[string]any{
+		"mode":          "chat",
+		"parent_job_id": chatParentID,
+		"prompt":        "followup dry_run",
+		"dry_run":       true,
+	}, nil, "127.0.0.1:52008")
+	if rDrySameConv.Code != http.StatusOK {
+		t.Fatalf("P2-1 chat parent dry_run expected 200, got %d body=%s", rDrySameConv.Code, rDrySameConv.Body.String())
+	}
+	drySame := decodeJSON(t, rDrySameConv)
+	if drySame["would_wait_reason"] != "same_conversation" || drySame["conversation"] != "conv-shared-chat" {
+		t.Fatalf("P2-1 expected same_conversation in dry_run, got %+v", drySame)
+	}
+
+	// 4. P2-2: POST /v1/jobs/{id}/answer maps Swift 'no_pending_question_card' to 409 Conflict!
+	ansDone := make(chan struct{})
+	go func() {
+		defer close(ansDone)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if failPendingMaintenanceForTest(t, env.dataDir, "no_pending_question_card") {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+	rNoCard := env.doReq(http.MethodPost, "/v1/jobs/"+peerID+"/answer", keyDual.APIKey, map[string]any{
+		"choice":       1,
+		"wait_seconds": 3,
+	}, nil, "127.0.0.1:52009")
+	<-ansDone
+	if rNoCard.Code != http.StatusConflict {
+		t.Fatalf("P2-2 expected 409 Conflict for no_pending_question_card, got %d body=%s", rNoCard.Code, rNoCard.Body.String())
+	}
+}
+
+func TestP1ResolveLocalTaskProjectTildeAliasesAndDryRunFlowExclusion(t *testing.T) {
+	t.Parallel()
+
+	// Part A (P1-3): settings.json folders alias + ~ expansion when fixed_home=false.
+	fakeHome := t.TempDir()
+	workRoot := filepath.Join(fakeHome, "workroot")
+	projInside := filepath.Join(workRoot, "repo-a")
+	otherInHome := filepath.Join(fakeHome, "other-dir")
+	outsideHome := t.TempDir()
+	for _, d := range []string{projInside, otherInHome} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	cfgPath := filepath.Join(t.TempDir(), "settings.json")
+	writeCfg := func(obj map[string]any) {
+		b, _ := json.Marshal(obj)
+		if err := os.WriteFile(cfgPath, b, 0o600); err != nil {
+			t.Fatalf("write settings.json: %v", err)
+		}
+	}
+
+	// 1. task.folder = "~"
+	writeCfg(map[string]any{"task": map[string]any{"fixed_home": false, "folder": "~"}})
+	f, p, apiErr := resolveLocalTaskProjectWithHome(projInside, cfgPath, fakeHome)
+	if apiErr != nil || f == "" || p == "" {
+		t.Fatalf("folder='~' should allow project inside fakeHome: f=%q p=%q err=%+v", f, p, apiErr)
+	}
+	if _, _, apiErr := resolveLocalTaskProjectWithHome(outsideHome, cfgPath, fakeHome); apiErr == nil {
+		t.Fatal("folder='~' must reject project outside fakeHome")
+	}
+
+	// 2. task.folder = "~/workroot"
+	writeCfg(map[string]any{"task": map[string]any{"fixed_home": false, "folder": "~/workroot"}})
+	if _, _, apiErr := resolveLocalTaskProjectWithHome(projInside, cfgPath, fakeHome); apiErr != nil {
+		t.Fatalf("folder='~/workroot' should allow projInside: %+v", apiErr)
+	}
+	if _, _, apiErr := resolveLocalTaskProjectWithHome(otherInHome, cfgPath, fakeHome); apiErr == nil {
+		t.Fatal("folder='~/workroot' must reject otherInHome")
+	}
+
+	// 3. folders alias ("work" -> "~/workroot") + task.folder = "work"
+	writeCfg(map[string]any{
+		"folders": map[string]any{"work": "~/workroot"},
+		"task":    map[string]any{"fixed_home": false, "folder": "work"},
+	})
+	fAlias, _, apiErr := resolveLocalTaskProjectWithHome(projInside, cfgPath, fakeHome)
+	if apiErr != nil || !strings.HasSuffix(fAlias, "/workroot") {
+		t.Fatalf("folders alias 'work' -> '~/workroot' failed: f=%q err=%+v", fAlias, apiErr)
+	}
+	if _, _, apiErr := resolveLocalTaskProjectWithHome(otherInHome, cfgPath, fakeHome); apiErr == nil {
+		t.Fatal("folders alias 'work' must reject project outside ~/workroot")
+	}
+
+	// Part B (P1-4): dry_run capacity_limit excludes google-flow:* running jobs!
+	env := newTestEnv(t, nil)
+	ctx := context.Background()
+	cfgBytes, _ := json.Marshal(map[string]any{"max_running": 1})
+	if err := os.WriteFile(filepath.Join(env.dataDir, "settings.json"), cfgBytes, 0o600); err != nil {
+		t.Fatalf("write max_running settings.json: %v", err)
+	}
+	keyJobs := mintTestKey(t, env.srv, "cap-check", []string{"jobs"}, []string{"127.0.0.1/32"})
+
+	// Seed 1 running Google Flow job (must NOT count against Gemini App max_running=1!).
+	rFlowSeed := env.doReq(http.MethodPost, "/v1/jobs", keyJobs.APIKey, map[string]any{"mode": "chat", "prompt": "flow seed"}, nil, "")
+	flowID := decodeJSON(t, rFlowSeed)["job_id"].(string)
+	_ = env.srv.QueueStore().UpdateJobForTest(ctx, flowID, "running", nil, nil, strPtr("google-flow:omni"), strPtr("google-flow:gw:flow-999"), nil, nil, false)
+
+	rDry1 := env.doReq(http.MethodPost, "/v1/jobs", keyJobs.APIKey, map[string]any{
+		"mode":    "task",
+		"project": t.TempDir(),
+		"prompt":  "should not hit capacity_limit",
+		"dry_run": true,
+	}, nil, "")
+	if rDry1.Code != http.StatusOK {
+		t.Fatalf("dry_run with running Flow job failed: %d body=%s", rDry1.Code, rDry1.Body.String())
+	}
+	d1 := decodeJSON(t, rDry1)
+	if d1["would_wait_reason"] != "dispatch_pending" || d1["gemini_running"] != float64(0) || d1["flow_running"] != float64(1) {
+		t.Fatalf("P1-4 expected Flow job excluded from capacity_limit, got %+v", d1)
+	}
+
+	// Now seed 1 running Gemini App job -> MUST report capacity_limit!
+	rGemSeed := env.doReq(http.MethodPost, "/v1/jobs", keyJobs.APIKey, map[string]any{"mode": "chat", "prompt": "gem seed"}, nil, "")
+	gemID := decodeJSON(t, rGemSeed)["job_id"].(string)
+	_ = env.srv.QueueStore().UpdateJobForTest(ctx, gemID, "running", nil, nil, strPtr("neon"), strPtr("conv-gem-1"), nil, nil, false)
+
+	rDry2 := env.doReq(http.MethodPost, "/v1/jobs", keyJobs.APIKey, map[string]any{
+		"mode":    "task",
+		"project": t.TempDir(),
+		"prompt":  "should hit capacity_limit",
+		"dry_run": true,
+	}, nil, "")
+	d2 := decodeJSON(t, rDry2)
+	if d2["would_wait_reason"] != "capacity_limit" || d2["gemini_running"] != float64(1) {
+		t.Fatalf("P1-4 expected capacity_limit with 1 Gemini running job, got %+v", d2)
+	}
+}
+
+func failPendingMaintenanceForTest(t *testing.T, dataDir, errText string) bool {
+	t.Helper()
+	q, err := queue.Open(dataDir)
+	if err != nil {
+		return false
+	}
+	defer q.Close()
+	return q.CompleteFirstPendingMaintenanceForTest(context.Background(), "", errText)
 }
 
 // Local test helpers touching ONLY isolated t.TempDir()/queue.sqlite to simulate Swift GeminiWorker.app.
