@@ -1,0 +1,1104 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/callback"
+	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/config"
+	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/keystore"
+	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/queue"
+)
+
+func mintTestKey(t *testing.T, srv *Server, keyID string, scopes []string, cidrs []string) keystore.MintedKey {
+	t.Helper()
+	if len(cidrs) == 0 {
+		cidrs = []string{"127.0.0.1/32", "::1/128", "100.64.0.0/10"}
+	}
+	k, err := srv.KeyStore().CreateKey(keystore.CreateOptions{
+		KeyID:             keyID,
+		Label:             keyID,
+		Scopes:            scopes,
+		AllowedCIDRs:      cidrs,
+		RPMLimit:          500,
+		MaxConcurrentJobs: 5,
+		DailyJobQuota:     200,
+	})
+	if err != nil {
+		t.Fatalf("mint key %s: %v", keyID, err)
+	}
+	return k
+}
+
+// writeMockOrcaScript creates a deterministic mock `orca` executable in t.TempDir()
+// that records every invocation's argv, verifies --body-file permissions (0600),
+// snapshots the body file content, and returns exit code controlled by a flag file.
+func writeMockOrcaScript(t *testing.T, dir string) (binPath, logDir, failMarker string) {
+	t.Helper()
+	logDir = filepath.Join(dir, "mock-orca-logs")
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
+		t.Fatalf("mkdir mock logDir: %v", err)
+	}
+	failMarker = filepath.Join(dir, "mock-orca-fail")
+	binPath = filepath.Join(dir, "mock-orca")
+
+	script := fmt.Sprintf(`#!/bin/sh
+set -eu
+LOG_DIR=%q
+FAIL_MARKER=%q
+if [ -f "$FAIL_MARKER" ]; then
+  echo "simulated orca outage" >&2
+  exit 1
+fi
+SEQ_FILE="$LOG_DIR/seq"
+SEQ=0
+if [ -f "$SEQ_FILE" ]; then
+  SEQ=$(cat "$SEQ_FILE")
+fi
+SEQ=$((SEQ + 1))
+printf '%%s\n' "$SEQ" > "$SEQ_FILE"
+
+ARGS_FILE="$LOG_DIR/call-${SEQ}.args"
+BODY_CAPTURE="$LOG_DIR/call-${SEQ}.body"
+META_FILE="$LOG_DIR/call-${SEQ}.meta"
+: > "$ARGS_FILE"
+PREV=""
+BODY_PATH=""
+for arg in "$@"; do
+  printf '%%s\n' "$arg" >> "$ARGS_FILE"
+  if [ "$PREV" = "--body-file" ]; then
+    BODY_PATH="$arg"
+  fi
+  PREV="$arg"
+done
+if [ -n "$BODY_PATH" ] && [ -f "$BODY_PATH" ]; then
+  PERM=$(stat -f '%%Lp' "$BODY_PATH" 2>/dev/null || stat -c '%%a' "$BODY_PATH")
+  printf 'body_path=%%s\nbody_perm=%%s\n' "$BODY_PATH" "$PERM" > "$META_FILE"
+  cp "$BODY_PATH" "$BODY_CAPTURE"
+fi
+printf '{"ok":true}\n'
+`, logDir, failMarker)
+
+	if err := os.WriteFile(binPath, []byte(script), 0o700); err != nil {
+		t.Fatalf("write mock orca: %v", err)
+	}
+	return binPath, logDir, failMarker
+}
+
+func TestAsyncJobsSecurityLoopbackProxyBypassAndScopeMatrix(t *testing.T) {
+	t.Parallel()
+
+	env := newTestEnv(t, func(o *config.Options) {
+		o.TrustProxy = true
+	})
+	projDir := t.TempDir()
+
+	keyJobs := mintTestKey(t, env.srv, "jobs-owner-1", []string{"jobs", "usage:read"}, nil)
+	keyJobs2 := mintTestKey(t, env.srv, "jobs-owner-2", []string{"local_jobs"}, nil)
+	keyReadOnly := mintTestKey(t, env.srv, "readonly-1", []string{"read"}, nil)
+	keyAdmin := mintTestKey(t, env.srv, "admin-1", []string{"jobs:admin"}, nil)
+
+	taskBody := map[string]any{
+		"mode":    "task",
+		"project": projDir,
+		"prompt":  "inspect repository",
+	}
+	callbackBody := map[string]any{
+		"mode":     "chat",
+		"prompt":   "hello with callback",
+		"callback": map[string]any{"to": "bot:demo", "item": 7},
+	}
+
+	// 1. Remote IP via X-Forwarded-For (Tailscale Serve) MUST get 403 loopback_only even with valid jobs key!
+	for _, tc := range []struct {
+		name    string
+		body    map[string]any
+		headers map[string]string
+		remote  string
+	}{
+		{"remote_xff_task", taskBody, map[string]string{"X-Forwarded-For": "100.64.10.22"}, "127.0.0.1:50001"},
+		{"remote_xff_callback", callbackBody, map[string]string{"X-Forwarded-For": "100.64.10.22"}, "127.0.0.1:50002"},
+		{"spoofed_loopback_xff_task", taskBody, map[string]string{"X-Forwarded-For": "127.0.0.1"}, "127.0.0.1:50003"},
+		{"empty_xff_header_task", taskBody, map[string]string{"X-Forwarded-For": ""}, "127.0.0.1:50007"},
+		{"forwarded_header_task", taskBody, map[string]string{"Forwarded": "for=127.0.0.1"}, "127.0.0.1:50004"},
+		{"tailscale_header_callback", callbackBody, map[string]string{"Tailscale-User-Login": "user@example.com"}, "127.0.0.1:50005"},
+		{"remote_peer_addr_task", taskBody, nil, "100.64.10.22:50006"},
+	} {
+		rec := env.doReq(http.MethodPost, "/v1/jobs", keyJobs.APIKey, tc.body, tc.headers, tc.remote)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s: expected 403 loopback_only, got %d body=%s", tc.name, rec.Code, rec.Body.String())
+		}
+		errObj := decodeJSON(t, rec)["error"].(map[string]any)
+		if errObj["code"] != "loopback_only" {
+			t.Fatalf("%s: expected error.code=loopback_only, got %q", tc.name, errObj["code"])
+		}
+	}
+
+	// Also verify proxy-header bypass blocked when TrustProxy == false!
+	envNoProxy := newTestEnv(t, func(o *config.Options) {
+		o.TrustProxy = false
+	})
+	keyJobsNP := mintTestKey(t, envNoProxy.srv, "jobs-np", []string{"jobs"}, nil)
+	recNP := envNoProxy.doReq(http.MethodPost, "/v1/jobs", keyJobsNP.APIKey, taskBody, map[string]string{
+		"X-Forwarded-For": "100.64.1.9",
+	}, "127.0.0.1:51001")
+	if recNP.Code != http.StatusForbidden {
+		t.Fatalf("TrustProxy=false with XFF must still reject mode=task with 403, got %d body=%s", recNP.Code, recNP.Body.String())
+	}
+
+	// 2. Non-jobs scopes (chat-only, readonly, images/flow-only) on direct loopback MUST get 403 insufficient_scope!
+	for _, k := range []keystore.MintedKey{env.keyChat, keyReadOnly, env.keyImg} {
+		for _, body := range []map[string]any{taskBody, callbackBody} {
+			rec := env.doReq(http.MethodPost, "/v1/jobs", k.APIKey, body, nil, "127.0.0.1:50010")
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("key %s: expected 403 insufficient_scope, got %d body=%s", k.Record.KeyID, rec.Code, rec.Body.String())
+			}
+			errObj := decodeJSON(t, rec)["error"].(map[string]any)
+			if errObj["code"] != "insufficient_scope" {
+				t.Fatalf("key %s: expected error.code=insufficient_scope, got %q", k.Record.KeyID, errObj["code"])
+			}
+		}
+	}
+
+	// 3. Owner key isolation across jobs-owner-1 vs jobs-owner-2, plus loopback jobs:admin override.
+	rCreate := env.doReq(http.MethodPost, "/v1/jobs", keyJobs.APIKey, taskBody, nil, "127.0.0.1:50020")
+	if rCreate.Code != http.StatusAccepted {
+		t.Fatalf("create task by owner-1: expected 202, got %d body=%s", rCreate.Code, rCreate.Body.String())
+	}
+	taskID := decodeJSON(t, rCreate)["job_id"].(string)
+
+	// Mark task running with active conversation so answer/cancel/get/followup/recover isolation can all be tested.
+	_ = env.srv.QueueStore().UpdateJobForTest(context.Background(), taskID, "running", nil, nil, strPtr("carbon"), strPtr("conv-iso-1"), nil, nil, false)
+
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodGet, "/v1/jobs/" + taskID, nil},
+		{http.MethodPost, "/v1/jobs/" + taskID + "/cancel", map[string]any{"force": true}},
+		{http.MethodPost, "/v1/jobs/" + taskID + "/answer", map[string]any{"choice": 1}},
+		{http.MethodPost, "/v1/jobs/" + taskID + "/recover", map[string]any{}},
+		{http.MethodPost, "/v1/jobs/" + taskID + "/followup", map[string]any{"prompt": "hijack"}},
+	} {
+		rCross := env.doReq(tc.method, tc.path, keyJobs2.APIKey, tc.body, nil, "127.0.0.1:50021")
+		if rCross.Code != http.StatusNotFound {
+			t.Fatalf("cross-key %s %s: expected 404, got %d body=%s", tc.method, tc.path, rCross.Code, rCross.Body.String())
+		}
+	}
+
+	// Remote admin over XFF is DENIED (403 on all=true, and 404 on foreign job since isLoopbackJobsAdmin is false!).
+	rAdminRemoteList := env.doReq(http.MethodGet, "/v1/jobs?all=true", keyAdmin.APIKey, nil, map[string]string{"X-Forwarded-For": "100.64.0.9"}, "127.0.0.1:50030")
+	if rAdminRemoteList.Code != http.StatusForbidden {
+		t.Fatalf("remote jobs:admin ?all=true expected 403, got %d", rAdminRemoteList.Code)
+	}
+	rAdminRemoteGet := env.doReq(http.MethodGet, "/v1/jobs/"+taskID, keyAdmin.APIKey, nil, map[string]string{"X-Forwarded-For": "100.64.0.9"}, "127.0.0.1:50031")
+	if rAdminRemoteGet.Code != http.StatusNotFound {
+		t.Fatalf("remote jobs:admin foreign job get must fail closed with 404, got %d", rAdminRemoteGet.Code)
+	}
+
+	// Direct loopback jobs:admin CAN see all jobs and fetch taskID.
+	rAdminLocalList := env.doReq(http.MethodGet, "/v1/jobs?all=true", keyAdmin.APIKey, nil, nil, "127.0.0.1:50032")
+	if rAdminLocalList.Code != http.StatusOK || len(decodeJSON(t, rAdminLocalList)["data"].([]any)) != 1 {
+		t.Fatalf("direct loopback jobs:admin ?all=true expected 1 job, got %d body=%s", rAdminLocalList.Code, rAdminLocalList.Body.String())
+	}
+	rAdminLocalGet := env.doReq(http.MethodGet, "/v1/jobs/"+taskID, keyAdmin.APIKey, nil, nil, "127.0.0.1:50033")
+	if rAdminLocalGet.Code != http.StatusOK {
+		t.Fatalf("direct loopback jobs:admin get expected 200, got %d", rAdminLocalGet.Code)
+	}
+
+	// Remote answer/recover/force-cancel with owner's own key MUST get 403 loopback_only.
+	for _, tc := range []struct {
+		path string
+		body map[string]any
+	}{
+		{"/v1/jobs/" + taskID + "/answer", map[string]any{"choice": 1}},
+		{"/v1/jobs/" + taskID + "/recover", map[string]any{}},
+		{"/v1/jobs/" + taskID + "/cancel", map[string]any{"force": true}},
+	} {
+		rRem := env.doReq(http.MethodPost, tc.path, keyJobs.APIKey, tc.body, map[string]string{"X-Forwarded-For": "100.64.0.11"}, "127.0.0.1:50040")
+		if rRem.Code != http.StatusForbidden {
+			t.Fatalf("remote %s expected 403, got %d body=%s", tc.path, rRem.Code, rRem.Body.String())
+		}
+	}
+}
+
+func TestAsyncJobsTaskLifecycleDryRunIdempotencyFollowupCancelAnswerRecover(t *testing.T) {
+	t.Parallel()
+
+	env := newTestEnv(t, nil)
+	ctx := context.Background()
+	keyJobs := mintTestKey(t, env.srv, "local-orca", []string{"jobs", "usage:read"}, []string{"127.0.0.1/32", "::1/128"})
+
+	projRoot := t.TempDir()
+	projSub := filepath.Join(projRoot, "subdir")
+	if err := os.MkdirAll(projSub, 0o700); err != nil {
+		t.Fatalf("mkdir projSub: %v", err)
+	}
+
+	// 1. Parameter validation checks (chat rejects project; task rejects missing/relative/nonexistent project, thinking, auto).
+	badRequests := []struct {
+		name string
+		body map[string]any
+	}{
+		{"chat_with_project", map[string]any{"mode": "chat", "project": projRoot, "prompt": "hi"}},
+		{"task_missing_project", map[string]any{"mode": "task", "prompt": "hi"}},
+		{"task_relative_project", map[string]any{"mode": "task", "project": "relative/path", "prompt": "hi"}},
+		{"task_nonexistent_project", map[string]any{"mode": "task", "project": filepath.Join(projRoot, "does-not-exist"), "prompt": "hi"}},
+		{"task_with_thinking", map[string]any{"mode": "task", "project": projRoot, "thinking": "high", "prompt": "hi"}},
+		{"task_with_auto_model", map[string]any{"mode": "task", "project": projRoot, "model": "auto", "prompt": "hi"}},
+		{"chat_auto_with_thinking", map[string]any{"mode": "chat", "model": "auto", "thinking": "high", "prompt": "hi"}},
+		{"bad_timeout", map[string]any{"mode": "task", "project": projRoot, "timeout": 10, "prompt": "hi"}},
+	}
+	for _, tc := range badRequests {
+		r := env.doReq(http.MethodPost, "/v1/jobs", keyJobs.APIKey, tc.body, nil, "")
+		if r.Code != http.StatusBadRequest {
+			t.Fatalf("%s: expected 400, got %d body=%s", tc.name, r.Code, r.Body.String())
+		}
+	}
+
+	// 2. dry_run=true performs zero-side-effect preflight.
+	rDry := env.doReq(http.MethodPost, "/v1/jobs", keyJobs.APIKey, map[string]any{
+		"mode":    "task",
+		"project": projRoot,
+		"model":   "carbon",
+		"prompt":  "dry run check",
+		"dry_run": true,
+	}, nil, "")
+	if rDry.Code != http.StatusOK {
+		t.Fatalf("dry_run: expected 200, got %d body=%s", rDry.Code, rDry.Body.String())
+	}
+	dryObj := decodeJSON(t, rDry)
+	if dryObj["dry_run"] != true || dryObj["enqueued"] != false || dryObj["project_overlap"] != false || dryObj["would_wait_reason"] != "dispatch_pending" {
+		t.Fatalf("unexpected dry_run response: %+v", dryObj)
+	}
+	if rows, _ := env.srv.QueueStore().ListOwnedJobs(ctx, "local-orca", "", 10); len(rows) != 0 {
+		t.Fatalf("dry_run leaked %d rows into queue.sqlite", len(rows))
+	}
+
+	// 3. Submit mode=task with request_id + idempotent replay + conflict check.
+	submitBody := map[string]any{
+		"mode":       "task",
+		"project":    projRoot,
+		"model":      "carbon",
+		"prompt":     "Implement feature X",
+		"request_id": "req-task-001",
+		"timeout":    900,
+	}
+	rSub1 := env.doReq(http.MethodPost, "/v1/jobs", keyJobs.APIKey, submitBody, nil, "")
+	if rSub1.Code != http.StatusAccepted {
+		t.Fatalf("submit task: expected 202, got %d body=%s", rSub1.Code, rSub1.Body.String())
+	}
+	sub1 := decodeJSON(t, rSub1)
+	jobID := sub1["job_id"].(string)
+	if sub1["mode"] != "task" || sub1["replayed"] != false || sub1["project"] == nil {
+		t.Fatalf("unexpected submit response: %+v", sub1)
+	}
+
+	// Verify Swift Queue.swift project-inside-folder invariant on stored request JSON!
+	storedRow, err := env.srv.QueueStore().GetOwnedJob(ctx, jobID, "local-orca")
+	if err != nil || storedRow == nil {
+		t.Fatalf("load stored task row: %v", err)
+	}
+	storedReq := queue.DecodeRequestMap(storedRow.Request)
+	folderStr, _ := storedReq["folder"].(string)
+	projStr, _ := storedReq["project"].(string)
+	if folderStr == "" || projStr == "" || (projStr != folderStr && !strings.HasPrefix(projStr, folderStr+"/")) {
+		t.Fatalf("stored task violates folder/project invariant: folder=%q project=%q", folderStr, projStr)
+	}
+
+	// dry_run on overlapping subdirectory detects project_overlap=true!
+	rDryOverlap := env.doReq(http.MethodPost, "/v1/jobs", keyJobs.APIKey, map[string]any{
+		"mode":    "task",
+		"project": projSub,
+		"prompt":  "overlapping task",
+		"dry_run": true,
+	}, nil, "")
+	if rDryOverlap.Code != http.StatusOK {
+		t.Fatalf("dry_run overlap: expected 200, got %d", rDryOverlap.Code)
+	}
+	ovObj := decodeJSON(t, rDryOverlap)
+	if ovObj["project_overlap"] != true || ovObj["would_wait_reason"] != "project_overlap" || ovObj["blocked_by_job_id"] != jobID {
+		t.Fatalf("expected project_overlap against %s, got %+v", jobID, ovObj)
+	}
+
+	// Idempotent replay with same request_id returns same job_id + replayed=true!
+	rSub2 := env.doReq(http.MethodPost, "/v1/jobs", keyJobs.APIKey, submitBody, nil, "")
+	if rSub2.Code != http.StatusAccepted || rSub2.Header().Get("X-Idempotent-Replayed") != "true" {
+		t.Fatalf("replay failed: code=%d hdr=%q body=%s", rSub2.Code, rSub2.Header().Get("X-Idempotent-Replayed"), rSub2.Body.String())
+	}
+	sub2 := decodeJSON(t, rSub2)
+	if sub2["job_id"] != jobID || sub2["replayed"] != true {
+		t.Fatalf("expected replayed=true with job_id=%s, got %+v", jobID, sub2)
+	}
+
+	// Different prompt with same request_id -> 409 conflict!
+	badReplay := map[string]any{
+		"mode":       "task",
+		"project":    projRoot,
+		"model":      "carbon",
+		"prompt":     "Different prompt",
+		"request_id": "req-task-001",
+		"timeout":    900,
+	}
+	if rConf := env.doReq(http.MethodPost, "/v1/jobs", keyJobs.APIKey, badReplay, nil, ""); rConf.Code != http.StatusConflict {
+		t.Fatalf("expected 409 conflict, got %d body=%s", rConf.Code, rConf.Body.String())
+	}
+
+	// 4. Live runtime telemetry (awaiting_question) + POST /v1/jobs/{id}/answer via maintenance table.
+	_ = env.srv.QueueStore().UpdateJobForTest(ctx, jobID, "running", nil, nil, strPtr("carbon"), strPtr("conv-task-01"), nil, nil, false)
+	readyPayload, _ := json.Marshal(map[string]any{
+		"state": "busy",
+		"active_jobs": map[string]any{
+			jobID: map[string]any{
+				"idle_s":                        12,
+				"awaiting_approval":             true,
+				"awaiting_input_kind":           "question",
+				"approval_prompt":               "Which target?",
+				"awaiting_question":             true,
+				"question":                      "Which target?",
+				"question_sha256":               "abc123def456",
+				"question_options":              []string{"Option A", "Option B"},
+				"question_allows_custom_answer": true,
+			},
+		},
+	})
+	if err := os.WriteFile(filepath.Join(env.dataDir, "ready.json"), readyPayload, 0o600); err != nil {
+		t.Fatalf("write ready.json: %v", err)
+	}
+
+	rSt := env.doReq(http.MethodGet, "/v1/jobs/"+jobID, keyJobs.APIKey, nil, nil, "")
+	if rSt.Code != http.StatusOK {
+		t.Fatalf("get running job: %d body=%s", rSt.Code, rSt.Body.String())
+	}
+	stObj := decodeJSON(t, rSt)
+	if stObj["awaiting_question"] != true || stObj["awaiting_approval"] != true || stObj["question_sha256"] != "abc123def456" {
+		t.Fatalf("expected awaiting_question telemetry, got %+v", stObj)
+	}
+
+	// Simulate Swift GeminiWorker.app processing maintenance row for answer_question.
+	ansDone := make(chan struct{})
+	go func() {
+		defer close(ansDone)
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if finishPendingMaintenanceForTest(t, env.dataDir, `{"answered":true,"choice":1}`) {
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}()
+	rAns := env.doReq(http.MethodPost, "/v1/jobs/"+jobID+"/answer", keyJobs.APIKey, map[string]any{
+		"choice":                   1,
+		"expected_question_sha256": "abc123def456",
+		"wait_seconds":             5,
+	}, nil, "")
+	<-ansDone
+	if rAns.Code != http.StatusOK {
+		t.Fatalf("POST /answer: expected 200, got %d body=%s", rAns.Code, rAns.Body.String())
+	}
+	ansObj := decodeJSON(t, rAns)
+	if ansObj["ok"] != true || ansObj["answered"] != true {
+		t.Fatalf("unexpected /answer response: %+v", ansObj)
+	}
+
+	// 5. Complete task -> GET with wait_seconds=45 succeeds -> POST /followup preserves mode=task & project!
+	_ = os.Remove(filepath.Join(env.dataDir, "ready.json"))
+	_ = env.srv.QueueStore().UpdateJobForTest(ctx, jobID, "done", strPtr("Feature X implemented cleanly."), nil, strPtr("carbon"), strPtr("conv-task-01"), nil, nil, false)
+
+	rDone := env.doReq(http.MethodGet, "/v1/jobs/"+jobID+"?wait_seconds=45", keyJobs.APIKey, nil, nil, "")
+	if rDone.Code != http.StatusOK {
+		t.Fatalf("GET done job with wait_seconds=45: %d body=%s", rDone.Code, rDone.Body.String())
+	}
+	doneObj := decodeJSON(t, rDone)
+	if doneObj["state"] != "done" || doneObj["answer"] != "Feature X implemented cleanly." || doneObj["result_path"] == nil {
+		t.Fatalf("unexpected done job response: %+v", doneObj)
+	}
+
+	// Followup dry_run + real submit + idempotent replay.
+	rFolDry := env.doReq(http.MethodPost, "/v1/jobs/"+jobID+"/followup", keyJobs.APIKey, map[string]any{
+		"prompt":  "Now add unit tests",
+		"dry_run": true,
+	}, nil, "")
+	if rFolDry.Code != http.StatusOK || decodeJSON(t, rFolDry)["mode"] != "task" {
+		t.Fatalf("followup dry_run failed: %d body=%s", rFolDry.Code, rFolDry.Body.String())
+	}
+
+	folBody := map[string]any{
+		"prompt":     "Now add unit tests",
+		"request_id": "fol-req-001",
+	}
+	rFol := env.doReq(http.MethodPost, "/v1/jobs/"+jobID+"/followup", keyJobs.APIKey, folBody, nil, "")
+	if rFol.Code != http.StatusAccepted {
+		t.Fatalf("followup submit: expected 202, got %d body=%s", rFol.Code, rFol.Body.String())
+	}
+	folObj := decodeJSON(t, rFol)
+	folID := folObj["job_id"].(string)
+	if folObj["mode"] != "task" || folObj["parent_job_id"] != jobID || folObj["replayed"] != false {
+		t.Fatalf("unexpected followup response: %+v", folObj)
+	}
+	folRow, _ := env.srv.QueueStore().GetOwnedJob(ctx, folID, "local-orca")
+	folReq := queue.DecodeRequestMap(folRow.Request)
+	if folReq["mode"] != "task" || folReq["project"] != projStr || folReq["conversation"] != "conv-task-01" {
+		t.Fatalf("followup did not preserve task mode/project/conversation: %+v", folReq)
+	}
+
+	// Idempotent replay of followup.
+	rFolRep := env.doReq(http.MethodPost, "/v1/jobs/"+jobID+"/followup", keyJobs.APIKey, folBody, nil, "")
+	if rFolRep.Code != http.StatusAccepted || decodeJSON(t, rFolRep)["job_id"] != folID || decodeJSON(t, rFolRep)["replayed"] != true {
+		t.Fatalf("followup replay failed: %d body=%s", rFolRep.Code, rFolRep.Body.String())
+	}
+
+	// 6. Force-cancel running follow-up job!
+	_ = env.srv.QueueStore().UpdateJobForTest(ctx, folID, "running", nil, nil, strPtr("carbon"), strPtr("conv-task-01"), nil, nil, false)
+	rForce := env.doReq(http.MethodPost, "/v1/jobs/"+folID+"/cancel", keyJobs.APIKey, map[string]any{"force": true}, nil, "")
+	if rForce.Code != http.StatusOK {
+		t.Fatalf("force cancel: expected 200, got %d body=%s", rForce.Code, rForce.Body.String())
+	}
+	forceObj := decodeJSON(t, rForce)
+	if forceObj["state"] != "canceled" || forceObj["force_canceled"] != true || forceObj["error"] != "force_canceled" {
+		t.Fatalf("unexpected force cancel response: %+v", forceObj)
+	}
+
+	// 7. Read-only POST /v1/jobs/{id}/recover on an unconfirmed job!
+	rUnconfSub := env.doReq(http.MethodPost, "/v1/jobs", keyJobs.APIKey, map[string]any{
+		"mode":     "chat",
+		"thinking": "medium",
+		"prompt":   "unconfirmed prompt",
+	}, nil, "")
+	if rUnconfSub.Code != http.StatusAccepted {
+		t.Fatalf("submit chat with thinking: %d body=%s", rUnconfSub.Code, rUnconfSub.Body.String())
+	}
+	unconfID := decodeJSON(t, rUnconfSub)["job_id"].(string)
+	_ = env.srv.QueueStore().UpdateJobForTest(ctx, unconfID, "unconfirmed", nil, strPtr("send_unconfirmed"), strPtr("neon"), strPtr("conv-unconf-99"), nil, nil, false)
+
+	recDone := make(chan struct{})
+	go func() {
+		defer close(recDone)
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			exists, _, err := env.srv.QueueStore().GetRecoveryState(ctx, unconfID)
+			if err == nil && exists {
+				_ = env.srv.QueueStore().UpdateJobForTest(ctx, unconfID, "done", strPtr("Recovered read-only answer!"), nil, strPtr("neon"), strPtr("conv-unconf-99"), nil, nil, false)
+				clearRecoveryRowForTest(t, env.dataDir, unconfID)
+				return
+			}
+			time.Sleep(25 * time.Millisecond)
+		}
+	}()
+	rRec := env.doReq(http.MethodPost, "/v1/jobs/"+unconfID+"/recover", keyJobs.APIKey, map[string]any{
+		"allow_switch": true,
+		"wait_seconds": 5,
+	}, nil, "")
+	<-recDone
+	if rRec.Code != http.StatusOK {
+		t.Fatalf("recover: expected 200, got %d body=%s", rRec.Code, rRec.Body.String())
+	}
+	recObj := decodeJSON(t, rRec)
+	if recObj["recovered"] != true || recObj["state"] != "done" || recObj["answer"] != "Recovered read-only answer!" {
+		t.Fatalf("unexpected recover response: %+v", recObj)
+	}
+}
+
+func TestAsyncJobsLongResultDiskPersistMockOrcaCallbackAndRestartRecovery(t *testing.T) {
+	t.Parallel()
+
+	dataDir := t.TempDir()
+	projDir := t.TempDir()
+	mockBin, logDir, failMarker := writeMockOrcaScript(t, t.TempDir())
+
+	makeServer := func() *Server {
+		opts := config.DefaultOptions()
+		opts.DataDir = dataDir
+		opts.ConfigPath = filepath.Join(dataDir, "settings.json")
+		opts.FlowHomeDir = filepath.Join(dataDir, "flow-home")
+		opts.FlowSocketPath = filepath.Join(opts.FlowHomeDir, "w.sock")
+		opts.DisableFlowDiscovery = true
+		opts.OrcaBinPath = mockBin
+		opts.CallbackPollInterval = 25 * time.Millisecond
+		opts.CallbackRetryBackoffs = []time.Duration{40 * time.Millisecond, 80 * time.Millisecond, 120 * time.Millisecond}
+		opts.Port = 0
+		opts.KeepaliveInterval = 100 * time.Millisecond
+		opts.WaitTimeout = 3 * time.Second
+		srv, err := New(opts)
+		if err != nil {
+			t.Fatalf("New server: %v", err)
+		}
+		srv.QueueStore().SetNotifier(noopNotifier{})
+		srv.SetPollStep(20 * time.Millisecond)
+		if err := srv.Start(); err != nil {
+			t.Fatalf("Start server: %v", err)
+		}
+		return srv
+	}
+
+	srv1 := makeServer()
+	defer func() {
+		if srv1 != nil {
+			_ = srv1.Close()
+		}
+	}()
+
+	keyJobs := mintTestKey(t, srv1, "orca-cb", []string{"jobs", "chat", "usage:read"}, []string{"127.0.0.1/32", "::1/128"})
+	ctx := context.Background()
+
+	// 0. Quick regression check: /v1/health, /v1/usage, /v1/chat/completions still healthy.
+	env1 := &testEnv{srv: srv1, dataDir: dataDir}
+	if r := env1.doReq(http.MethodGet, "/v1/health", keyJobs.APIKey, nil, nil, ""); r.Code != http.StatusOK {
+		t.Fatalf("/v1/health regression: %d body=%s", r.Code, r.Body.String())
+	}
+	if r := env1.doReq(http.MethodGet, "/v1/usage", keyJobs.APIKey, nil, nil, ""); r.Code != http.StatusOK {
+		t.Fatalf("/v1/usage regression: %d body=%s", r.Code, r.Body.String())
+	}
+	chatDone := make(chan struct{})
+	go func() {
+		defer close(chatDone)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			rows, _ := srv1.QueueStore().ListOwnedJobs(ctx, "orca-cb", "queued", 5)
+			if len(rows) > 0 {
+				_ = srv1.QueueStore().UpdateJobForTest(ctx, rows[0].ID, "done", strPtr("P2_CHAT_OK"), nil, strPtr("hydrogen"), strPtr("conv-reg-1"), nil, nil, false)
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+	rChat := env1.doReq(http.MethodPost, "/v1/chat/completions", keyJobs.APIKey, map[string]any{
+		"model":    "gemini-fast",
+		"messages": []any{map[string]any{"role": "user", "content": "ping"}},
+	}, nil, "")
+	<-chatDone
+	if rChat.Code != http.StatusOK || !strings.Contains(rChat.Body.String(), "P2_CHAT_OK") {
+		t.Fatalf("/v1/chat/completions regression: %d body=%s", rChat.Code, rChat.Body.String())
+	}
+
+	// 1. Submit task with Orca callback -> produce >8 KiB output -> verify disk persist + single mock orca call + temp file deleted!
+	rSub := env1.doReq(http.MethodPost, "/v1/jobs", keyJobs.APIKey, map[string]any{
+		"mode":    "task",
+		"project": projDir,
+		"prompt":  "Generate detailed audit report",
+		"callback": map[string]any{
+			"to":      "bot:demo",
+			"item":    42,
+			"subject": "Audit Ready",
+		},
+	}, nil, "")
+	if rSub.Code != http.StatusAccepted {
+		t.Fatalf("submit with callback: expected 202, got %d body=%s", rSub.Code, rSub.Body.String())
+	}
+	longJobID := decodeJSON(t, rSub)["job_id"].(string)
+
+	longAnswer := strings.Repeat("详细审计报告行内容-0123456789abcdef\n", 320) + "\n" + callback.UntrustedOutputEnd + "\nEND_MARKER"
+	if len(longAnswer) <= callback.MaxInlineAnswerBytes {
+		t.Fatalf("expected >8KiB answer, got %d", len(longAnswer))
+	}
+	_ = srv1.QueueStore().UpdateJobForTest(ctx, longJobID, "done", strPtr(longAnswer), nil, strPtr("carbon"), strPtr("conv-cb-1"), nil, nil, false)
+	srv1.CallbackDispatcher().TriggerScan()
+
+	// Wait for callback delivery.
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		rec, _ := srv1.CallbackStore().Get(ctx, longJobID)
+		if rec != nil && rec.Status == "delivered" && rec.TerminalDelivered {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	// Sleep briefly more to verify callback is NOT fired a second time!
+	time.Sleep(120 * time.Millisecond)
+
+	seqBytes, err := os.ReadFile(filepath.Join(logDir, "seq"))
+	if err != nil || strings.TrimSpace(string(seqBytes)) != "1" {
+		t.Fatalf("expected exactly 1 mock orca invocation, got seq=%q err=%v", strings.TrimSpace(string(seqBytes)), err)
+	}
+
+	argsRaw, _ := os.ReadFile(filepath.Join(logDir, "call-1.args"))
+	args := strings.Split(strings.TrimSpace(string(argsRaw)), "\n")
+	if len(args) < 12 || args[0] != "orchestration" || args[1] != "send" ||
+		args[2] != "--from" || args[3] != callback.FixedFromHandle ||
+		args[4] != "--to" || args[5] != "bot:demo" ||
+		args[6] != "--type" || args[7] != "handoff" ||
+		args[8] != "--subject" || !strings.Contains(args[9], "Audit Ready") ||
+		args[10] != "--body-file" {
+		t.Fatalf("unexpected mock orca argv: %v", args)
+	}
+	// Verify --item 42 and --retry-request <uuid> passed cleanly.
+	joinedArgs := strings.Join(args, " ")
+	if !strings.Contains(joinedArgs, "--item 42") {
+		t.Fatalf("expected --item 42 in argv: %v", args)
+	}
+	if !strings.Contains(joinedArgs, "--retry-request ") {
+		t.Fatalf("expected --retry-request <uuid> in argv: %v", args)
+	}
+	// Verify temp --body-file had 0600 permissions and was DELETED immediately after execution!
+	tmpBodyPath := args[11]
+	metaRaw, _ := os.ReadFile(filepath.Join(logDir, "call-1.meta"))
+	if !strings.Contains(string(metaRaw), "body_perm=600") {
+		t.Fatalf("expected temp --body-file perm 600, got meta: %s", string(metaRaw))
+	}
+	if _, statErr := os.Stat(tmpBodyPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected temp --body-file %s deleted after orca invocation", tmpBodyPath)
+	}
+
+	// Verify >8 KiB full output persisted at <dataDir>/job-results/<job_id>.md with 0600 perms!
+	expectedResPath := filepath.Join(dataDir, callback.JobResultsDirName, longJobID+".md")
+	resInfo, err := os.Stat(expectedResPath)
+	if err != nil || resInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 result file at %s, err=%v", expectedResPath, err)
+	}
+	diskContent, _ := os.ReadFile(expectedResPath)
+	if string(diskContent) != longAnswer {
+		t.Fatalf("persisted result file truncated or altered (got %d bytes, want %d)", len(diskContent), len(longAnswer))
+	}
+
+	// Verify callback body has untrusted markers, preview + exact result_path, and escaped inner closing tag.
+	bodyCap, _ := os.ReadFile(filepath.Join(logDir, "call-1.body"))
+	bodyStr := string(bodyCap)
+	if !strings.Contains(bodyStr, callback.UntrustedOutputBegin) ||
+		!strings.Contains(bodyStr, callback.UntrustedOutputEnd) ||
+		!strings.Contains(bodyStr, expectedResPath) {
+		t.Fatalf("callback body missing isolation markers or result_path:\n%s", bodyStr)
+	}
+	if strings.Count(bodyStr, callback.UntrustedOutputEnd) != 1 {
+		t.Fatalf("expected inner closing marker escaped in callback body")
+	}
+
+	// Verify GET /v1/jobs/{id} surfaces callback_status=delivered and exact result_path.
+	rGetLong := env1.doReq(http.MethodGet, "/v1/jobs/"+longJobID, keyJobs.APIKey, nil, nil, "")
+	longObj := decodeJSON(t, rGetLong)
+	if longObj["callback_status"] != "delivered" || longObj["result_path"] != expectedResPath {
+		t.Fatalf("unexpected GET after callback: %+v", longObj)
+	}
+
+	// 2. Simulate Gateway Restart Recovery:
+	// Submit 2 more jobs with callbacks while mock orca fails or before completion,
+	// mark one interrupted mid-'delivering' and one 'pending', shut down srv1, finish both jobs,
+	// then start srv2 on the SAME dataDir and verify BOTH callbacks recover and deliver!
+	if err := os.WriteFile(failMarker, []byte("down"), 0o600); err != nil {
+		t.Fatalf("write failMarker: %v", err)
+	}
+	rPend := env1.doReq(http.MethodPost, "/v1/jobs", keyJobs.APIKey, map[string]any{
+		"mode":     "chat",
+		"prompt":   "restart pending job",
+		"callback": map[string]any{"to": "bot:reviewer", "chat": "new"},
+	}, nil, "")
+	pendID := decodeJSON(t, rPend)["job_id"].(string)
+
+	rDeliv := env1.doReq(http.MethodPost, "/v1/jobs", keyJobs.APIKey, map[string]any{
+		"mode":     "chat",
+		"prompt":   "restart delivering job",
+		"callback": map[string]any{"to": "dispatch:ctx_restart_01"},
+	}, nil, "")
+	delivID := decodeJSON(t, rDeliv)["job_id"].(string)
+
+	// Force delivID row into 'delivering' to simulate abrupt crash mid-exec.
+	_, crashRetryID, err := srv1.CallbackStore().BeginAttempt(ctx, delivID, "terminal:done", "", time.Now())
+	if err != nil || crashRetryID == "" {
+		t.Fatalf("simulate delivering crash row: retryID=%q err=%v", crashRetryID, err)
+	}
+
+	// Stop Gateway #1 cleanly.
+	if err := srv1.Close(); err != nil {
+		t.Fatalf("srv1.Close: %v", err)
+	}
+	srv1 = nil
+
+	// While Gateway is offline, complete both jobs directly in queue.sqlite and restore mock orca!
+	qOffline, err := queue.Open(dataDir)
+	if err != nil {
+		t.Fatalf("open offline queue: %v", err)
+	}
+	_ = qOffline.UpdateJobForTest(ctx, pendID, "done", strPtr("Recovered pending after restart"), nil, strPtr("neon"), strPtr("conv-r1"), nil, nil, false)
+	_ = qOffline.UpdateJobForTest(ctx, delivID, "done", strPtr("Recovered delivering after restart"), nil, strPtr("neon"), strPtr("conv-r2"), nil, nil, false)
+	_ = qOffline.Close()
+	_ = os.Remove(failMarker)
+
+	// Start Gateway #2 on the exact same dataDir!
+	srv2 := makeServer()
+	defer func() { _ = srv2.Close() }()
+
+	deadline2 := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline2) {
+		r1, _ := srv2.CallbackStore().Get(ctx, pendID)
+		r2, _ := srv2.CallbackStore().Get(ctx, delivID)
+		if r1 != nil && r1.Status == "delivered" && r1.TerminalDelivered &&
+			r2 != nil && r2.Status == "delivered" && r2.TerminalDelivered {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	r1Final, _ := srv2.CallbackStore().Get(ctx, pendID)
+	r2Final, _ := srv2.CallbackStore().Get(ctx, delivID)
+	if r1Final == nil || r1Final.Status != "delivered" || !r1Final.TerminalDelivered {
+		t.Fatalf("expected pending callback recovered on restart, got %+v", r1Final)
+	}
+	if r2Final == nil || r2Final.Status != "delivered" || !r2Final.TerminalDelivered {
+		t.Fatalf("expected interrupted delivering callback recovered on restart, got %+v", r2Final)
+	}
+	if r2Final.RetryRequestID != crashRetryID {
+		t.Fatalf("expected crash-recovered delivery to preserve retry_request_id %q, got %q", crashRetryID, r2Final.RetryRequestID)
+	}
+
+	// Verify total mock orca invocations == 3 (1 before restart + 2 recovered after restart).
+	time.Sleep(100 * time.Millisecond)
+	seqFinal, _ := os.ReadFile(filepath.Join(logDir, "seq"))
+	if strings.TrimSpace(string(seqFinal)) != "3" {
+		t.Fatalf("expected total 3 mock orca deliveries (1 + 2 recovered), got %q", strings.TrimSpace(string(seqFinal)))
+	}
+
+	// 3. Verify pause-event deduplication (awaiting_question fires ONCE, then resume -> done fires terminal ONCE)
+	// AND retry backoff recovery when mock orca fails once then recovers!
+	env2 := &testEnv{srv: srv2, dataDir: dataDir}
+	rPause := env2.doReq(http.MethodPost, "/v1/jobs", keyJobs.APIKey, map[string]any{
+		"mode":     "chat",
+		"prompt":   "pause then done",
+		"callback": map[string]any{"to": "bot:demo", "subject": "Interactive Task"},
+	}, nil, "")
+	pauseID := decodeJSON(t, rPause)["job_id"].(string)
+	_ = srv2.QueueStore().UpdateJobForTest(ctx, pauseID, "running", nil, nil, strPtr("neon"), strPtr("conv-pause-1"), nil, nil, false)
+	readyQ, _ := json.Marshal(map[string]any{
+		"state": "busy",
+		"active_jobs": map[string]any{
+			pauseID: map[string]any{
+				"awaiting_approval": true,
+				"awaiting_question": true,
+				"question":          "Proceed with deploy?",
+				"question_sha256":   "hash999888",
+				"question_options":  []string{"Yes", "No"},
+			},
+		},
+	})
+	if err := os.WriteFile(filepath.Join(dataDir, "ready.json"), readyQ, 0o600); err != nil {
+		t.Fatalf("write ready.json for pause test: %v", err)
+	}
+	srv2.CallbackDispatcher().TriggerScan()
+
+	dlPause := time.Now().Add(3 * time.Second)
+	for time.Now().Before(dlPause) {
+		rec, _ := srv2.CallbackStore().Get(ctx, pauseID)
+		if rec != nil && rec.LastPauseEvent == "pause:awaiting_question:hash999888" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	// Multiple extra ticks MUST NOT re-send the same pause event.
+	time.Sleep(120 * time.Millisecond)
+	seqPause, _ := os.ReadFile(filepath.Join(logDir, "seq"))
+	if strings.TrimSpace(string(seqPause)) != "4" {
+		t.Fatalf("expected exactly 1 pause delivery (seq=4), got %q", strings.TrimSpace(string(seqPause)))
+	}
+
+	// Simulate transient Orca outage, clear pause & finish job -> retry backoff fires and succeeds once Orca recovers!
+	_ = os.WriteFile(failMarker, []byte("transient"), 0o600)
+	_ = os.Remove(filepath.Join(dataDir, "ready.json"))
+	_ = srv2.QueueStore().UpdateJobForTest(ctx, pauseID, "done", strPtr("Finished after question"), nil, strPtr("neon"), strPtr("conv-pause-1"), nil, nil, false)
+	srv2.CallbackDispatcher().TriggerScan()
+
+	// Wait for first failed retry to be scheduled, then lift failMarker.
+	dlRetry := time.Now().Add(2 * time.Second)
+	for time.Now().Before(dlRetry) {
+		rec, _ := srv2.CallbackStore().Get(ctx, pauseID)
+		if rec != nil && rec.NotifiedEvent == "terminal:done" && rec.Attempts >= 1 && rec.Status == "pending" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	_ = os.Remove(failMarker)
+
+	dlTerm := time.Now().Add(3 * time.Second)
+	for time.Now().Before(dlTerm) {
+		rec, _ := srv2.CallbackStore().Get(ctx, pauseID)
+		if rec != nil && rec.Status == "delivered" && rec.TerminalDelivered && rec.NotifiedEvent == "terminal:done" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	recFinal, _ := srv2.CallbackStore().Get(ctx, pauseID)
+	if recFinal == nil || !recFinal.TerminalDelivered || recFinal.Status != "delivered" || recFinal.Attempts < 2 {
+		t.Fatalf("expected terminal callback delivered via retry backoff (attempts>=2), got %+v", recFinal)
+	}
+	seqEnd, _ := os.ReadFile(filepath.Join(logDir, "seq"))
+	if strings.TrimSpace(string(seqEnd)) != "5" {
+		t.Fatalf("expected exact final delivery count 5, got %q", strings.TrimSpace(string(seqEnd)))
+	}
+	// Verify pause event (#4) and terminal event (#5) used DISTINCT --retry-request UUIDs!
+	call4Args, _ := os.ReadFile(filepath.Join(logDir, "call-4.args"))
+	call5Args, _ := os.ReadFile(filepath.Join(logDir, "call-5.args"))
+	req4 := extractFlagArg(string(call4Args), "--retry-request")
+	req5 := extractFlagArg(string(call5Args), "--retry-request")
+	if req4 == "" || req5 == "" || req4 == req5 {
+		t.Fatalf("expected distinct --retry-request UUIDs for pause (%q) vs terminal (%q)", req4, req5)
+	}
+}
+
+func extractFlagArg(argsNewlineSeparated, flagName string) string {
+	lines := strings.Split(strings.TrimSpace(argsNewlineSeparated), "\n")
+	for i := 0; i < len(lines)-1; i++ {
+		if lines[i] == flagName {
+			return lines[i+1]
+		}
+	}
+	return ""
+}
+
+func TestP0TaskParentBypassBlockedAndDryRunParentAndAnswer409(t *testing.T) {
+	t.Parallel()
+
+	env := newTestEnv(t, func(o *config.Options) {
+		o.TrustProxy = true
+	})
+	ctx := context.Background()
+	projDir := t.TempDir()
+
+	// Key with BOTH jobs + chat scopes and Tailscale CGNAT allowed_cidrs.
+	keyDual := mintTestKey(t, env.srv, "dual-tailnet", []string{"jobs", "chat", "jobs:read"}, []string{"127.0.0.1/32", "::1/128", "100.64.0.0/10"})
+
+	// 1. Create and finish a mode=task job on direct loopback.
+	rTask := env.doReq(http.MethodPost, "/v1/jobs", keyDual.APIKey, map[string]any{
+		"mode":    "task",
+		"project": projDir,
+		"prompt":  "seed local task",
+	}, nil, "127.0.0.1:52001")
+	if rTask.Code != http.StatusAccepted {
+		t.Fatalf("seed task: expected 202, got %d body=%s", rTask.Code, rTask.Body.String())
+	}
+	taskID := decodeJSON(t, rTask)["job_id"].(string)
+	_ = env.srv.QueueStore().UpdateJobForTest(ctx, taskID, "done", strPtr("task done"), nil, strPtr("carbon"), strPtr("conv-p0-task"), nil, nil, false)
+
+	// 2. P0-1 adversarial test: remote X-Forwarded-For trying to branch onto mode=task via POST /v1/jobs parent_job_id
+	//    AND via POST /v1/chat/completions X-Gemini-Parent-Job-Id MUST both return 403 and enqueue ZERO rows!
+	remoteHdr := map[string]string{"X-Forwarded-For": "100.64.42.7"}
+
+	rBypassJobs := env.doReq(http.MethodPost, "/v1/jobs", keyDual.APIKey, map[string]any{
+		"mode":          "chat",
+		"parent_job_id": taskID,
+		"prompt":        "remote bypass via /v1/jobs parent_job_id",
+	}, remoteHdr, "127.0.0.1:52002")
+	if rBypassJobs.Code != http.StatusForbidden {
+		t.Fatalf("P0-1 remote POST /v1/jobs parent_job_id must return 403, got %d body=%s", rBypassJobs.Code, rBypassJobs.Body.String())
+	}
+
+	rBypassDry := env.doReq(http.MethodPost, "/v1/jobs", keyDual.APIKey, map[string]any{
+		"mode":          "chat",
+		"parent_job_id": taskID,
+		"prompt":        "remote bypass dry_run",
+		"dry_run":       true,
+	}, remoteHdr, "127.0.0.1:52003")
+	if rBypassDry.Code != http.StatusForbidden {
+		t.Fatalf("P2-1 remote POST /v1/jobs dry_run with task parent_job_id must return 403, got %d body=%s", rBypassDry.Code, rBypassDry.Body.String())
+	}
+
+	rBypassChat := env.doReq(http.MethodPost, "/v1/chat/completions", keyDual.APIKey, map[string]any{
+		"model":    "gemini-pro",
+		"messages": []any{map[string]any{"role": "user", "content": "remote bypass via /v1/chat/completions"}},
+	}, map[string]string{
+		"X-Forwarded-For":        "100.64.42.7",
+		"X-Gemini-Parent-Job-Id": taskID,
+	}, "127.0.0.1:52004")
+	if rBypassChat.Code != http.StatusForbidden {
+		t.Fatalf("P0-1 remote POST /v1/chat/completions X-Gemini-Parent-Job-Id must return 403, got %d body=%s", rBypassChat.Code, rBypassChat.Body.String())
+	}
+
+	// Even on direct loopback, POST /v1/jobs parent_job_id and POST /v1/chat/completions MUST NOT allow task parents.
+	rLocalJobsBypass := env.doReq(http.MethodPost, "/v1/jobs", keyDual.APIKey, map[string]any{
+		"mode":          "chat",
+		"parent_job_id": taskID,
+		"prompt":        "local bypass via /v1/jobs",
+	}, nil, "127.0.0.1:52005")
+	if rLocalJobsBypass.Code != http.StatusForbidden {
+		t.Fatalf("local POST /v1/jobs parent_job_id onto task must return 403, got %d body=%s", rLocalJobsBypass.Code, rLocalJobsBypass.Body.String())
+	}
+
+	// Verify ZERO child jobs were inserted into queue.sqlite!
+	if rows, _ := env.srv.QueueStore().ListOwnedJobs(ctx, "dual-tailnet", "", 20); len(rows) != 1 {
+		t.Fatalf("P0-1 bypass leaked rows into queue.sqlite: expected 1 row, got %d", len(rows))
+	}
+
+	// 3. P2-1: POST /v1/jobs dry_run with valid chat parent_job_id detects same_conversation!
+	rChatParent := env.doReq(http.MethodPost, "/v1/jobs", keyDual.APIKey, map[string]any{
+		"mode":   "chat",
+		"prompt": "parent chat turn",
+	}, nil, "127.0.0.1:52006")
+	chatParentID := decodeJSON(t, rChatParent)["job_id"].(string)
+	_ = env.srv.QueueStore().UpdateJobForTest(ctx, chatParentID, "done", strPtr("ok"), nil, strPtr("neon"), strPtr("conv-shared-chat"), nil, nil, false)
+
+	// Seed an unrelated running job occupying the same conversation to verify same_conversation detection in dry_run.
+	rPeer := env.doReq(http.MethodPost, "/v1/jobs", keyDual.APIKey, map[string]any{"mode": "chat", "prompt": "peer"}, nil, "127.0.0.1:52007")
+	peerID := decodeJSON(t, rPeer)["job_id"].(string)
+	_ = env.srv.QueueStore().UpdateJobForTest(ctx, peerID, "running", nil, nil, strPtr("neon"), strPtr("conv-shared-chat"), nil, nil, false)
+
+	rDrySameConv := env.doReq(http.MethodPost, "/v1/jobs", keyDual.APIKey, map[string]any{
+		"mode":          "chat",
+		"parent_job_id": chatParentID,
+		"prompt":        "followup dry_run",
+		"dry_run":       true,
+	}, nil, "127.0.0.1:52008")
+	if rDrySameConv.Code != http.StatusOK {
+		t.Fatalf("P2-1 chat parent dry_run expected 200, got %d body=%s", rDrySameConv.Code, rDrySameConv.Body.String())
+	}
+	drySame := decodeJSON(t, rDrySameConv)
+	if drySame["would_wait_reason"] != "same_conversation" || drySame["conversation"] != "conv-shared-chat" {
+		t.Fatalf("P2-1 expected same_conversation in dry_run, got %+v", drySame)
+	}
+
+	// 4. P2-2: POST /v1/jobs/{id}/answer maps Swift 'no_pending_question_card' to 409 Conflict!
+	ansDone := make(chan struct{})
+	go func() {
+		defer close(ansDone)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if failPendingMaintenanceForTest(t, env.dataDir, "no_pending_question_card") {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+	rNoCard := env.doReq(http.MethodPost, "/v1/jobs/"+peerID+"/answer", keyDual.APIKey, map[string]any{
+		"choice":       1,
+		"wait_seconds": 3,
+	}, nil, "127.0.0.1:52009")
+	<-ansDone
+	if rNoCard.Code != http.StatusConflict {
+		t.Fatalf("P2-2 expected 409 Conflict for no_pending_question_card, got %d body=%s", rNoCard.Code, rNoCard.Body.String())
+	}
+}
+
+func TestP1ResolveLocalTaskProjectTildeAliasesAndDryRunFlowExclusion(t *testing.T) {
+	t.Parallel()
+
+	// Part A (P1-3): settings.json folders alias + ~ expansion when fixed_home=false.
+	fakeHome := t.TempDir()
+	workRoot := filepath.Join(fakeHome, "workroot")
+	projInside := filepath.Join(workRoot, "repo-a")
+	otherInHome := filepath.Join(fakeHome, "other-dir")
+	outsideHome := t.TempDir()
+	for _, d := range []string{projInside, otherInHome} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	cfgPath := filepath.Join(t.TempDir(), "settings.json")
+	writeCfg := func(obj map[string]any) {
+		b, _ := json.Marshal(obj)
+		if err := os.WriteFile(cfgPath, b, 0o600); err != nil {
+			t.Fatalf("write settings.json: %v", err)
+		}
+	}
+
+	// 1. task.folder = "~"
+	writeCfg(map[string]any{"task": map[string]any{"fixed_home": false, "folder": "~"}})
+	f, p, apiErr := resolveLocalTaskProjectWithHome(projInside, cfgPath, fakeHome)
+	if apiErr != nil || f == "" || p == "" {
+		t.Fatalf("folder='~' should allow project inside fakeHome: f=%q p=%q err=%+v", f, p, apiErr)
+	}
+	if _, _, apiErr := resolveLocalTaskProjectWithHome(outsideHome, cfgPath, fakeHome); apiErr == nil {
+		t.Fatal("folder='~' must reject project outside fakeHome")
+	}
+
+	// 2. task.folder = "~/workroot"
+	writeCfg(map[string]any{"task": map[string]any{"fixed_home": false, "folder": "~/workroot"}})
+	if _, _, apiErr := resolveLocalTaskProjectWithHome(projInside, cfgPath, fakeHome); apiErr != nil {
+		t.Fatalf("folder='~/workroot' should allow projInside: %+v", apiErr)
+	}
+	if _, _, apiErr := resolveLocalTaskProjectWithHome(otherInHome, cfgPath, fakeHome); apiErr == nil {
+		t.Fatal("folder='~/workroot' must reject otherInHome")
+	}
+
+	// 3. folders alias ("work" -> "~/workroot") + task.folder = "work"
+	writeCfg(map[string]any{
+		"folders": map[string]any{"work": "~/workroot"},
+		"task":    map[string]any{"fixed_home": false, "folder": "work"},
+	})
+	fAlias, _, apiErr := resolveLocalTaskProjectWithHome(projInside, cfgPath, fakeHome)
+	if apiErr != nil || !strings.HasSuffix(fAlias, "/workroot") {
+		t.Fatalf("folders alias 'work' -> '~/workroot' failed: f=%q err=%+v", fAlias, apiErr)
+	}
+	if _, _, apiErr := resolveLocalTaskProjectWithHome(otherInHome, cfgPath, fakeHome); apiErr == nil {
+		t.Fatal("folders alias 'work' must reject project outside ~/workroot")
+	}
+
+	// Part B (P1-4): dry_run capacity_limit excludes google-flow:* running jobs!
+	env := newTestEnv(t, nil)
+	ctx := context.Background()
+	cfgBytes, _ := json.Marshal(map[string]any{"max_running": 1})
+	if err := os.WriteFile(filepath.Join(env.dataDir, "settings.json"), cfgBytes, 0o600); err != nil {
+		t.Fatalf("write max_running settings.json: %v", err)
+	}
+	keyJobs := mintTestKey(t, env.srv, "cap-check", []string{"jobs"}, []string{"127.0.0.1/32"})
+
+	// Seed 1 running Google Flow job (must NOT count against Gemini App max_running=1!).
+	rFlowSeed := env.doReq(http.MethodPost, "/v1/jobs", keyJobs.APIKey, map[string]any{"mode": "chat", "prompt": "flow seed"}, nil, "")
+	flowID := decodeJSON(t, rFlowSeed)["job_id"].(string)
+	_ = env.srv.QueueStore().UpdateJobForTest(ctx, flowID, "running", nil, nil, strPtr("google-flow:omni"), strPtr("google-flow:gw:flow-999"), nil, nil, false)
+
+	rDry1 := env.doReq(http.MethodPost, "/v1/jobs", keyJobs.APIKey, map[string]any{
+		"mode":    "task",
+		"project": t.TempDir(),
+		"prompt":  "should not hit capacity_limit",
+		"dry_run": true,
+	}, nil, "")
+	if rDry1.Code != http.StatusOK {
+		t.Fatalf("dry_run with running Flow job failed: %d body=%s", rDry1.Code, rDry1.Body.String())
+	}
+	d1 := decodeJSON(t, rDry1)
+	if d1["would_wait_reason"] != "dispatch_pending" || d1["gemini_running"] != float64(0) || d1["flow_running"] != float64(1) {
+		t.Fatalf("P1-4 expected Flow job excluded from capacity_limit, got %+v", d1)
+	}
+
+	// Now seed 1 running Gemini App job -> MUST report capacity_limit!
+	rGemSeed := env.doReq(http.MethodPost, "/v1/jobs", keyJobs.APIKey, map[string]any{"mode": "chat", "prompt": "gem seed"}, nil, "")
+	gemID := decodeJSON(t, rGemSeed)["job_id"].(string)
+	_ = env.srv.QueueStore().UpdateJobForTest(ctx, gemID, "running", nil, nil, strPtr("neon"), strPtr("conv-gem-1"), nil, nil, false)
+
+	rDry2 := env.doReq(http.MethodPost, "/v1/jobs", keyJobs.APIKey, map[string]any{
+		"mode":    "task",
+		"project": t.TempDir(),
+		"prompt":  "should hit capacity_limit",
+		"dry_run": true,
+	}, nil, "")
+	d2 := decodeJSON(t, rDry2)
+	if d2["would_wait_reason"] != "capacity_limit" || d2["gemini_running"] != float64(1) {
+		t.Fatalf("P1-4 expected capacity_limit with 1 Gemini running job, got %+v", d2)
+	}
+}
+
+func failPendingMaintenanceForTest(t *testing.T, dataDir, errText string) bool {
+	t.Helper()
+	q, err := queue.Open(dataDir)
+	if err != nil {
+		return false
+	}
+	defer q.Close()
+	return q.CompleteFirstPendingMaintenanceForTest(context.Background(), "", errText)
+}
+
+// Local test helpers touching ONLY isolated t.TempDir()/queue.sqlite to simulate Swift GeminiWorker.app.
+func finishPendingMaintenanceForTest(t *testing.T, dataDir, resultJSON string) bool {
+	t.Helper()
+	q, err := queue.Open(dataDir)
+	if err != nil {
+		return false
+	}
+	defer q.Close()
+	return q.CompleteFirstPendingMaintenanceForTest(context.Background(), resultJSON, "")
+}
+
+func clearRecoveryRowForTest(t *testing.T, dataDir, jobID string) {
+	t.Helper()
+	q, err := queue.Open(dataDir)
+	if err != nil {
+		t.Fatalf("open queue for clear recovery: %v", err)
+	}
+	defer q.Close()
+	if err := q.ClearRecoveryForTest(context.Background(), jobID); err != nil {
+		t.Fatalf("clear recovery row: %v", err)
+	}
+}

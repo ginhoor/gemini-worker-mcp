@@ -60,6 +60,8 @@ var (
 		"videos":     {},
 		"media":      {},
 		"jobs":       {},
+		"local_jobs": {},
+		"jobs:admin": {},
 		"jobs:read":  {},
 		"usage:read": {},
 		"read":       {},
@@ -168,8 +170,12 @@ func (r Record) HasScope(target string) bool {
 			if cur == "media" {
 				return true
 			}
+		case "jobs", "local_jobs":
+			if cur == "jobs" || cur == "local_jobs" || cur == "jobs:admin" {
+				return true
+			}
 		case "jobs:read":
-			if cur == "read" || cur == "jobs" {
+			if cur == "read" || cur == "jobs" || cur == "local_jobs" || cur == "jobs:admin" {
 				return true
 			}
 		case "usage:read":
@@ -179,6 +185,17 @@ func (r Record) HasScope(target string) bool {
 		}
 	}
 	return false
+}
+
+// HasLocalJobsScope returns true when the key is authorized for loopback async job orchestration
+// (mode=task, callbacks, force-cancel, interactive answer, and read-only recover).
+func (r Record) HasLocalJobsScope() bool {
+	return r.HasScope("jobs")
+}
+
+// HasJobsAdminScope returns true ONLY when the key has explicit cross-key jobs:admin scope.
+func (r Record) HasJobsAdminScope() bool {
+	return r.HasScope("jobs:admin")
 }
 
 // CanCancelJobs returns true when the key has any job-mutation scope.
@@ -301,7 +318,7 @@ func ParseScopes(rawList []string) ([]string, error) {
 				continue
 			}
 			if _, ok := validScopes[s]; !ok {
-				return nil, fmt.Errorf("invalid scope %q: supported scopes are chat, images, videos, media, jobs, jobs:read, usage:read, read", s)
+				return nil, fmt.Errorf("invalid scope %q: supported scopes are chat, images, videos, media, jobs, local_jobs, jobs:admin, jobs:read, usage:read, read", s)
 			}
 			if _, dup := seen[s]; !dup {
 				seen[s] = struct{}{}

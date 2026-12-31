@@ -7,10 +7,13 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/media"
 	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/queue"
@@ -63,6 +66,8 @@ var (
 	idemKeyRx     = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 	aspectRatioRx = regexp.MustCompile(`^[1-9][0-9]{0,2}:[1-9][0-9]{0,2}$`)
 	safeJobIDRx   = regexp.MustCompile(`^[A-Za-z0-9_-]{1,96}$`)
+	anchorHashRx  = regexp.MustCompile(`^[A-Za-z0-9_-]{4,128}$`)
+	validThinking = map[string]struct{}{"low": {}, "medium": {}, "high": {}}
 )
 
 func checkForbiddenTopLevelFields(body map[string]any) *apiError {
@@ -77,6 +82,276 @@ func checkForbiddenTopLevelFields(body map[string]any) *apiError {
 		}
 	}
 	return nil
+}
+
+// checkForbiddenJobTopLevelFields blocks dangerous local-filesystem/URL parameters on /v1/jobs
+// while allowing 'mode' and 'project' to be gated separately by loopback + 'jobs' scope checks.
+func checkForbiddenJobTopLevelFields(body map[string]any) *apiError {
+	keys := make([]string, 0, len(body))
+	for k := range body {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if k == "mode" || k == "project" {
+			continue
+		}
+		if _, bad := forbiddenTopLevelFields[k]; bad {
+			return errBadRequest("forbidden_parameter", k, fmt.Sprintf("Parameter '%s' is strictly disabled on the HTTP API Gateway.", k))
+		}
+	}
+	return nil
+}
+
+func extractIdempotencyOrRequestID(headers http.Header, body map[string]any) (string, *apiError) {
+	headerIdem, apiErr := validateIdempotencyKey(headers.Get("Idempotency-Key"))
+	if apiErr != nil {
+		return "", apiErr
+	}
+	var bodyIdem, bodyReqID string
+	if raw, ok := body["idempotency_key"]; ok && raw != nil {
+		s, ok := raw.(string)
+		if !ok {
+			return "", errBadRequest("invalid_idempotency_key", "idempotency_key", "idempotency_key must be a string.")
+		}
+		bodyIdem, apiErr = validateIdempotencyKey(s)
+		if apiErr != nil {
+			return "", apiErr
+		}
+	}
+	if raw, ok := body["request_id"]; ok && raw != nil {
+		s, ok := raw.(string)
+		if !ok {
+			return "", errBadRequest("invalid_idempotency_key", "request_id", "request_id must be a string.")
+		}
+		bodyReqID, apiErr = validateIdempotencyKey(s)
+		if apiErr != nil {
+			return "", apiErr
+		}
+	}
+	chosen := headerIdem
+	for _, cand := range []string{bodyIdem, bodyReqID} {
+		if cand == "" {
+			continue
+		}
+		if chosen != "" && chosen != cand {
+			return "", errBadRequest("invalid_idempotency_key", "request_id", "Idempotency-Key, idempotency_key, and request_id must match when multiple are provided.")
+		}
+		chosen = cand
+	}
+	return chosen, nil
+}
+
+func parseTimeoutSeconds(body map[string]any) (int, *apiError) {
+	timeoutSec := 600
+	hasTimeoutSec := false
+	if rawTimeout, ok := body["timeout_seconds"]; ok && rawTimeout != nil {
+		tVal, ok := asStrictInt(rawTimeout)
+		if !ok || tVal < 30 || tVal > 3600 {
+			return 0, errBadRequest("invalid_parameter", "timeout_seconds", "Parameter 'timeout_seconds' must be an integer between 30 and 3600.")
+		}
+		timeoutSec = tVal
+		hasTimeoutSec = true
+	}
+	if rawTimeout, ok := body["timeout"]; ok && rawTimeout != nil {
+		tVal, ok := asStrictInt(rawTimeout)
+		if !ok || tVal < 30 || tVal > 3600 {
+			return 0, errBadRequest("invalid_parameter", "timeout", "Parameter 'timeout' must be an integer between 30 and 3600.")
+		}
+		if hasTimeoutSec && tVal != timeoutSec {
+			return 0, errBadRequest("invalid_parameter", "timeout", "Parameters 'timeout' and 'timeout_seconds' must match when both are provided.")
+		}
+		timeoutSec = tVal
+	}
+	return timeoutSec, nil
+}
+
+func isSubpath(child, parent string) bool {
+	if child == parent {
+		return true
+	}
+	prefix := parent
+	if !strings.HasSuffix(prefix, "/") {
+		prefix += "/"
+	}
+	return strings.HasPrefix(child, prefix)
+}
+
+func expandHomeDir(p, homeDir string) string {
+	if p == "~" {
+		if homeDir != "" {
+			return homeDir
+		}
+		return p
+	}
+	if strings.HasPrefix(p, "~/") {
+		if homeDir != "" {
+			return filepath.Join(homeDir, p[2:])
+		}
+	}
+	return p
+}
+
+// resolveLocalTaskProject validates a local absolute directory for mode='task' and computes
+// (folder, project) compatible with Swift GeminiWorker.app's fixed_home / task.folder invariants.
+func resolveLocalTaskProject(rawProject, configPath string) (folder string, project string, apiErr *apiError) {
+	home, _ := os.UserHomeDir()
+	return resolveLocalTaskProjectWithHome(rawProject, configPath, home)
+}
+
+func resolveLocalTaskProjectWithHome(rawProject, configPath, rawHome string) (folder string, project string, apiErr *apiError) {
+	trimmed := strings.TrimSpace(rawProject)
+	if trimmed == "" {
+		return "", "", errBadRequest("invalid_parameter", "project", "Parameter 'project' is required when mode='task'.")
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7F {
+			return "", "", errBadRequest("invalid_parameter", "project", "Parameter 'project' must not contain control characters.")
+		}
+	}
+	if !strings.HasPrefix(trimmed, "/") {
+		return "", "", errBadRequest("invalid_parameter", "project", "Parameter 'project' must be an existing absolute local directory path.")
+	}
+	info, err := os.Stat(trimmed)
+	if err != nil || !info.IsDir() {
+		return "", "", errBadRequest("invalid_parameter", "project", "Parameter 'project' must be an existing absolute local directory.")
+	}
+	resolved, err := filepath.EvalSymlinks(trimmed)
+	if err != nil || strings.TrimSpace(resolved) == "" {
+		resolved = filepath.Clean(trimmed)
+	} else {
+		resolved = filepath.Clean(resolved)
+	}
+	if resolved == "/" {
+		return "", "", errBadRequest("invalid_parameter", "project", "Parameter 'project' cannot be the filesystem root '/'.")
+	}
+	for _, r := range resolved {
+		if r < 0x20 || r == 0x7F {
+			return "", "", errBadRequest("invalid_parameter", "project", "Resolved project path contains invalid control characters.")
+		}
+	}
+
+	homeResolved := ""
+	if trimmedHome := strings.TrimSpace(rawHome); trimmedHome != "" {
+		if rHome, err := filepath.EvalSymlinks(trimmedHome); err == nil && rHome != "" && rHome != "/" {
+			homeResolved = filepath.Clean(rHome)
+		} else if trimmedHome != "/" {
+			homeResolved = filepath.Clean(trimmedHome)
+		}
+	}
+
+	cfg := queue.ReadJSONFileMap(configPath)
+	var taskCfg map[string]any
+	var aliases map[string]any
+	if cfg != nil {
+		taskCfg, _ = cfg["task"].(map[string]any)
+		aliases, _ = cfg["folders"].(map[string]any)
+	}
+
+	if taskCfg != nil {
+		if fixedHome, hasFixed := taskCfg["fixed_home"].(bool); hasFixed && fixedHome {
+			if homeResolved == "" {
+				return "", "", errBadRequest("invalid_parameter", "project", "Unable to resolve service user home directory.")
+			}
+			if !isSubpath(resolved, homeResolved) {
+				return "", "", errBadRequest("invalid_parameter", "project", "Project directory is outside the configured Gemini Task root directory.")
+			}
+			return homeResolved, resolved, nil
+		}
+		if rawRoot, ok := taskCfg["folder"].(string); ok && strings.TrimSpace(rawRoot) != "" {
+			rootSpec := strings.TrimSpace(rawRoot)
+			// Mirror Swift WorkerClient.resolveDirectory: look up settings.json `folders` alias first, then expand `~`.
+			if aliases != nil {
+				if aliasTarget, ok := aliases[rootSpec].(string); ok && strings.TrimSpace(aliasTarget) != "" {
+					rootSpec = strings.TrimSpace(aliasTarget)
+				}
+			}
+			rootExpanded := expandHomeDir(rootSpec, homeResolved)
+			if !strings.HasPrefix(rootExpanded, "/") {
+				return "", "", errBadRequest("invalid_parameter", "project", "Configured Gemini Task folder must resolve to an existing absolute directory.")
+			}
+			rootInfo, statErr := os.Stat(rootExpanded)
+			if statErr != nil || !rootInfo.IsDir() {
+				return "", "", errBadRequest("invalid_parameter", "project", "Configured Gemini Task folder does not exist or is not a directory.")
+			}
+			rootClean := filepath.Clean(rootExpanded)
+			if rRoot, err := filepath.EvalSymlinks(rootExpanded); err == nil && strings.TrimSpace(rRoot) != "" {
+				rootClean = filepath.Clean(rRoot)
+			}
+			if rootClean == "/" {
+				return "", "", errBadRequest("invalid_parameter", "project", "Configured Gemini Task folder cannot be the filesystem root '/'.")
+			}
+			if !isSubpath(resolved, rootClean) {
+				return "", "", errBadRequest("invalid_parameter", "project", "Project directory is outside the configured Gemini Task folder.")
+			}
+			return rootClean, resolved, nil
+		}
+		return resolved, resolved, nil
+	}
+
+	// No settings.json present (e.g., isolated test data-dir): mirror fixed_home when project is under $HOME,
+	// otherwise attach project itself as folder so Swift Queue.swift's project-inside-folder invariant holds.
+	if homeResolved != "" && isSubpath(resolved, homeResolved) {
+		return homeResolved, resolved, nil
+	}
+	return resolved, resolved, nil
+}
+
+func containsCJK(s string) bool {
+	for _, r := range s {
+		if unicode.In(r, unicode.Han) {
+			return true
+		}
+	}
+	return false
+}
+
+// formatProjectPrompt mirrors Swift WorkerClient.projectPrompt so Gemini Desktop tasks receive
+// the exact project directory anchor and respect the 24000-unit length bound.
+func formatProjectPrompt(prompt, project, configPath string) (string, error) {
+	if strings.TrimSpace(project) == "" {
+		return prompt, nil
+	}
+	quotedBytes, err := json.Marshal(project)
+	if err != nil {
+		return "", err
+	}
+	quotedProject := string(quotedBytes)
+	useZH := containsCJK(prompt)
+	if cfg := queue.ReadJSONFileMap(configPath); cfg != nil {
+		if lang, ok := cfg["language"].(string); ok {
+			l := strings.ToLower(strings.TrimSpace(lang))
+			if strings.HasPrefix(l, "zh") {
+				useZH = true
+			} else if strings.HasPrefix(l, "en") {
+				useZH = false
+			}
+		}
+	}
+	var prefix string
+	if useZH {
+		prefix = fmt.Sprintf(
+			"当前项目目录：%s。以此为工作起点，按项目目录解析相对路径，先遵循适用的 AGENTS.md。"+
+				"关联目录是服务用户主目录或指定父目录，项目目录不缩小关联范围。"+
+				"按本次派单范围访问相关项目，访问其他项目时遵循其适用规则。"+
+				"如需额外系统权限，或遇到路径/分支/范围需要确认，请勿弹出交互式提问卡片，直接以纯文本说明现状与可选方案并交回派单方。\n\n",
+			quotedProject,
+		)
+	} else {
+		prefix = fmt.Sprintf(
+			"Current project directory: %s. "+
+				"Use this as your working starting point, resolve relative paths from it, and follow any applicable AGENTS.md first. "+
+				"The attached folder is the user's home or specified parent directory and is not narrowed by the project directory. "+
+				"Access related projects as needed for this task while following their rules. "+
+				"If additional macOS permissions are required or path/branch/scope choices need confirmation, do not open an interactive question card; reply in plain text with the status and options for the caller.\n\n",
+			quotedProject,
+		)
+	}
+	combined := prefix + prompt
+	if queue.UTF16Len(combined) > queue.MaxPromptChars {
+		return "", queue.ErrContextLengthExceeded
+	}
+	return combined, nil
 }
 
 func validatePromptSafety(text, param string) *apiError {

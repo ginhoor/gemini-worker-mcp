@@ -253,6 +253,8 @@ func (s *Server) mapEnqueueError(err error, key keystore.Record, parentJobID str
 		return errNotFound("job_not_found", fmt.Sprintf("Parent job '%s' not found.", parentJobID))
 	case queue.ErrParentNotReady:
 		return errConflict("parent_job_not_ready", "parent_job_id", "Parent job must be in 'done' state with an active Gemini chat conversation.")
+	case queue.ErrTaskParentForbidden:
+		return errForbidden("task_parent_forbidden", "Follow-ups on mode='task' jobs are strictly restricted to POST /v1/jobs/{id}/followup over direct loopback with 'jobs' scope.")
 	case queue.ErrConversationBranched:
 		return errConflict("conversation_already_branched", "parent_job_id", fmt.Sprintf("Parent job '%s' already has a follow-up turn; continue from the latest job ID.", parentJobID))
 	case queue.ErrContextLengthExceeded:

@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/callback"
 	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/config"
 	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/flow"
 	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/keystore"
@@ -130,6 +131,8 @@ type Server struct {
 	opts          config.Options
 	keyStore      *keystore.Store
 	queueStore    *queue.Store
+	cbStore       *callback.Store
+	cbDispatcher  *callback.Dispatcher
 	flowClient    *flow.Client
 	fail2ban      *security.IPFail2Ban
 	rateLimiter   *security.RateLimiter
@@ -166,6 +169,11 @@ func New(opts config.Options) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open queue store: %w", err)
 	}
+	cbStore, err := callback.Open(opts.DataDir)
+	if err != nil {
+		_ = qStore.Close()
+		return nil, fmt.Errorf("open callback store: %w", err)
+	}
 
 	extraPaths := []string{opts.DataDir, opts.ConfigPath, opts.FlowHomeDir, opts.FlowSocketPath}
 	if resolved, err := filepath.EvalSymlinks(opts.DataDir); err == nil && resolved != "" && resolved != opts.DataDir {
@@ -176,11 +184,23 @@ func New(opts config.Options) (*Server, error) {
 	}
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
+	auditLogger := security.NewAuditLogger(opts.DataDir, opts.MaxAuditLogBytes, extraPaths...)
 
 	s := &Server{
 		opts:       opts,
 		keyStore:   keystore.NewStore(opts.DataDir),
 		queueStore: qStore,
+		cbStore:    cbStore,
+		cbDispatcher: callback.NewDispatcher(callback.DispatcherConfig{
+			DataDir:       opts.DataDir,
+			OrcaBinPath:   opts.OrcaBinPath,
+			PollInterval:  opts.CallbackPollInterval,
+			RetryBackoffs: opts.CallbackRetryBackoffs,
+			QueueStore:    qStore,
+			CallbackStore: cbStore,
+			AuditLogger:   auditLogger,
+			ExtraPaths:    extraPaths,
+		}),
 		flowClient: flow.NewClient(flow.ClientConfig{
 			HomeDir:              opts.FlowHomeDir,
 			SocketPath:           opts.FlowSocketPath,
@@ -190,7 +210,7 @@ func New(opts config.Options) (*Server, error) {
 		}),
 		fail2ban:      security.NewIPFail2Ban(security.DefaultFail2BanWindow, security.DefaultFail2BanMaxFailures, security.DefaultFail2BanBanDuration, security.DefaultFail2BanMaxEntries),
 		rateLimiter:   security.NewRateLimiter(60 * time.Second),
-		audit:         security.NewAuditLogger(opts.DataDir, opts.MaxAuditLogBytes, extraPaths...),
+		audit:         auditLogger,
 		mediaVerifier: media.NewVerifier(),
 		shortGate:     make(chan struct{}, opts.MaxShortRequests),
 		longGate:      make(chan struct{}, opts.MaxLongConns),
@@ -230,6 +250,15 @@ func (s *Server) Start() error {
 	// Recover any interrupted gateway-owned Flow UDS jobs/exports from prior crash or restart.
 	s.RecoverInflightFlowJobs(s.bgCtx)
 
+	// Start persistent Orca callback scheduler (recovers interrupted/pending callbacks on startup).
+	if s.cbDispatcher != nil {
+		s.bgWG.Add(1)
+		go func() {
+			defer s.bgWG.Done()
+			s.cbDispatcher.RunLoop(s.bgCtx)
+		}()
+	}
+
 	go func() {
 		_ = s.httpServer.Serve(ln)
 	}()
@@ -255,6 +284,11 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		s.gcCancel()
 		if s.gcDone != nil {
 			<-s.gcDone
+		}
+	}
+	if s.cbStore != nil {
+		if err := s.cbStore.Close(); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
 	if s.queueStore != nil {
@@ -292,6 +326,11 @@ func (s *Server) Close() error {
 			<-s.gcDone
 		}
 	}
+	if s.cbStore != nil {
+		if err := s.cbStore.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	if s.queueStore != nil {
 		if err := s.queueStore.Close(); err != nil && firstErr == nil {
 			firstErr = err
@@ -300,15 +339,17 @@ func (s *Server) Close() error {
 	return firstErr
 }
 
-func (s *Server) BoundAddr() string              { return s.boundAddr }
-func (s *Server) BoundPort() int                 { return s.boundPort }
-func (s *Server) Host() string                   { return s.opts.Host }
-func (s *Server) KeyStore() *keystore.Store      { return s.keyStore }
-func (s *Server) QueueStore() *queue.Store       { return s.queueStore }
-func (s *Server) FlowClient() *flow.Client       { return s.flowClient }
-func (s *Server) Fail2Ban() *security.IPFail2Ban { return s.fail2ban }
+func (s *Server) BoundAddr() string                  { return s.boundAddr }
+func (s *Server) BoundPort() int                     { return s.boundPort }
+func (s *Server) Host() string                       { return s.opts.Host }
+func (s *Server) KeyStore() *keystore.Store          { return s.keyStore }
+func (s *Server) QueueStore() *queue.Store           { return s.queueStore }
+func (s *Server) CallbackStore() *callback.Store     { return s.cbStore }
+func (s *Server) CallbackDispatcher() *callback.Dispatcher { return s.cbDispatcher }
+func (s *Server) FlowClient() *flow.Client           { return s.flowClient }
+func (s *Server) Fail2Ban() *security.IPFail2Ban     { return s.fail2ban }
 
-// SetClock overrides time across Server, QueueStore, Fail2Ban, and RateLimiter for deterministic tests.
+// SetClock overrides time across Server, QueueStore, CallbackDispatcher, Fail2Ban, and RateLimiter for deterministic tests.
 func (s *Server) SetClock(fn func() time.Time) {
 	s.mu.Lock()
 	if fn == nil {
@@ -318,6 +359,9 @@ func (s *Server) SetClock(fn func() time.Time) {
 	}
 	s.mu.Unlock()
 	s.queueStore.SetClock(fn)
+	if s.cbDispatcher != nil {
+		s.cbDispatcher.SetClock(fn)
+	}
 	s.fail2ban.SetClock(fn)
 	s.rateLimiter.SetClock(fn)
 }
@@ -607,7 +651,8 @@ func isLongRunningRoute(r *http.Request) bool {
 	if r.Method == http.MethodPost && (r.URL.Path == "/v1/chat/completions" || r.URL.Path == "/v1/images/generations") {
 		return true
 	}
-	if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/jobs/") && strings.HasSuffix(r.URL.Path, "/export") {
+	if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/jobs/") &&
+		(strings.HasSuffix(r.URL.Path, "/export") || strings.HasSuffix(r.URL.Path, "/answer") || strings.HasSuffix(r.URL.Path, "/recover")) {
 		return true
 	}
 	if (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.HasPrefix(r.URL.Path, "/v1/jobs/") {
@@ -628,6 +673,26 @@ func isLongRunningRoute(r *http.Request) bool {
 func (s *Server) requireScope(key keystore.Record, scope string) *apiError {
 	if !key.HasScope(scope) {
 		return errForbidden("insufficient_scope", fmt.Sprintf("API key '%s' lacks required scope '%s'.", key.KeyID, scope))
+	}
+	return nil
+}
+
+func (s *Server) isDirectLoopback(r *http.Request, clientIP string) bool {
+	return security.IsDirectLoopback(r.RemoteAddr, r.Header, clientIP)
+}
+
+func (s *Server) isLoopbackJobsAdmin(r *http.Request, key keystore.Record, clientIP string) bool {
+	return s.isDirectLoopback(r, clientIP) && key.HasJobsAdminScope()
+}
+
+func (s *Server) requireDirectLoopbackAndJobsScope(r *http.Request, key keystore.Record, clientIP, action string) *apiError {
+	if !s.isDirectLoopback(r, clientIP) {
+		s.audit.Log("loopback_denied ip=%s key=%s path=%s action=%s", clientIP, key.KeyID, r.URL.Path, action)
+		return errForbidden("loopback_only", fmt.Sprintf("Action '%s' is strictly restricted to direct loopback connections (127.0.0.1 or ::1) without proxy forwarding headers.", action))
+	}
+	if !key.HasLocalJobsScope() {
+		s.audit.Log("scope_denied ip=%s key=%s path=%s need=jobs action=%s", clientIP, key.KeyID, r.URL.Path, action)
+		return errForbidden("insufficient_scope", fmt.Sprintf("API key '%s' lacks required scope 'jobs' (or 'local_jobs') for %s.", key.KeyID, action))
 	}
 	return nil
 }
@@ -762,10 +827,6 @@ func (s *Server) routeAuthenticated(w http.ResponseWriter, r *http.Request, key 
 				}
 				s.handleGetJob(w, r, jobID, key, clientIP)
 			case http.MethodDelete:
-				if !key.CanCancelJobs() {
-					s.writeAPIError(w, errForbidden("insufficient_scope", fmt.Sprintf("API key '%s' lacks scope to cancel jobs.", key.KeyID)))
-					return
-				}
 				s.handleCancelJob(w, r, jobID, key, clientIP)
 			default:
 				s.writeAPIError(w, errMethodNotAllowed("GET, DELETE"))
@@ -773,34 +834,46 @@ func (s *Server) routeAuthenticated(w http.ResponseWriter, r *http.Request, key 
 			return
 
 		case 2:
-			if segs[1] == "cancel" {
-				jobID := segs[0]
-				if !safeJobIDRx.MatchString(jobID) {
-					s.writeAPIError(w, errNotFound("job_not_found", "Job not found."))
-					return
-				}
+			jobID := segs[0]
+			if !safeJobIDRx.MatchString(jobID) {
+				s.writeAPIError(w, errNotFound("job_not_found", "Job not found."))
+				return
+			}
+			switch segs[1] {
+			case "cancel":
 				if r.Method != http.MethodPost {
 					s.writeAPIError(w, errMethodNotAllowed("POST"))
 					return
 				}
-				if !key.CanCancelJobs() {
-					s.writeAPIError(w, errForbidden("insufficient_scope", fmt.Sprintf("API key '%s' lacks scope to cancel jobs.", key.KeyID)))
-					return
-				}
 				s.handleCancelJob(w, r, jobID, key, clientIP)
 				return
-			}
-			if segs[1] == "export" {
-				jobID := segs[0]
-				if !safeJobIDRx.MatchString(jobID) {
-					s.writeAPIError(w, errNotFound("job_not_found", "Job not found."))
-					return
-				}
+			case "export":
 				if r.Method != http.MethodPost {
 					s.writeAPIError(w, errMethodNotAllowed("POST"))
 					return
 				}
 				s.handleExportJob(w, r, jobID, key, clientIP)
+				return
+			case "followup":
+				if r.Method != http.MethodPost {
+					s.writeAPIError(w, errMethodNotAllowed("POST"))
+					return
+				}
+				s.handleFollowupJob(w, r, jobID, key, clientIP)
+				return
+			case "answer":
+				if r.Method != http.MethodPost {
+					s.writeAPIError(w, errMethodNotAllowed("POST"))
+					return
+				}
+				s.handleAnswerJob(w, r, jobID, key, clientIP)
+				return
+			case "recover":
+				if r.Method != http.MethodPost {
+					s.writeAPIError(w, errMethodNotAllowed("POST"))
+					return
+				}
+				s.handleRecoverJob(w, r, jobID, key, clientIP)
 				return
 			}
 

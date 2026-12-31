@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf16"
 )
 
 var (
@@ -55,6 +56,142 @@ var (
 func IsBusyState(state string) bool {
 	_, ok := BusyStates[state]
 	return ok
+}
+
+// IsTerminalState reports whether a job state is terminal (done, error, canceled, unconfirmed).
+func IsTerminalState(state string) bool {
+	switch state {
+	case "done", "error", "canceled", "unconfirmed":
+		return true
+	default:
+		return false
+	}
+}
+
+// UTF16Len returns the number of UTF-16 code units in s (matching Swift/JS string length bounds).
+func UTF16Len(s string) int {
+	return len(utf16.Encode([]rune(s)))
+}
+
+// WorkScope extracts the effective task work directory (project preferred over folder) from a job request map.
+func WorkScope(req map[string]any) string {
+	if p, ok := req["project"].(string); ok && strings.TrimSpace(p) != "" {
+		return strings.TrimSpace(p)
+	}
+	if f, ok := req["folder"].(string); ok && strings.TrimSpace(f) != "" {
+		return strings.TrimSpace(f)
+	}
+	return ""
+}
+
+// ScopesOverlap reports whether two local directory paths are identical or parent/child overlapping
+// (case-insensitive to match macOS APFS and Swift WorkerClient.scopesOverlap).
+func ScopesOverlap(a, b string) bool {
+	aClean := strings.Trim(strings.TrimSpace(a), "/")
+	bClean := strings.Trim(strings.TrimSpace(b), "/")
+	if aClean == "" || bClean == "" {
+		return false
+	}
+	left := strings.ToLower(aClean) + "/"
+	right := strings.ToLower(bClean) + "/"
+	return strings.HasPrefix(left, right) || strings.HasPrefix(right, left)
+}
+
+// RuntimeTelemetry captures live Swift runner status for an active/queued job from ready.json + paused.
+type RuntimeTelemetry struct {
+	WorkerState               string
+	BlockedReason             string
+	AwaitingApproval          bool
+	AwaitingInputKind         string
+	ApprovalPrompt            string
+	AwaitingQuestion          bool
+	Question                  string
+	QuestionSHA256            string
+	QuestionOptions           []string
+	QuestionAllowsCustom      *bool
+	IdleSeconds               *int
+	LastActivityAt            *float64
+}
+
+// ExtractRuntimeTelemetry derives blocked_reason, awaiting_approval, and awaiting_question
+// for a job from ready.json and the paused sentinel, matching Swift WorkerClient.swift semantics.
+func ExtractRuntimeTelemetry(row *JobRow, snap map[string]any, paused bool) RuntimeTelemetry {
+	var t RuntimeTelemetry
+	if row == nil || !IsBusyState(row.State) {
+		return t
+	}
+	isFlow := row.Conversation != nil && strings.HasPrefix(*row.Conversation, "google-flow:")
+	if isFlow {
+		if fm := ExtractFlowJobMetadata(row.Request); fm != nil && fm.BlockedReason != nil {
+			t.BlockedReason = strings.TrimSpace(*fm.BlockedReason)
+		}
+		return t
+	}
+
+	ws, _ := snap["state"].(string)
+	ws = strings.TrimSpace(ws)
+	t.WorkerState = ws
+
+	// Active job telemetry (idle_s, awaiting_approval, awaiting_question) from ready.json active_jobs[job_id].
+	if row.State == "running" && snap != nil {
+		if activeMap, ok := snap["active_jobs"].(map[string]any); ok {
+			if entry, ok := activeMap[row.ID].(map[string]any); ok {
+				if v, ok := entry["idle_s"].(float64); ok {
+					iv := int(v)
+					if iv < 0 {
+						iv = 0
+					}
+					t.IdleSeconds = &iv
+				}
+				if v, ok := entry["last_activity_at"].(float64); ok {
+					t.LastActivityAt = &v
+				}
+				if b, _ := entry["awaiting_approval"].(bool); b {
+					t.AwaitingApproval = true
+					if s, _ := entry["awaiting_input_kind"].(string); strings.TrimSpace(s) != "" {
+						t.AwaitingInputKind = strings.TrimSpace(s)
+					}
+					if s, _ := entry["approval_prompt"].(string); strings.TrimSpace(s) != "" {
+						t.ApprovalPrompt = strings.TrimSpace(s)
+					}
+				}
+				if b, _ := entry["awaiting_question"].(bool); b {
+					t.AwaitingQuestion = true
+					if s, _ := entry["question"].(string); strings.TrimSpace(s) != "" {
+						t.Question = strings.TrimSpace(s)
+					}
+					if s, _ := entry["question_sha256"].(string); strings.TrimSpace(s) != "" {
+						t.QuestionSHA256 = strings.TrimSpace(s)
+					}
+					if rawOpts, ok := entry["question_options"].([]any); ok {
+						for _, item := range rawOpts {
+							if osStr, ok := item.(string); ok && strings.TrimSpace(osStr) != "" {
+								t.QuestionOptions = append(t.QuestionOptions, osStr)
+							}
+						}
+					}
+					if allow, ok := entry["question_allows_custom_answer"].(bool); ok {
+						t.QuestionAllowsCustom = &allow
+					}
+				}
+			}
+		}
+	}
+
+	// Blocker classification:
+	// - Running jobs ignore paused (paused only stops dispatching new queued jobs).
+	// - Non-normal runner states (including hard blockers and composer waits) surface as blocked_reason.
+	if (paused || ws == "paused") && row.State != "running" {
+		t.BlockedReason = "paused"
+		return t
+	}
+	if ws != "" && ws != "paused" {
+		_, isNormal := NormalRunnerStates[ws]
+		if !isNormal {
+			t.BlockedReason = ws
+		}
+	}
+	return t
 }
 
 // JobRow mirrors the SQLite schema v2 `jobs` table row.

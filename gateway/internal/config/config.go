@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -23,9 +24,17 @@ const (
 	DefaultKeepaliveInterval = 12 * time.Second
 	DefaultMaxShortRequests  = 16
 	DefaultMaxLongConns      = 48
-	DefaultMaxAuditLogBytes  = 5 * 1024 * 1024
-	DefaultShutdownTimeout   = 15 * time.Second
+	DefaultMaxAuditLogBytes     = 5 * 1024 * 1024
+	DefaultShutdownTimeout      = 15 * time.Second
+	DefaultCallbackPollInterval = 1 * time.Second
 )
+
+// DefaultCallbackRetryBackoffs defines the bounded backoff schedule for failed Orca callbacks (3 retries: 2s, 10s, 30s).
+var DefaultCallbackRetryBackoffs = []time.Duration{
+	2 * time.Second,
+	10 * time.Second,
+	30 * time.Second,
+}
 
 // DefaultVersion is the gateway build version. Release builds inject the exact
 // release version via:
@@ -39,24 +48,27 @@ type Options struct {
 	Port                 int
 	DataDir              string
 	ConfigPath           string
-	FlowHomeDir          string // Google Flow Worker runtime home (default $GOOGLE_FLOW_WORKER_HOME or ~/Library/Application Support/Google Flow Worker)
-	FlowSocketPath       string // Google Flow UDS socket path (default $GOOGLE_FLOW_WORKER_SOCK or <FlowHomeDir>/worker.sock)
-	FlowBinPath          string // Optional explicit path to google-flow-mcp binary (empty = auto-discover)
-	DisableFlowDiscovery bool   // Test-only guardrail to prevent probing host-installed google-flow-mcp
-	TrustProxy           bool
-	TailscaleMode        string // "", "off", "none", or "serve" ONLY; "funnel" is hard-rejected.
-	AllowedOrigins       map[string]struct{}
-	MaxJSONBodyBytes     int64
-	MaxMediaBodyBytes    int64
-	ReadHeaderTimeout    time.Duration
-	BodyReadTimeout      time.Duration
-	WaitTimeout          time.Duration
-	KeepaliveInterval    time.Duration
-	MaxShortRequests     int
-	MaxLongConns         int
-	MaxAuditLogBytes     int64
-	ShutdownTimeout      time.Duration
-	Version              string
+	FlowHomeDir           string // Google Flow Worker runtime home (default $GOOGLE_FLOW_WORKER_HOME or ~/Library/Application Support/Google Flow Worker)
+	FlowSocketPath        string // Google Flow UDS socket path (default $GOOGLE_FLOW_WORKER_SOCK or <FlowHomeDir>/worker.sock)
+	FlowBinPath           string // Optional explicit path to google-flow-mcp binary (empty = auto-discover)
+	OrcaBinPath           string // Optional explicit path to orca CLI binary for async job callbacks (empty = auto-discover)
+	DisableFlowDiscovery  bool   // Test-only guardrail to prevent probing host-installed google-flow-mcp
+	TrustProxy            bool
+	TailscaleMode         string // "", "off", "none", or "serve" ONLY; "funnel" is hard-rejected.
+	AllowedOrigins        map[string]struct{}
+	MaxJSONBodyBytes      int64
+	MaxMediaBodyBytes     int64
+	ReadHeaderTimeout     time.Duration
+	BodyReadTimeout       time.Duration
+	WaitTimeout           time.Duration
+	KeepaliveInterval     time.Duration
+	CallbackPollInterval  time.Duration
+	CallbackRetryBackoffs []time.Duration
+	MaxShortRequests      int
+	MaxLongConns          int
+	MaxAuditLogBytes      int64
+	ShutdownTimeout       time.Duration
+	Version               string
 }
 
 // DefaultOptions returns secure loopback-only defaults.
@@ -78,9 +90,11 @@ func DefaultOptions() Options {
 		MaxMediaBodyBytes: DefaultMaxMediaBodyBytes,
 		ReadHeaderTimeout: DefaultReadHeaderTimeout,
 		BodyReadTimeout:   DefaultBodyReadTimeout,
-		WaitTimeout:       DefaultWaitTimeout,
-		KeepaliveInterval: DefaultKeepaliveInterval,
-		MaxShortRequests:  DefaultMaxShortRequests,
+		WaitTimeout:           DefaultWaitTimeout,
+		KeepaliveInterval:     DefaultKeepaliveInterval,
+		CallbackPollInterval:  DefaultCallbackPollInterval,
+		CallbackRetryBackoffs: append([]time.Duration(nil), DefaultCallbackRetryBackoffs...),
+		MaxShortRequests:      DefaultMaxShortRequests,
 		MaxLongConns:      DefaultMaxLongConns,
 		MaxAuditLogBytes:  DefaultMaxAuditLogBytes,
 		ShutdownTimeout:   DefaultShutdownTimeout,
@@ -138,6 +152,31 @@ func ResolveConfigPath(explicit, dataDir string) string {
 		return expandHome(env)
 	}
 	return filepath.Join(dataDir, "settings.json")
+}
+
+// ResolveOrcaBinPath resolves the local Orca CLI executable for callback delivery.
+// Order: explicit --orca-bin -> ORCA_CLI_COMMAND -> standard macOS install locations -> PATH lookup.
+func ResolveOrcaBinPath(explicit string) string {
+	if trimmed := strings.TrimSpace(explicit); trimmed != "" {
+		return normalizeAbsPath(expandHome(trimmed))
+	}
+	if env := strings.TrimSpace(os.Getenv("ORCA_CLI_COMMAND")); env != "" {
+		return normalizeAbsPath(expandHome(env))
+	}
+	var candidates []string
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidates = append(candidates, filepath.Join(home, "Library", "Application Support", "orca", "cli", "bin", "orca"))
+	}
+	candidates = append(candidates, "/opt/homebrew/bin/orca", "/usr/local/bin/orca")
+	for _, cand := range candidates {
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+			return cand
+		}
+	}
+	if found, err := exec.LookPath("orca"); err == nil && found != "" {
+		return found
+	}
+	return ""
 }
 
 func expandHome(p string) string {
@@ -251,6 +290,11 @@ func (o *Options) ValidateAndNormalize() error {
 	} else {
 		o.FlowBinPath = ""
 	}
+	if bin := strings.TrimSpace(expandHome(o.OrcaBinPath)); bin != "" {
+		o.OrcaBinPath = normalizeAbsPath(bin)
+	} else {
+		o.OrcaBinPath = ""
+	}
 
 	if o.AllowedOrigins == nil {
 		o.AllowedOrigins = map[string]struct{}{}
@@ -281,6 +325,18 @@ func (o *Options) ValidateAndNormalize() error {
 	}
 	if o.KeepaliveInterval > 60*time.Second {
 		o.KeepaliveInterval = 60 * time.Second
+	}
+	if o.CallbackPollInterval <= 0 {
+		o.CallbackPollInterval = DefaultCallbackPollInterval
+	}
+	if o.CallbackPollInterval < 10*time.Millisecond {
+		o.CallbackPollInterval = 10 * time.Millisecond
+	}
+	if o.CallbackPollInterval > 30*time.Second {
+		o.CallbackPollInterval = 30 * time.Second
+	}
+	if len(o.CallbackRetryBackoffs) == 0 {
+		o.CallbackRetryBackoffs = append([]time.Duration(nil), DefaultCallbackRetryBackoffs...)
 	}
 	if o.MaxShortRequests <= 0 {
 		o.MaxShortRequests = DefaultMaxShortRequests

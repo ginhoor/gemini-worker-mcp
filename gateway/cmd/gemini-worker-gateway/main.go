@@ -46,6 +46,8 @@ func run(args []string) int {
 		return runServe(args[1:])
 	case "key", "api-key":
 		return runKeyCLI(args[1:])
+	case "job", "jobs":
+		return runJobCLI(args[1:])
 	case "check", "--check":
 		return runSelfCheck()
 	default:
@@ -67,6 +69,7 @@ Usage:
     --flow-home DIR            Optional Google Flow Worker home (default $GOOGLE_FLOW_WORKER_HOME or ~/Library/Application Support/Google Flow Worker)
     --flow-sock PATH           Optional Google Flow UDS socket path (default $GOOGLE_FLOW_WORKER_SOCK or <flow-home>/worker.sock)
     --flow-bin PATH            Optional explicit path to google-flow-mcp binary
+    --orca-bin PATH            Optional explicit path to orca CLI binary for async job callbacks (default $ORCA_CLI_COMMAND or auto-detect)
     --trust-proxy              Trust rightmost valid X-Forwarded-For IP ONLY when peer is loopback (for Tailscale Serve)
     --tailscale off|serve      Tailscale exposure mode (only 'off' or tailnet-only 'serve'; 'funnel' is hard-rejected)
     --allow-origin ORIGIN      Allowed CORS origin (repeatable; empty blocks cross-origin requests)
@@ -80,6 +83,18 @@ Usage:
     list   [--data-dir DIR]
     revoke [--data-dir DIR] <key_id>
     rotate [--data-dir DIR] [--re-enable] <key_id>
+
+  gemini-worker-gateway job <submit|status|list|followup|cancel|answer|recover> [flags]
+    submit   [--mode task|chat] [--project DIR] [--prompt TEXT|--prompt-file PATH] [--model M] [--thinking L]
+             [--request-id ID] [--timeout N] [--dry-run] [--callback-bot NAME|--callback-to TARGET]
+             [--callback-chat ID|new|--callback-item N] [--callback-type T] [--callback-subject S]
+    status   <job_id> [--wait N]
+    list     [--state S] [--limit N] [--all]
+    followup <job_id> [--prompt TEXT|--prompt-file PATH] [--request-id ID] [--timeout N] [--dry-run] [callback flags]
+    cancel   <job_id> [--force]
+    answer   <job_id> [--choice N|--text TEXT|--dismiss] [--expected-question-sha256 HASH] [--wait N]
+    recover  <job_id> [--current-only] [--wait N]
+    Common flags: [--base-url http://127.0.0.1:18489] [--key-file ~/.config/gemini-worker/local-gateway.key] [--pretty]
 
   gemini-worker-gateway check
   gemini-worker-gateway version
@@ -109,6 +124,7 @@ func runServe(args []string) int {
 	fs.StringVar(&opts.FlowHomeDir, "flow-home", opts.FlowHomeDir, "Google Flow Worker runtime home")
 	fs.StringVar(&opts.FlowSocketPath, "flow-sock", opts.FlowSocketPath, "Google Flow Worker UDS socket path")
 	fs.StringVar(&opts.FlowBinPath, "flow-bin", "", "Optional path to google-flow-mcp executable")
+	fs.StringVar(&opts.OrcaBinPath, "orca-bin", "", "Optional path to orca CLI executable for callbacks")
 	fs.BoolVar(&opts.TrustProxy, "trust-proxy", false, "Trust rightmost X-Forwarded-For from loopback peer")
 	fs.StringVar(&opts.TailscaleMode, "tailscale", "", "Tailscale mode (off or serve only; funnel is rejected)")
 	fs.Var(&origins, "allow-origin", "Allowed CORS origin (repeatable)")
@@ -223,7 +239,7 @@ func runKeyCLI(args []string) int {
 		fs.StringVar(&keyID, "id", "", "Alias for --key-id")
 		fs.StringVar(&label, "label", "", "Human label for key")
 		fs.StringVar(&label, "name", "", "Alias for --label")
-		fs.Var(&scopes, "scopes", "Comma-separated scopes (chat,images,videos,media,jobs,jobs:read,usage:read,read)")
+		fs.Var(&scopes, "scopes", "Comma-separated scopes (chat,images,videos,media,jobs,local_jobs,jobs:admin,jobs:read,usage:read,read)")
 		fs.Var(&scopes, "scope", "Alias for --scopes")
 		fs.Var(&cidrs, "cidr", "Allowed CIDRs (comma-separated or repeatable)")
 		fs.Var(&cidrs, "allowed-cidrs", "Alias for --cidr")
