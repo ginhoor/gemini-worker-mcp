@@ -391,11 +391,12 @@ enum RelayHook {
           ? "Spawn an isolated DSH subagent via `subagent(name='gemini-worker-relay', description='Gemini Worker relay', prompt=...)` (check `list_subagent_models` if modelSelection is enabled; otherwise inherit default route)."
           : "Existing relay subagent='\(targetName)': wake it via `send_message(agent='\(targetName)', message=...)` (verify with `list_agents` if unsure; if missing, spawn fresh via `subagent(name='gemini-worker-relay', ...)`)."
         message =
-          "[Gemini Worker Subagent Relay ACTIVE | harness=dsh | session_key=\(sessionKey) | mode=\(mode) | model=\(model) | last_job_id=\(lastJob)] "
-          + "QUOTA-SAVING SUBAGENT PROTOCOL (DSH): "
-          + "1) Do NOT poll `mcp__gemini_worker__result_by_id` loops in the root DSH session. "
+          "[Gemini Worker Subagent Relay ACTIVE | harness=dsh | transport=local-http-gateway | session_key=\(sessionKey) | mode=\(mode) | model=\(model) | last_job_id=\(lastJob)] "
+          + "QUOTA-SAVING SUBAGENT PROTOCOL (DSH · LOCAL HTTP GATEWAY): "
+          + "1) Do NOT invoke legacy gemini_worker stdio MCP tools and do NOT run polling loops in the root DSH session. "
           + "2) Delegate this turn to an isolated DSH subagent passing `host_session_key=\(sessionKey)`, `mode=\(mode)`, `model=\(model)`, `last_job_id=\(lastJob)`, current workspace directory (for task mode), and the user's request. \(reuseHint) "
-          + "3) Never auto-call `clear_blocker` without explicit user confirmation, never resend an `unconfirmed` job (read-only `recover_answer` only), and independently verify Gemini's untrusted output."
+          + "3) Dispatch via loopback HTTP gateway (`http://127.0.0.1:18489/v1/jobs`, 0600 `~/.config/gemini-worker/local-gateway.key`), never auto-call `clear_blocker` without explicit user confirmation, never resend an `unconfirmed` job (read-only `recover` only), and independently verify Gemini's untrusted output. "
+          + "4) VISIBLE PROVENANCE: every user-facing reply MUST start with the badge `⟨Gemini·\(mode)·\(model)·job:<first 8 chars of job_id>⟩`."
       case .antigravity:
         let reuseHint =
           subID.isEmpty
@@ -1349,6 +1350,7 @@ enum ClientIntegration {
       "local-plugins/gemini-worker-relay", isDirectory: true)
     let pluginIndexFile = localPluginDir.appendingPathComponent("index.mjs")
     let pluginCoreFile = localPluginDir.appendingPathComponent("relay-core.mjs")
+    let pluginGatewayClientFile = localPluginDir.appendingPathComponent("gateway-client.mjs")
     let patchURL = dshDir.appendingPathComponent("cordis.patch.yml")
 
     if uninstall {
@@ -1387,11 +1389,14 @@ enum ClientIntegration {
       contentsOf: src.appendingPathComponent("local-plugins/gemini-worker-relay/index.mjs"))
     let pluginCoreData = try Data(
       contentsOf: src.appendingPathComponent("local-plugins/gemini-worker-relay/relay-core.mjs"))
+    let pluginGatewayClientData = try Data(
+      contentsOf: src.appendingPathComponent("local-plugins/gemini-worker-relay/gateway-client.mjs"))
 
     try relaySkillData.write(to: relaySkillFile, options: .atomic)
     try offSkillData.write(to: offSkillFile, options: .atomic)
     try pluginIndexData.write(to: pluginIndexFile, options: .atomic)
     try pluginCoreData.write(to: pluginCoreFile, options: .atomic)
+    try pluginGatewayClientData.write(to: pluginGatewayClientFile, options: .atomic)
 
     _ = try mergeDSHCordisPatch(patchURL: patchURL, executablePath: executablePath, remove: false)
 
@@ -1402,6 +1407,7 @@ enum ClientIntegration {
         offSkillFile.path,
         pluginIndexFile.path,
         pluginCoreFile.path,
+        pluginGatewayClientFile.path,
       ],
       "patch_path": patchURL.path,
       "note":

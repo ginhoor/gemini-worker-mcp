@@ -1194,10 +1194,12 @@ final class GeminiWorkerTests: XCTestCase {
     XCTAssertEqual((dshInstalled["dsh"] as? [String: Any])?["installed"] as? Bool, true)
     let dshPluginIndex = dshDir.appendingPathComponent("local-plugins/gemini-worker-relay/index.mjs").path
     let dshPluginCore = dshDir.appendingPathComponent("local-plugins/gemini-worker-relay/relay-core.mjs").path
+    let dshPluginGatewayClient = dshDir.appendingPathComponent("local-plugins/gemini-worker-relay/gateway-client.mjs").path
     let dshRelaySkill = dshDir.appendingPathComponent("skills/gemini-worker-relay/SKILL.md").path
     let dshOffSkill = dshDir.appendingPathComponent("skills/gemini-worker-off/SKILL.md").path
     XCTAssertTrue(fm.fileExists(atPath: dshPluginIndex))
     XCTAssertTrue(fm.fileExists(atPath: dshPluginCore))
+    XCTAssertTrue(fm.fileExists(atPath: dshPluginGatewayClient))
     XCTAssertTrue(fm.fileExists(atPath: dshRelaySkill))
     XCTAssertTrue(fm.fileExists(atPath: dshOffSkill))
 
@@ -1227,6 +1229,7 @@ final class GeminiWorkerTests: XCTestCase {
       dataDir: dataDir)
     XCTAssertEqual((dshUninstalled["dsh"] as? [String: Any])?["uninstalled"] as? Bool, true)
     XCTAssertFalse(fm.fileExists(atPath: dshPluginIndex))
+    XCTAssertFalse(fm.fileExists(atPath: dshPluginGatewayClient))
     XCTAssertFalse(fm.fileExists(atPath: dshRelaySkill))
     XCTAssertFalse(fm.fileExists(atPath: dshOffSkill))
     let restoredPatch = try String(contentsOf: dshPatchURL, encoding: .utf8)
