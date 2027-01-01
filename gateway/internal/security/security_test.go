@@ -115,6 +115,81 @@ func TestIPFail2BanExpiryAndCap4096(t *testing.T) {
 	}
 }
 
+func TestIPFail2BanTrustedCIDRExemptionSnapshotAndUnban(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2027, 1, 1, 9, 54, 0, 0, time.UTC)
+	f := NewIPFail2Ban(5*time.Minute, 5, 15*time.Minute, DefaultFail2BanMaxEntries, "100.64.0.0/10")
+	f.SetClock(func() time.Time { return now })
+
+	// Loopback (127.0.0.0/8 + ::1) and configured Tailscale CIDR (100.64.0.0/10) must be exempted completely.
+	exemptIPs := []string{
+		"127.0.0.1",
+		"127.0.0.2",
+		"127.255.255.254",
+		"::1",
+		"[::1]",
+		"::ffff:127.0.0.1",
+		"::ffff:127.0.1.9",
+		"100.64.12.34",
+		"100.127.255.1",
+	}
+	for _, ip := range exemptIPs {
+		for i := 0; i < 10; i++ {
+			if f.RecordFailure(ip) {
+				t.Fatalf("exempt IP %q must never be banned on failure #%d", ip, i+1)
+			}
+		}
+		if f.IsBanned(ip) {
+			t.Fatalf("exempt IP %q must never report IsBanned=true", ip)
+		}
+	}
+	if f.TrackedEntries() != 0 {
+		t.Fatalf("exempt IPs must not consume fail2ban entries, got tracked=%d", f.TrackedEntries())
+	}
+
+	// Non-exempt IP gets banned after 5 failures, appears in Snapshot, and Unban clears it immediately.
+	untrusted := "203.0.113.42"
+	for i := 0; i < 5; i++ {
+		banned := f.RecordFailure(untrusted)
+		if i < 4 && banned {
+			t.Fatalf("unexpected early ban at #%d", i+1)
+		}
+		if i == 4 && !banned {
+			t.Fatal("expected ban on 5th failure")
+		}
+	}
+	snap := f.Snapshot()
+	if snap.ActiveBansCount != 1 || snap.TrackedEntries != 1 || len(snap.ActiveBans) != 1 {
+		t.Fatalf("expected 1 active ban in snapshot, got %+v", snap)
+	}
+	if snap.ActiveBans[0].IP != untrusted || snap.ActiveBans[0].RemainingSeconds != 900 || snap.ActiveBans[0].ExpiresAt != now.Add(15*time.Minute).Unix() {
+		t.Fatalf("unexpected active ban entry: %+v", snap.ActiveBans[0])
+	}
+
+	if !f.Unban(untrusted) {
+		t.Fatal("expected Unban to report true for active ban")
+	}
+	if f.IsBanned(untrusted) || f.TrackedEntries() != 0 {
+		t.Fatalf("expected unbanned IP cleared, isBanned=%v tracked=%d", f.IsBanned(untrusted), f.TrackedEntries())
+	}
+	if f.Unban(untrusted) {
+		t.Fatal("expected second Unban on already unbanned IP to report false")
+	}
+
+	// MergeFail2BanTrustedCIDRs rejects malformed CIDRs via ValidateCIDR.
+	if _, err := MergeFail2BanTrustedCIDRs([]string{"not-a-cidr"}); err == nil {
+		t.Fatal("expected MergeFail2BanTrustedCIDRs to reject invalid CIDR")
+	}
+	merged, err := MergeFail2BanTrustedCIDRs([]string{"100.64.0.0/10, 127.0.0.0/8", "fd7a:115c:a1e0::/48"})
+	if err != nil {
+		t.Fatalf("MergeFail2BanTrustedCIDRs failed: %v", err)
+	}
+	if len(merged) != 4 || merged[0] != "127.0.0.0/8" || merged[1] != "::1/128" {
+		t.Fatalf("unexpected merged trusted CIDRs: %v", merged)
+	}
+}
+
 func TestRedactorAndDirectiveGuard(t *testing.T) {
 	t.Parallel()
 
@@ -135,14 +210,18 @@ func TestRedactorAndDirectiveGuard(t *testing.T) {
 		}
 	}
 
-	// Test spaced macOS absolute paths.
-	pathSample := "failed opening /Users/example/Library/Application Support/Gemini Worker/queue.sqlite and /Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker"
+	// Test spaced macOS absolute paths, emails, cookies, OAuth tokens, and stack traces.
+	pathSample := "failed opening /Users/example/Library/Application Support/Gemini Worker/queue.sqlite and /Applications/Gemini Worker.app/Contents/MacOS/GeminiWorker for user@example.com Cookie: sid=abc ya29.a0AfH6SMabcdef123456\n    at submit (/Users/example/ipc.mjs:12:3)"
 	sanitizedPath := SanitizeText(pathSample)
 	if strings.Contains(sanitizedPath, "/Users/") ||
 		strings.Contains(sanitizedPath, "Application Support") ||
 		strings.Contains(sanitizedPath, "Gemini Worker.app") ||
-		strings.Contains(sanitizedPath, "queue.sqlite") {
-		t.Fatalf("failed to redact spaced macOS paths: %q", sanitizedPath)
+		strings.Contains(sanitizedPath, "queue.sqlite") ||
+		strings.Contains(sanitizedPath, "user@example.com") ||
+		strings.Contains(sanitizedPath, "sid=abc") ||
+		strings.Contains(sanitizedPath, "ya29.a0") ||
+		strings.Contains(sanitizedPath, "ipc.mjs:12") {
+		t.Fatalf("failed to redact sensitive paths/tokens/emails/stack: %q", sanitizedPath)
 	}
 
 	// Test # gemini-worker:run case & whitespace variants.
@@ -160,6 +239,32 @@ func TestRedactorAndDirectiveGuard(t *testing.T) {
 	}
 	if _, bad := DetectForbiddenDirective("Explain how gemini works in production"); bad {
 		t.Fatal("false positive on benign prompt")
+	}
+}
+
+func TestRedactorAuthSchemesAndQueryParamParity(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		input  string
+		secret string
+	}{
+		{"auth_basic", "Authorization: Basic dXNlcjpzZWNyZXRwYXNz", "dXNlcjpzZWNyZXRwYXNz"},
+		{"auth_digest", "authorization: Digest username_secret_nonce", "username_secret_nonce"},
+		{"auth_token", "Authorization: Token ghp_supersecretvalue12345", "ghp_supersecretvalue12345"},
+		{"auth_raw", "Authorization: rawsecretval999", "rawsecretval999"},
+		{"query_api_key", "https://example.test/v1?api_key=sk_live_secret123&ok=1", "sk_live_secret123"},
+		{"query_apikey", "https://example.test/v1?apikey=mysecretapikey456", "mysecretapikey456"},
+		{"query_refresh_token", "https://example.test/cb?refresh_token=rt_secret_789&state=ok", "rt_secret_789"},
+		{"query_id_token", "https://example.test/cb?id_token=eyJhbGciOiJSUzI1NiJ9.secret", "eyJhbGciOiJSUzI1NiJ9"},
+		{"query_client_secret", "https://example.test/oauth?client_secret=cs_topsecret_xyz", "cs_topsecret_xyz"},
+	}
+	for _, tc := range cases {
+		got := SanitizeText(tc.input)
+		if strings.Contains(got, tc.secret) {
+			t.Fatalf("%s: failed to redact %q from %q -> %q", tc.name, tc.secret, tc.input, got)
+		}
 	}
 }
 

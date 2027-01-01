@@ -1,9 +1,10 @@
 /**
- * Native DSH Cordis plugin for Gemini Worker quota-saving subagent relay.
+ * Native DSH Cordis plugin for Gemini Worker quota-saving subagent relay (local HTTP gateway).
  *
  * - Registers `/gemini-worker-relay` and `/gemini-worker-off` slash commands when `commands` is present.
  * - Injects O(1) per-session runtime context via `systemPrompt.context(...)` when `systemPrompt` is present,
- *   skipping subagents (`delegationDepth > 0`) and inactive sessions with zero subprocess overhead.
+ *   matching the exact DSH session ID with zero `default` fallback, skipping subagents (`delegationDepth > 0`)
+ *   and inactive sessions with zero subprocess overhead.
  */
 import {
   buildRelayRuntimeContext,
@@ -17,6 +18,9 @@ export function apply(ctx, config = {}) {
   const options = {
     executablePath: config?.executablePath,
     dataDir: config?.dataDir,
+    gatewayUrl: config?.gatewayUrl,
+    gatewayKeyFile: config?.gatewayKeyFile,
+    gatewayBin: config?.gatewayBin,
   };
 
   ctx.inject(['systemPrompt'], (spCtx) => {
@@ -33,7 +37,7 @@ export function apply(ctx, config = {}) {
       definitionId: 'gemini-worker-relay/relay',
       name: 'gemini-worker-relay',
       description:
-        '开启或切换 Gemini Worker 省额中继模式（隔离 DSH 子代理转发）。Enable or configure Gemini Worker subagent relay for this DSH session.',
+        '开启或切换 Gemini Worker 省额中继模式（通过本机 HTTP 网关隔离 DSH 子代理转发）。Enable or configure Gemini Worker HTTP-gateway subagent relay for this DSH session.',
       input: {
         hint: '[task|chat] [model] [thinking=low|medium|high] | status | off',
         attachments: false,

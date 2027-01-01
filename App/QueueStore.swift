@@ -508,8 +508,9 @@ final class QueueStore {
       "UPDATE jobs SET state='unconfirmed', error='runner_interrupted_check_gemini', changed=? WHERE state IN ('starting','sending')",
       [.double(nowTS)])
     // A daemon restart mid-Google-Flow call must never double-spend Flow credits or leave an unpolled zombie row.
+    // Gateway-managed Flow UDS jobs (`google-flow:gw:%`) are owned and resumed by gemini-worker-gateway independently.
     try exec(
-      "UPDATE jobs SET state='unconfirmed', error='google_flow_interrupted_check_flow', changed=? WHERE state='running' AND conversation LIKE 'google-flow:%'",
+      "UPDATE jobs SET state='unconfirmed', error='google_flow_interrupted_check_flow', changed=? WHERE state='running' AND conversation LIKE 'google-flow:%' AND conversation NOT LIKE 'google-flow:gw:%'",
       [.double(nowTS)])
     _ = try expireStaleQueued(
       maxAge: TimeInterval(queueExpireSeconds),
@@ -616,6 +617,28 @@ final class QueueStore {
       QueueNotify.postQueueChanged()
     }
     return (expiredUnblocked, expiredSerialized)
+  }
+
+  /// Returns the subset of `conversationIDs` whose latest recorded Worker job is in a terminal state
+  /// (`error`, `canceled`, `done`, `unconfirmed`). Used as a defensive filter so stale sidebar labels
+  /// left behind by terminated Worker conversations never permanently occupy `external_running` slots.
+  func terminalConversationIDs(matching conversationIDs: Set<String>) throws -> Set<String> {
+    guard !conversationIDs.isEmpty else { return [] }
+    let ids = Array(conversationIDs)
+    let placeholders = Array(repeating: "?", count: ids.count).joined(separator: ",")
+    let sql = """
+      SELECT j.conversation
+      FROM jobs j
+      INNER JOIN (
+        SELECT conversation, MAX(rowid) AS max_rowid
+        FROM jobs
+        WHERE conversation IN (\(placeholders))
+        GROUP BY conversation
+      ) latest ON j.rowid = latest.max_rowid
+      WHERE j.state IN ('error', 'canceled', 'done', 'unconfirmed')
+      """
+    let rows = try query(sql, ids.map(SQLValue.text))
+    return Set(rows.compactMap { $0["conversation"] as? String })
   }
 
   func claim(_ id: String) throws -> Bool {

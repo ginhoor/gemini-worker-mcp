@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -45,6 +46,8 @@ func run(args []string) int {
 		return runServe(args[1:])
 	case "key", "api-key":
 		return runKeyCLI(args[1:])
+	case "job", "jobs":
+		return runJobCLI(args[1:])
 	case "check", "--check":
 		return runSelfCheck()
 	default:
@@ -63,12 +66,23 @@ Usage:
     --port N                   TCP port (default 18489; 0 for ephemeral port)
     --data-dir DIR             Gemini Worker data directory (default $GEMINI_WORKER_DATA_DIR or ~/Library/Application Support/Gemini Worker)
     --config PATH              Optional settings.json path
+    --flow-home DIR            Optional Google Flow Worker home (default $GOOGLE_FLOW_WORKER_HOME or ~/Library/Application Support/Google Flow Worker)
+    --flow-sock PATH           Optional Google Flow UDS socket path (default $GOOGLE_FLOW_WORKER_SOCK or <flow-home>/worker.sock)
+    --flow-bin PATH            Optional explicit path to google-flow-mcp binary
+    --orca-bin PATH            Optional explicit path to orca CLI binary for async job callbacks (default $ORCA_CLI_COMMAND or auto-detect)
     --trust-proxy              Trust rightmost valid X-Forwarded-For IP ONLY when peer is loopback (for Tailscale Serve)
     --tailscale off|serve      Tailscale exposure mode (only 'off' or tailnet-only 'serve'; 'funnel' is hard-rejected)
     --allow-origin ORIGIN      Allowed CORS origin (repeatable; empty blocks cross-origin requests)
     --wait-timeout DURATION    Sync wait timeout (default 300s, max 900s)
     --keepalive-interval DUR   SSE keepalive comment interval (default 12s)
     --shutdown-timeout DUR     Graceful SIGTERM drain timeout (default 15s)
+    --fail2ban-window DUR      Fail2Ban sliding failure window (default 5m)
+    --fail2ban-max-failures N  Fail2Ban failure threshold per window (default 5)
+    --fail2ban-ban-duration D  Fail2Ban IP ban duration (default 15m)
+    --fail2ban-max-entries N   Fail2Ban bounded entry cap (default 4096)
+    --fail2ban-trusted-cidr C  Additional trusted CIDR exempted from Fail2Ban (repeatable/comma-separated; loopback 127.0.0.0/8,::1/128 always exempted)
+    --fail2ban-auth-missing-max-failures N
+                               Optional Fail2Ban threshold for missing Authorization headers on non-exempt paths (default 0 = off)
 
   gemini-worker-gateway key <create|list|revoke|rotate> [flags]
     create [--data-dir DIR] [--key-id ID] [--label NAME] [--scopes s1,s2] [--cidr c1,c2]
@@ -77,31 +91,55 @@ Usage:
     revoke [--data-dir DIR] <key_id>
     rotate [--data-dir DIR] [--re-enable] <key_id>
 
+  gemini-worker-gateway job <submit|status|list|followup|cancel|answer|recover> [flags]
+    submit   [--mode task|chat] [--project DIR] [--prompt TEXT|--prompt-file PATH] [--model M] [--thinking L]
+             [--request-id ID] [--timeout N] [--dry-run] [--callback-bot NAME|--callback-to TARGET]
+             [--callback-chat ID|new|--callback-item N] [--callback-type T] [--callback-subject S]
+    status   <job_id> [--wait N]
+    list     [--state S] [--limit N] [--all]
+    followup <job_id> [--prompt TEXT|--prompt-file PATH] [--request-id ID] [--timeout N] [--dry-run] [callback flags]
+    cancel   <job_id> [--force]
+    answer   <job_id> [--choice N|--text TEXT|--dismiss] [--expected-question-sha256 HASH] [--wait N]
+    recover  <job_id> [--current-only] [--wait N]
+    Common flags: [--base-url http://127.0.0.1:18489] [--key-file ~/.config/gemini-worker/local-gateway.key] [--pretty]
+
   gemini-worker-gateway check
   gemini-worker-gateway version
 `, config.DefaultVersion)
 }
 
-func runServe(args []string) int {
+func parseServeOptions(args []string) (config.Options, int) {
 	if err := config.ValidateRawCLIArgs(args); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		return 1
+		return config.Options{}, 1
 	}
 
 	opts := config.DefaultOptions()
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 
-	var origins multiStringFlag
-	var waitTimeoutStr string
-	var keepaliveStr string
-	var keepaliveSec float64
-	var shutdownStr string
+	var (
+		origins           multiStringFlag
+		waitTimeoutStr    string
+		keepaliveStr      string
+		keepaliveSec      float64
+		shutdownStr       string
+		f2bWindowStr      string
+		f2bMaxFailures    int
+		f2bBanDurationStr string
+		f2bMaxEntries     int
+		f2bTrustedCIDRs   multiStringFlag
+		f2bAuthMissingMax int
+	)
 
 	fs.StringVar(&opts.Host, "host", opts.Host, "Loopback bind host (127.0.0.1 or ::1)")
 	fs.IntVar(&opts.Port, "port", opts.Port, "TCP listen port")
 	fs.StringVar(&opts.DataDir, "data-dir", opts.DataDir, "Gemini Worker data directory")
 	fs.StringVar(&opts.ConfigPath, "config", "", "Optional settings.json path")
+	fs.StringVar(&opts.FlowHomeDir, "flow-home", opts.FlowHomeDir, "Google Flow Worker runtime home")
+	fs.StringVar(&opts.FlowSocketPath, "flow-sock", opts.FlowSocketPath, "Google Flow Worker UDS socket path")
+	fs.StringVar(&opts.FlowBinPath, "flow-bin", "", "Optional path to google-flow-mcp executable")
+	fs.StringVar(&opts.OrcaBinPath, "orca-bin", "", "Optional path to orca CLI executable for callbacks")
 	fs.BoolVar(&opts.TrustProxy, "trust-proxy", false, "Trust rightmost X-Forwarded-For from loopback peer")
 	fs.StringVar(&opts.TailscaleMode, "tailscale", "", "Tailscale mode (off or serve only; funnel is rejected)")
 	fs.Var(&origins, "allow-origin", "Allowed CORS origin (repeatable)")
@@ -109,20 +147,39 @@ func runServe(args []string) int {
 	fs.StringVar(&keepaliveStr, "keepalive-interval", opts.KeepaliveInterval.String(), "SSE keepalive interval")
 	fs.Float64Var(&keepaliveSec, "keepalive-seconds", 0, "Alias for keepalive-interval in seconds")
 	fs.StringVar(&shutdownStr, "shutdown-timeout", opts.ShutdownTimeout.String(), "Graceful shutdown timeout")
+	fs.StringVar(&f2bWindowStr, "fail2ban-window", opts.Fail2BanWindow.String(), "Fail2Ban failure window")
+	fs.IntVar(&f2bMaxFailures, "fail2ban-max-failures", opts.Fail2BanMaxFailures, "Fail2Ban max failures per window")
+	fs.StringVar(&f2bBanDurationStr, "fail2ban-ban-duration", opts.Fail2BanBanDuration.String(), "Fail2Ban ban duration")
+	fs.IntVar(&f2bMaxEntries, "fail2ban-max-entries", opts.Fail2BanMaxEntries, "Fail2Ban max tracked entries")
+	fs.Var(&f2bTrustedCIDRs, "fail2ban-trusted-cidr", "Additional trusted CIDR exempted from Fail2Ban (repeatable or comma-separated)")
+	fs.Var(&f2bTrustedCIDRs, "fail2ban-trusted-cidrs", "Alias for --fail2ban-trusted-cidr")
+	fs.IntVar(&f2bAuthMissingMax, "fail2ban-auth-missing-max-failures", opts.Fail2BanAuthMissingMaxFailures, "Optional Fail2Ban threshold for missing Authorization headers (0 = off)")
 
 	if err := fs.Parse(args); err != nil {
-		return 2
+		return config.Options{}, 2
 	}
 	if fs.NArg() > 0 {
 		fmt.Fprintf(os.Stderr, "Unexpected positional arguments: %v\n", fs.Args())
-		return 2
+		return config.Options{}, 2
+	}
+
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
+	})
+
+	resolvedDataDir := config.ResolveDataDir(opts.DataDir)
+	resolvedConfigPath := config.ResolveConfigPath(opts.ConfigPath, resolvedDataDir)
+	if err := opts.ApplyConfigFile(resolvedConfigPath); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		return config.Options{}, 1
 	}
 
 	if waitTimeoutStr != "" {
 		d, err := parseFlexibleDuration(waitTimeoutStr)
 		if err != nil || d <= 0 {
 			fmt.Fprintf(os.Stderr, "Invalid --wait-timeout %q\n", waitTimeoutStr)
-			return 2
+			return config.Options{}, 2
 		}
 		opts.WaitTimeout = d
 	}
@@ -132,7 +189,7 @@ func runServe(args []string) int {
 		d, err := parseFlexibleDuration(keepaliveStr)
 		if err != nil || d <= 0 {
 			fmt.Fprintf(os.Stderr, "Invalid --keepalive-interval %q\n", keepaliveStr)
-			return 2
+			return config.Options{}, 2
 		}
 		opts.KeepaliveInterval = d
 	}
@@ -140,14 +197,67 @@ func runServe(args []string) int {
 		d, err := parseFlexibleDuration(shutdownStr)
 		if err != nil || d <= 0 {
 			fmt.Fprintf(os.Stderr, "Invalid --shutdown-timeout %q\n", shutdownStr)
-			return 2
+			return config.Options{}, 2
 		}
 		opts.ShutdownTimeout = d
+	}
+	if visited["fail2ban-window"] {
+		d, err := parseFlexibleDuration(f2bWindowStr)
+		if err != nil || d <= 0 {
+			fmt.Fprintf(os.Stderr, "Invalid --fail2ban-window %q\n", f2bWindowStr)
+			return config.Options{}, 2
+		}
+		opts.Fail2BanWindow = d
+	}
+	if visited["fail2ban-max-failures"] {
+		if f2bMaxFailures <= 0 {
+			fmt.Fprintf(os.Stderr, "Invalid --fail2ban-max-failures %d (must be > 0)\n", f2bMaxFailures)
+			return config.Options{}, 2
+		}
+		opts.Fail2BanMaxFailures = f2bMaxFailures
+	}
+	if visited["fail2ban-ban-duration"] {
+		d, err := parseFlexibleDuration(f2bBanDurationStr)
+		if err != nil || d <= 0 {
+			fmt.Fprintf(os.Stderr, "Invalid --fail2ban-ban-duration %q\n", f2bBanDurationStr)
+			return config.Options{}, 2
+		}
+		opts.Fail2BanBanDuration = d
+	}
+	if visited["fail2ban-max-entries"] {
+		if f2bMaxEntries <= 0 {
+			fmt.Fprintf(os.Stderr, "Invalid --fail2ban-max-entries %d (must be > 0)\n", f2bMaxEntries)
+			return config.Options{}, 2
+		}
+		opts.Fail2BanMaxEntries = f2bMaxEntries
+	}
+	if visited["fail2ban-trusted-cidr"] || visited["fail2ban-trusted-cidrs"] {
+		opts.Fail2BanTrustedCIDRs = append([]string(nil), f2bTrustedCIDRs...)
+	}
+	if visited["fail2ban-auth-missing-max-failures"] {
+		if f2bAuthMissingMax < 0 {
+			fmt.Fprintf(os.Stderr, "Invalid --fail2ban-auth-missing-max-failures %d (must be >= 0)\n", f2bAuthMissingMax)
+			return config.Options{}, 2
+		}
+		opts.Fail2BanAuthMissingMaxFailures = f2bAuthMissingMax
 	}
 	for _, o := range origins {
 		if trimmed := strings.TrimSpace(o); trimmed != "" {
 			opts.AllowedOrigins[trimmed] = struct{}{}
 		}
+	}
+
+	if err := opts.ValidateAndNormalize(); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		return config.Options{}, 1
+	}
+	return opts, 0
+}
+
+func runServe(args []string) int {
+	opts, errCode := parseServeOptions(args)
+	if errCode != 0 {
+		return errCode
 	}
 
 	srv, err := server.New(opts)
@@ -216,7 +326,7 @@ func runKeyCLI(args []string) int {
 		fs.StringVar(&keyID, "id", "", "Alias for --key-id")
 		fs.StringVar(&label, "label", "", "Human label for key")
 		fs.StringVar(&label, "name", "", "Alias for --label")
-		fs.Var(&scopes, "scopes", "Comma-separated scopes (chat,images,videos,media,jobs,jobs:read,usage:read,read)")
+		fs.Var(&scopes, "scopes", "Comma-separated scopes (chat,images,videos,media,jobs,local_jobs,jobs:admin,jobs:read,usage:read,read)")
 		fs.Var(&scopes, "scope", "Alias for --scopes")
 		fs.Var(&cidrs, "cidr", "Allowed CIDRs (comma-separated or repeatable)")
 		fs.Var(&cidrs, "allowed-cidrs", "Alias for --cidr")
@@ -396,6 +506,9 @@ func runSelfCheck() int {
 	// 3. Verify server initializes SQLite WAL v2 cleanly.
 	opts := config.DefaultOptions()
 	opts.DataDir = tmpDir
+	opts.FlowHomeDir = filepath.Join(tmpDir, "flow-home")
+	opts.FlowSocketPath = filepath.Join(tmpDir, "flow-home", "worker.sock")
+	opts.DisableFlowDiscovery = true
 	opts.Port = 0
 	srv, err := server.New(opts)
 	if err != nil {

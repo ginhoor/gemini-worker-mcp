@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/flow"
 	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/keystore"
 	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/media"
 	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/queue"
@@ -98,6 +99,9 @@ func parseVideoDuration(raw any, provider, format string) (*int, *apiError) {
 		return nil, nil
 	}
 	dur := 10
+	if provider == "flow" {
+		dur = 8
+	}
 	if raw != nil {
 		v, ok := asStrictInt(raw)
 		if !ok {
@@ -105,13 +109,13 @@ func parseVideoDuration(raw any, provider, format string) (*int, *apiError) {
 		}
 		dur = v
 	}
-	if provider == "flow" {
-		if dur < 3 || dur > 15 {
-			return nil, errBadRequest("invalid_parameter", "duration", "Use video duration 3 to 15 seconds for Google Flow.")
-		}
-	} else {
+	if provider == "gemini" {
 		if dur != 10 && dur != 15 {
 			return nil, errBadRequest("invalid_parameter", "duration", "Use video duration 10 or 15 seconds (Gemini Omni native durations).")
+		}
+	} else {
+		if dur < 3 || dur > 15 {
+			return nil, errBadRequest("invalid_parameter", "duration", "Use video duration 3 to 15 seconds for Google Flow.")
 		}
 	}
 	return &dur, nil
@@ -215,14 +219,6 @@ func (s *Server) handleImagesGenerations(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	if rawN, ok := body["n"]; ok && rawN != nil {
-		n, ok := asStrictInt(rawN)
-		if !ok || n != 1 {
-			s.writeAPIError(w, errBadRequest("unsupported_parameter", "n", "Only 'n = 1' is supported."))
-			return
-		}
-	}
-
 	if rawModel, ok := body["model"]; ok && rawModel != nil {
 		ms, ok := rawModel.(string)
 		if !ok || strings.TrimSpace(ms) == "" {
@@ -266,10 +262,23 @@ func (s *Server) handleImagesGenerations(w http.ResponseWriter, r *http.Request,
 		s.writeAPIError(w, apiErr)
 		return
 	}
+	useFlow, explicitFlow, flowSettings := s.shouldRouteFlowViaUDS(provider)
+
+	flowImgOpts, apiErr := s.parseFlowImageOptions(body, provider, flowSettings)
+	if apiErr != nil {
+		s.writeAPIError(w, apiErr)
+		return
+	}
+
 	aspectRatio, apiErr := parseImageAspectRatio(body["aspect_ratio"], body["size"])
 	if apiErr != nil {
 		s.writeAPIError(w, apiErr)
 		return
+	}
+	if useFlow && !explicitFlow {
+		if _, ok := flow.ImageAspectRatios[aspectRatio]; !ok {
+			useFlow = false
+		}
 	}
 
 	timeoutSec := 600
@@ -337,6 +346,16 @@ func (s *Server) handleImagesGenerations(w http.ResponseWriter, r *http.Request,
 		"response_format": responseFormat,
 		"timeout_seconds": timeoutSec,
 	}
+	if flowImgOpts.HasFlowSpecific {
+		canonicalObj["flow_model"] = flowImgOpts.FlowModel
+		canonicalObj["resolution"] = flowImgOpts.Resolution
+		canonicalObj["thinking"] = flowImgOpts.Thinking
+		canonicalObj["download_quality"] = flowImgOpts.DownloadQuality
+		canonicalObj["n"] = flowImgOpts.Count
+		if flowImgOpts.ExplicitMaxCredits {
+			canonicalObj["max_credits"] = flowImgOpts.MaxCredits
+		}
+	}
 	if len(decodedRefs) > 0 {
 		hashes := make([]string, 0, len(decodedRefs))
 		for _, img := range decodedRefs {
@@ -355,7 +374,24 @@ func (s *Server) handleImagesGenerations(w http.ResponseWriter, r *http.Request,
 	reqPayload["gateway_payload_sha256"] = payloadHash
 	dedup := scopedDedupKey(key.KeyID, "images.generations", idemKey)
 
-	enqueued, apiErr := s.enqueueWithOptionalStaging(r.Context(), key, dedup, payloadHash, "", reqPayload, true, decodedRefs)
+	var enqueued queue.EnqueueResult
+	if useFlow {
+		enqueued, apiErr = s.submitFlowMediaJob(r.Context(), key, flowMediaSubmitSpec{
+			Kind:               "image",
+			Prompt:             cleanedPrompt,
+			AspectRatio:        aspectRatio,
+			TimeoutSec:         timeoutSec,
+			ExplicitFlow:       explicitFlow,
+			ExplicitMaxCredits: flowImgOpts.ExplicitMaxCredits,
+			ImageOpts:          flowImgOpts,
+			ExtraRefs:          decodedRefs,
+			ScopedDedup:        dedup,
+			PayloadHash:        payloadHash,
+			BaseQueueReq:       reqPayload,
+		})
+	} else {
+		enqueued, apiErr = s.enqueueWithOptionalStaging(r.Context(), key, dedup, payloadHash, "", reqPayload, true, decodedRefs)
+	}
 	if apiErr != nil {
 		s.writeAPIError(w, apiErr)
 		return
@@ -369,7 +405,7 @@ func (s *Server) handleImagesGenerations(w http.ResponseWriter, r *http.Request,
 	}
 
 	if asyncMode {
-		s.writeJSON(w, http.StatusAccepted, map[string]any{
+		asyncResp := map[string]any{
 			"job_id":             enqueued.Row.ID,
 			"object":             "image.generation.job",
 			"kind":               "generate_image",
@@ -380,7 +416,14 @@ func (s *Server) handleImagesGenerations(w http.ResponseWriter, r *http.Request,
 				"self":   "/v1/jobs/" + enqueued.Row.ID,
 				"cancel": "/v1/jobs/" + enqueued.Row.ID + "/cancel",
 			},
-		})
+		}
+		if fm := queue.ExtractFlowJobMetadata(enqueued.Row.Request); fm != nil {
+			asyncResp["provider"] = "google_flow"
+			if fm.EstimatedCredits != nil {
+				asyncResp["estimated_credits"] = *fm.EstimatedCredits
+			}
+		}
+		s.writeJSON(w, http.StatusAccepted, asyncResp)
 		return
 	}
 
@@ -397,6 +440,11 @@ func (s *Server) handleImagesGenerations(w http.ResponseWriter, r *http.Request,
 			select {
 			case <-r.Context().Done():
 				if cancelOnDisconnect {
+					if current.Conversation != nil && strings.HasPrefix(*current.Conversation, queue.FlowGatewayConversationPrefix) {
+						_, _ = s.cancelGatewayFlowJob(context.Background(), current, key.KeyID)
+						s.audit.Log("image_disconnect_flow_canceled key=%s job=%s", key.KeyID, current.ID)
+						return
+					}
 					act := s.queueStore.CancelOnDisconnect(context.Background(), current.ID, key.KeyID)
 					if act == "canceled_queued" {
 						media.CleanupJobStaging(s.opts.DataDir, current.ID)
@@ -458,6 +506,17 @@ func (s *Server) handleImagesGenerations(w http.ResponseWriter, r *http.Request,
 		"actual_provider": actualProvider,
 		"actual_model":    actualModel,
 	}
+	if fm := queue.ExtractFlowJobMetadata(current.Request); fm != nil {
+		if fm.EstimatedCredits != nil {
+			xMeta["estimated_credits"] = *fm.EstimatedCredits
+		}
+		if fm.CreditsAfter != nil {
+			xMeta["credits_after"] = *fm.CreditsAfter
+		}
+		if extractUpstreamFlowJobID(current) != "" {
+			xMeta["export_url"] = "/v1/jobs/" + current.ID + "/export"
+		}
+	}
 	if current.Answer != nil && strings.TrimSpace(*current.Answer) != "" {
 		xMeta["caption"] = s.sanitize(*current.Answer)
 	}
@@ -489,18 +548,25 @@ func (s *Server) buildImageGenerationData(row *queue.JobRow, responseFormat stri
 	remainingB64Budget := maxInlineB64ResponseBytes
 
 	for _, entry := range man.Entries {
-		fname := strings.ToLower(entry.Digest) + ".png"
+		ext := entry.ResolvedExtension()
+		fname := strings.ToLower(entry.Digest) + "." + ext
 		asset, err := media.OpenWhitelistedAsset(s.opts.DataDir, row.ID, fname, row.ImageManifest, nil, s.mediaVerifier)
 		if err != nil {
 			continue
 		}
 		item := map[string]any{
 			"url":        fmt.Sprintf("/v1/jobs/%s/media/%s", row.ID, fname),
-			"mime_type":  "image/png",
+			"mime_type":  entry.ResolvedMimeType(),
 			"width":      entry.Width,
 			"height":     entry.Height,
 			"size_bytes": entry.Size,
 			"sha256":     strings.ToLower(entry.Digest),
+		}
+		if entry.Quality != "" {
+			item["quality"] = entry.Quality
+		}
+		if entry.ClipIndex != nil {
+			item["clip_index"] = *entry.ClipIndex
 		}
 		if responseFormat == "b64_json" {
 			if int(asset.Size) > remainingB64Budget {
@@ -525,6 +591,83 @@ func (s *Server) buildImageGenerationData(row *queue.JobRow, responseFormat stri
 	return items, nil
 }
 
+func decodeVideoMediaInputs(body map[string]any) (startFrame *media.DecodedImage, endFrame *media.DecodedImage, extraRefs []media.DecodedImage, apiErr *apiError) {
+	// Require start_frame whenever end_frame is supplied (end-frame-only animation is invalid).
+	if rawEnd, hasEnd := body["end_frame"]; hasEnd && rawEnd != nil {
+		if rawStart, hasStart := body["start_frame"]; !hasStart || rawStart == nil {
+			return nil, nil, nil, errBadRequest("invalid_parameter", "end_frame", "Parameter 'end_frame' requires 'start_frame' to also be provided.")
+		}
+	}
+
+	var batch []struct {
+		Raw            string
+		AllowRawBase64 bool
+	}
+	hasStart := false
+	hasEnd := false
+
+	if rawStart, exists := body["start_frame"]; exists && rawStart != nil {
+		entries, err := extractInlineImageEntries(rawStart, "start_frame")
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if len(entries) != 1 {
+			return nil, nil, nil, errBadRequest("invalid_parameter", "start_frame", "Parameter 'start_frame' must contain exactly one inline base64 image.")
+		}
+		batch = append(batch, entries[0])
+		hasStart = true
+	}
+
+	if rawEnd, exists := body["end_frame"]; exists && rawEnd != nil {
+		entries, err := extractInlineImageEntries(rawEnd, "end_frame")
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if len(entries) != 1 {
+			return nil, nil, nil, errBadRequest("invalid_parameter", "end_frame", "Parameter 'end_frame' must contain exactly one inline base64 image.")
+		}
+		batch = append(batch, entries[0])
+		hasEnd = true
+	}
+
+	if rawRefs, exists := body["reference_images"]; exists && rawRefs != nil {
+		entries, err := extractInlineImageEntries(rawRefs, "reference_images")
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		batch = append(batch, entries...)
+	}
+
+	if len(batch) == 0 {
+		return nil, nil, nil, nil
+	}
+
+	decoded, err := media.DecodeInlineImageBatch(batch)
+	if err != nil {
+		param := "reference_images"
+		if hasStart && len(batch) == 1 {
+			param = "start_frame"
+		}
+		return nil, nil, nil, mapInlineImageError(err, param)
+	}
+
+	idx := 0
+	if hasStart {
+		img := decoded[idx]
+		startFrame = &img
+		idx++
+	}
+	if hasEnd {
+		img := decoded[idx]
+		endFrame = &img
+		idx++
+	}
+	if idx < len(decoded) {
+		extraRefs = decoded[idx:]
+	}
+	return startFrame, endFrame, extraRefs, nil
+}
+
 func (s *Server) handleVideosGenerations(w http.ResponseWriter, r *http.Request, key keystore.Record, clientIP string) {
 	body, apiErr := s.readJSONBody(w, r, s.opts.MaxMediaBodyBytes)
 	if apiErr != nil {
@@ -536,19 +679,36 @@ func (s *Server) handleVideosGenerations(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	rawPrompt, ok := body["prompt"].(string)
-	if !ok {
-		s.writeAPIError(w, errBadRequest("invalid_parameter", "prompt", "Parameter 'prompt' is required and must be a string."))
-		return
-	}
-	if apiErr := validatePromptSafety(rawPrompt, "prompt"); apiErr != nil {
+	startFrame, endFrame, extraRefs, apiErr := decodeVideoMediaInputs(body)
+	if apiErr != nil {
 		s.writeAPIError(w, apiErr)
 		return
 	}
-	cleanedPrompt := strings.TrimSpace(strings.ReplaceAll(rawPrompt, "\r\n", "\n"))
+
+	var cleanedPrompt string
+	if rawPromptVal, hasPrompt := body["prompt"]; hasPrompt && rawPromptVal != nil {
+		rawPrompt, ok := rawPromptVal.(string)
+		if !ok {
+			s.writeAPIError(w, errBadRequest("invalid_parameter", "prompt", "Parameter 'prompt' must be a string."))
+			return
+		}
+		if apiErr := validatePromptSafety(rawPrompt, "prompt"); apiErr != nil {
+			s.writeAPIError(w, apiErr)
+			return
+		}
+		cleanedPrompt = strings.TrimSpace(strings.ReplaceAll(rawPrompt, "\r\n", "\n"))
+	}
 	if cleanedPrompt == "" {
-		s.writeAPIError(w, errBadRequest("invalid_prompt", "prompt", "Parameter 'prompt' must be non-empty."))
-		return
+		if startFrame != nil {
+			cleanedPrompt = flow.DefaultAnimatePrompt
+		} else {
+			if _, hasPrompt := body["prompt"]; !hasPrompt || body["prompt"] == nil {
+				s.writeAPIError(w, errBadRequest("invalid_parameter", "prompt", "Parameter 'prompt' is required and must be a string."))
+			} else {
+				s.writeAPIError(w, errBadRequest("invalid_prompt", "prompt", "Parameter 'prompt' must be non-empty."))
+			}
+			return
+		}
 	}
 	if len([]rune(cleanedPrompt)) > queue.MaxPromptChars {
 		s.writeAPIError(w, errBadRequest("context_length_exceeded", "prompt", "Prompt length exceeds the 24000-character limit."))
@@ -573,10 +733,25 @@ func (s *Server) handleVideosGenerations(w http.ResponseWriter, r *http.Request,
 		s.writeAPIError(w, apiErr)
 		return
 	}
+	useFlow, explicitFlow, flowSettings := s.shouldRouteFlowViaUDS(provider)
+
 	format, apiErr := parseVideoFormat(body["format"])
 	if apiErr != nil {
 		s.writeAPIError(w, apiErr)
 		return
+	}
+	flowVidOpts, apiErr := s.parseFlowVideoOptions(body, provider, format, flowSettings)
+	if apiErr != nil {
+		s.writeAPIError(w, apiErr)
+		return
+	}
+	if startFrame != nil && len(extraRefs) > 0 {
+		if explicitFlow {
+			s.writeAPIError(w, errUnprocessable("invalid_parameter", "reference_images", "Google Flow /animate accepts start_frame and optional end_frame without extra reference_images.", nil))
+			return
+		}
+		// Under provider=auto, preserve all user-supplied reference images via Gemini App instead of dropping extraRefs on Flow /animate.
+		useFlow = false
 	}
 	duration, apiErr := parseVideoDuration(body["duration"], provider, format)
 	if apiErr != nil {
@@ -599,39 +774,6 @@ func (s *Server) handleVideosGenerations(w http.ResponseWriter, r *http.Request,
 		timeoutSec = tVal
 	}
 
-	// Require start_frame whenever end_frame is supplied (end-frame-only animation is invalid).
-	if rawEnd, hasEnd := body["end_frame"]; hasEnd && rawEnd != nil {
-		if rawStart, hasStart := body["start_frame"]; !hasStart || rawStart == nil {
-			s.writeAPIError(w, errBadRequest("invalid_parameter", "end_frame", "Parameter 'end_frame' requires 'start_frame' to also be provided."))
-			return
-		}
-	}
-
-	// Collect inline base64 start_frame / end_frame / reference_images with strict magic & size validation.
-	var refRaw []struct {
-		Raw            string
-		AllowRawBase64 bool
-	}
-	for _, field := range []string{"start_frame", "end_frame", "reference_images"} {
-		if rawVal, exists := body[field]; exists && rawVal != nil {
-			entries, apiErr := extractInlineImageEntries(rawVal, field)
-			if apiErr != nil {
-				s.writeAPIError(w, apiErr)
-				return
-			}
-			refRaw = append(refRaw, entries...)
-		}
-	}
-	var decodedRefs []media.DecodedImage
-	if len(refRaw) > 0 {
-		var err error
-		decodedRefs, err = media.DecodeInlineImageBatch(refRaw)
-		if err != nil {
-			s.writeAPIError(w, mapInlineImageError(err, "reference_images"))
-			return
-		}
-	}
-
 	idemKey, apiErr := extractIdempotencyKey(r.Header, body)
 	if apiErr != nil {
 		s.writeAPIError(w, apiErr)
@@ -647,9 +789,26 @@ func (s *Server) handleVideosGenerations(w http.ResponseWriter, r *http.Request,
 		"aspect_ratio":    aspectRatio,
 		"timeout_seconds": timeoutSec,
 	}
-	if len(decodedRefs) > 0 {
-		hashes := make([]string, 0, len(decodedRefs))
-		for _, img := range decodedRefs {
+	if flowVidOpts.HasFlowSpecific {
+		canonicalObj["flow_model"] = flowVidOpts.FlowModel
+		canonicalObj["resolution"] = flowVidOpts.Resolution
+		canonicalObj["download_quality"] = flowVidOpts.DownloadQuality
+		canonicalObj["n"] = flowVidOpts.Count
+		if flowVidOpts.ExplicitMaxCredits {
+			canonicalObj["max_credits"] = flowVidOpts.MaxCredits
+		}
+	}
+	if startFrame != nil {
+		h := sha256.Sum256(startFrame.Bytes)
+		canonicalObj["start_frame_hash"] = hex.EncodeToString(h[:])
+	}
+	if endFrame != nil {
+		h := sha256.Sum256(endFrame.Bytes)
+		canonicalObj["end_frame_hash"] = hex.EncodeToString(h[:])
+	}
+	if len(extraRefs) > 0 {
+		hashes := make([]string, 0, len(extraRefs))
+		for _, img := range extraRefs {
 			h := sha256.Sum256(img.Bytes)
 			hashes = append(hashes, hex.EncodeToString(h[:]))
 		}
@@ -665,19 +824,67 @@ func (s *Server) handleVideosGenerations(w http.ResponseWriter, r *http.Request,
 	reqPayload["gateway_payload_sha256"] = payloadHash
 	dedup := scopedDedupKey(key.KeyID, "videos.generations", idemKey)
 
-	enqueued, apiErr := s.enqueueWithOptionalStaging(r.Context(), key, dedup, payloadHash, "", reqPayload, true, decodedRefs)
+	var enqueued queue.EnqueueResult
+	if useFlow {
+		flowKind := "video"
+		if startFrame != nil {
+			flowKind = "animate"
+		}
+		enqueued, apiErr = s.submitFlowMediaJob(r.Context(), key, flowMediaSubmitSpec{
+			Kind:               flowKind,
+			Prompt:             cleanedPrompt,
+			AspectRatio:        aspectRatio,
+			VideoFormat:        format,
+			Duration:           duration,
+			TimeoutSec:         timeoutSec,
+			ExplicitFlow:       explicitFlow,
+			ExplicitMaxCredits: flowVidOpts.ExplicitMaxCredits,
+			VideoOpts:          flowVidOpts,
+			StartFrame:         startFrame,
+			EndFrame:           endFrame,
+			ExtraRefs:          extraRefs,
+			ScopedDedup:        dedup,
+			PayloadHash:        payloadHash,
+			BaseQueueReq:       reqPayload,
+		})
+	} else {
+		var flatRefs []media.DecodedImage
+		if startFrame != nil {
+			flatRefs = append(flatRefs, *startFrame)
+		}
+		if endFrame != nil {
+			flatRefs = append(flatRefs, *endFrame)
+		}
+		flatRefs = append(flatRefs, extraRefs...)
+		// Normalize duration for Gemini App queue when Flow is not available.
+		if format != "gif" && duration != nil && *duration != 10 && *duration != 15 {
+			d := 10
+			if *duration > 10 {
+				d = 15
+			}
+			reqPayload["videoDuration"] = d
+		}
+		enqueued, apiErr = s.enqueueWithOptionalStaging(r.Context(), key, dedup, payloadHash, "", reqPayload, true, flatRefs)
+	}
 	if apiErr != nil {
 		s.writeAPIError(w, apiErr)
 		return
 	}
 
-	s.audit.Log("video_enqueued ip=%s key=%s job=%s provider=%s replayed=%v refs=%d", clientIP, key.KeyID, enqueued.Row.ID, provider, enqueued.Replayed, len(decodedRefs))
+	totalRefs := len(extraRefs)
+	if startFrame != nil {
+		totalRefs++
+	}
+	if endFrame != nil {
+		totalRefs++
+	}
+	s.audit.Log("video_enqueued ip=%s key=%s job=%s provider=%s animate=%v replayed=%v refs=%d", clientIP, key.KeyID, enqueued.Row.ID, provider, startFrame != nil, enqueued.Replayed, totalRefs)
 
 	w.Header().Set("X-Gemini-Job-Id", enqueued.Row.ID)
 	if enqueued.Replayed {
 		w.Header().Set("X-Idempotent-Replayed", "true")
 	}
-	s.writeJSON(w, http.StatusAccepted, map[string]any{
+	resp := map[string]any{
 		"job_id":             enqueued.Row.ID,
 		"object":             "video.generation.job",
 		"kind":               "generate_video",
@@ -688,7 +895,17 @@ func (s *Server) handleVideosGenerations(w http.ResponseWriter, r *http.Request,
 			"self":   "/v1/jobs/" + enqueued.Row.ID,
 			"cancel": "/v1/jobs/" + enqueued.Row.ID + "/cancel",
 		},
-	})
+	}
+	if fm := queue.ExtractFlowJobMetadata(enqueued.Row.Request); fm != nil {
+		resp["provider"] = "google_flow"
+		if fm.FlowKind != "" {
+			resp["flow_kind"] = fm.FlowKind
+		}
+		if fm.EstimatedCredits != nil {
+			resp["estimated_credits"] = *fm.EstimatedCredits
+		}
+	}
+	s.writeJSON(w, http.StatusAccepted, resp)
 }
 
 func (s *Server) handleGetJobMedia(w http.ResponseWriter, r *http.Request, jobID, filename string, key keystore.Record, clientIP string) {

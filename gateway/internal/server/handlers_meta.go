@@ -8,7 +8,61 @@ import (
 
 	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/keystore"
 	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/queue"
+	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/security"
 )
+
+func (s *Server) handleFail2BanStatus(w http.ResponseWriter, _ *http.Request, key keystore.Record, clientIP string) {
+	snap := s.fail2ban.Snapshot()
+	s.audit.Log("fail2ban_status_ok ip=%s key=%s active_bans=%d tracked=%d", clientIP, key.KeyID, snap.ActiveBansCount, snap.TrackedEntries)
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"window_seconds":            snap.WindowSeconds,
+		"max_failures":              snap.MaxFailures,
+		"ban_duration_seconds":      snap.BanDurationSeconds,
+		"max_entries":               snap.MaxEntries,
+		"trusted_cidrs":             snap.TrustedCIDRs,
+		"auth_missing_max_failures": s.opts.Fail2BanAuthMissingMaxFailures,
+		"tracked_entries":           snap.TrackedEntries,
+		"active_bans_count":         snap.ActiveBansCount,
+		"active_bans":               snap.ActiveBans,
+	})
+}
+
+func (s *Server) handleFail2BanUnban(w http.ResponseWriter, r *http.Request, key keystore.Record, clientIP string) {
+	body, apiErr := s.readJSONBody(w, r, s.opts.MaxJSONBodyBytes)
+	if apiErr != nil {
+		s.writeAPIError(w, apiErr)
+		return
+	}
+	rawIP, ok := body["ip"].(string)
+	if !ok || strings.TrimSpace(rawIP) == "" {
+		s.writeAPIError(w, errBadRequest("invalid_parameter", "ip", "Parameter 'ip' is required and must be a valid IPv4 or IPv6 address."))
+		return
+	}
+	trimmed := strings.TrimSpace(rawIP)
+	var targetIP string
+	if trimmed == security.InvalidProxyClientIP {
+		targetIP = security.InvalidProxyClientIP
+	} else if addr, valid := security.ParseIP(trimmed); valid {
+		targetIP = addr.String()
+	} else {
+		s.writeAPIError(w, errBadRequest("invalid_parameter", "ip", fmt.Sprintf("Invalid IP address %q.", trimmed)))
+		return
+	}
+
+	unbanned := s.fail2ban.Unban(targetIP)
+	if s.authMissingFail2Ban != nil {
+		_ = s.authMissingFail2Ban.Unban(targetIP)
+	}
+	snap := s.fail2ban.Snapshot()
+	s.audit.Log("fail2ban_unban ip=%s key=%s target_ip=%s unbanned=%v", clientIP, key.KeyID, targetIP, unbanned)
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                true,
+		"ip":                targetIP,
+		"unbanned":          unbanned,
+		"tracked_entries":   snap.TrackedEntries,
+		"active_bans_count": snap.ActiveBansCount,
+	})
+}
 
 func (s *Server) handleModels(w http.ResponseWriter, _ *http.Request, key keystore.Record, clientIP string) {
 	models := queue.ListModels(s.opts.DataDir, s.opts.ConfigPath)
@@ -67,6 +121,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, key keysto
 	}
 
 	flowCircuitOpen, _ := snap["flow_circuit_open"].(bool)
+	upstreamFlow := s.sanitizedUpstreamFlowMap(r.Context())
 
 	s.audit.Log("health_ok ip=%s key=%s status=%s", clientIP, key.KeyID, status)
 	s.writeJSON(w, http.StatusOK, map[string]any{
@@ -76,9 +131,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, key keysto
 		"paused":           paused || workerState == "paused",
 		"gemini_app_ready": geminiReady,
 		"flow_upstream": map[string]any{
-			"circuit_open": flowCircuitOpen,
+			"circuit_open":  flowCircuitOpen,
+			"uds_available": upstreamFlow["source"] == "uds",
 		},
-		"blocker_code": blockerCode,
+		"upstream_flow": upstreamFlow,
+		"blocker_code":  blockerCode,
 		"queue": map[string]any{
 			"active_total":   activeTotal,
 			"queued_total":   queuedTotal,
@@ -168,10 +225,13 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request, key keystor
 		}
 	}
 
+	upstreamFlow := s.sanitizedUpstreamFlowMap(ctx)
+
 	s.audit.Log("usage_ok ip=%s key=%s", clientIP, key.KeyID)
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"key_usage":       keyUsage,
 		"upstream_gemini": upstream,
+		"upstream_flow":   upstreamFlow,
 	})
 }
 
@@ -247,6 +307,8 @@ func (s *Server) mapEnqueueError(err error, key keystore.Record, parentJobID str
 		return errNotFound("job_not_found", fmt.Sprintf("Parent job '%s' not found.", parentJobID))
 	case queue.ErrParentNotReady:
 		return errConflict("parent_job_not_ready", "parent_job_id", "Parent job must be in 'done' state with an active Gemini chat conversation.")
+	case queue.ErrTaskParentForbidden:
+		return errForbidden("task_parent_forbidden", "Follow-ups on mode='task' jobs are strictly restricted to POST /v1/jobs/{id}/followup over direct loopback with 'jobs' scope.")
 	case queue.ErrConversationBranched:
 		return errConflict("conversation_already_branched", "parent_job_id", fmt.Sprintf("Parent job '%s' already has a follow-up turn; continue from the latest job ID.", parentJobID))
 	case queue.ErrContextLengthExceeded:
@@ -272,6 +334,13 @@ func (s *Server) mapEnqueueError(err error, key keystore.Record, parentJobID str
 			utc.SecondsUntilNextDay,
 			map[string]any{"x_limit_kind": "daily_media_quota", "x_date_utc": utc.DateString},
 		)
+	case queue.ErrMaxExportsPerJob:
+		return errRateLimited(
+			"key_quota_exceeded",
+			fmt.Sprintf("Per-job secondary export limit (%d) reached for this job.", queue.MaxExportsPerJob),
+			0,
+			map[string]any{"x_limit_kind": "max_exports_per_job"},
+		)
 	default:
 		return errInternal("Failed to enqueue job: " + s.sanitize(err.Error()))
 	}
@@ -281,6 +350,55 @@ func (s *Server) mapFailedJobError(row *queue.JobRow) *apiError {
 	rawErr := row.State
 	if row.Error != nil && strings.TrimSpace(*row.Error) != "" {
 		rawErr = *row.Error
+	}
+	lowerErr := strings.ToLower(rawErr)
+	flowMeta := queue.ExtractFlowJobMetadata(row.Request)
+
+	if strings.Contains(lowerErr, "credits_exhausted") {
+		extra := map[string]any{"x_limit_kind": "upstream_flow"}
+		if flowMeta != nil && flowMeta.CreditsResetText != nil && *flowMeta.CreditsResetText != "" {
+			extra["credits_reset_text"] = s.sanitize(*flowMeta.CreditsResetText)
+		}
+		return &apiError{
+			Status:      http.StatusTooManyRequests,
+			Type:        "rate_limit_error",
+			Code:        "credits_exhausted",
+			Message:     s.sanitize(rawErr),
+			JobID:       row.ID,
+			ExtraFields: extra,
+		}
+	}
+	if strings.Contains(lowerErr, "flow_blocked") || (flowMeta != nil && flowMeta.ErrorCode != nil && *flowMeta.ErrorCode == "flow_blocked") {
+		extra := map[string]any{}
+		if flowMeta != nil && flowMeta.BlockedReason != nil && *flowMeta.BlockedReason != "" {
+			extra["blocked_reason"] = s.sanitize(*flowMeta.BlockedReason)
+		}
+		return &apiError{
+			Status:      http.StatusServiceUnavailable,
+			Type:        "service_unavailable_error",
+			Code:        "flow_blocked",
+			Message:     s.sanitize(rawErr),
+			JobID:       row.ID,
+			ExtraFields: extra,
+		}
+	}
+	if strings.Contains(lowerErr, "credit_cap_exceeded") {
+		return &apiError{
+			Status:  http.StatusUnprocessableEntity,
+			Type:    "invalid_request_error",
+			Code:    "credit_cap_exceeded",
+			Message: s.sanitize(rawErr),
+			JobID:   row.ID,
+		}
+	}
+	if strings.Contains(lowerErr, "unsupported_export") {
+		return &apiError{
+			Status:  http.StatusUnprocessableEntity,
+			Type:    "invalid_request_error",
+			Code:    "unsupported_export",
+			Message: s.sanitize(rawErr),
+			JobID:   row.ID,
+		}
 	}
 	if rawErr == "quota_exhausted" || strings.HasPrefix(rawErr, "quota_exhausted:") {
 		return &apiError{

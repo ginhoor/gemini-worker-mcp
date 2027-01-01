@@ -6,9 +6,15 @@ import Foundation
 
 enum APIGatewayScope: String, CaseIterable, Codable {
   case chat = "chat"
+  case images = "images"
+  case videos = "videos"
   case media = "media"
+  case jobs = "jobs"
+  case localJobs = "local_jobs"
+  case jobsAdmin = "jobs:admin"
   case jobsRead = "jobs:read"
   case usageRead = "usage:read"
+  case read = "read"
 
   static let defaultPhase1Scopes: [String] = [
     APIGatewayScope.chat.rawValue,
@@ -36,7 +42,26 @@ struct APIKeyRecord: Codable, Equatable {
   var revoked_at: Double?
 
   func hasScope(_ scope: APIGatewayScope) -> Bool {
-    scopes.contains(scope.rawValue)
+    if scopes.contains(scope.rawValue) {
+      return true
+    }
+    switch scope {
+    case .images, .videos:
+      return scopes.contains(APIGatewayScope.media.rawValue)
+    case .jobs, .localJobs:
+      return scopes.contains(APIGatewayScope.jobs.rawValue)
+        || scopes.contains(APIGatewayScope.localJobs.rawValue)
+        || scopes.contains(APIGatewayScope.jobsAdmin.rawValue)
+    case .jobsRead:
+      return scopes.contains(APIGatewayScope.read.rawValue)
+        || scopes.contains(APIGatewayScope.jobs.rawValue)
+        || scopes.contains(APIGatewayScope.localJobs.rawValue)
+        || scopes.contains(APIGatewayScope.jobsAdmin.rawValue)
+    case .usageRead:
+      return scopes.contains(APIGatewayScope.read.rawValue)
+    default:
+      return false
+    }
   }
 
   /// Safe metadata representation without `salt` or `secret_sha256`.
@@ -131,7 +156,7 @@ enum APIKeyStore {
         guard !s.isEmpty else { continue }
         guard APIGatewayScope.validRawValues.contains(s) else {
           throw Problem(
-            "Invalid scope '\(s)'. Supported scopes: chat, media, jobs:read, usage:read."
+            "Invalid scope '\(s)'. Supported scopes: chat, images, videos, media, jobs, local_jobs, jobs:admin, jobs:read, usage:read, read."
           )
         }
         if seen.insert(s).inserted {

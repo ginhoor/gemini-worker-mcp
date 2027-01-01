@@ -2,6 +2,7 @@ package security
 
 import (
 	"net"
+	"net/http"
 	"net/netip"
 	"strings"
 )
@@ -137,4 +138,49 @@ func ResolveClientIP(remoteAddr string, xffHeaders []string, trustProxy bool) st
 		}
 	}
 	return InvalidProxyClientIP
+}
+
+var proxyForwardingHeaders = []string{
+	"X-Forwarded-For",
+	"Forwarded",
+	"X-Real-IP",
+	"X-Forwarded-Host",
+	"X-Forwarded-Proto",
+	"Via",
+	"Tailscale-User-Login",
+	"Tailscale-User-Name",
+	"Tailscale-User-Profile-Pic",
+	"Tailscale-Caps",
+}
+
+// HasProxyForwardingHeaders reports whether any reverse-proxy or Tailscale Serve forwarding header
+// key is present on the request (even with an empty value, failing closed against proxy header stripping).
+func HasProxyForwardingHeaders(h http.Header) bool {
+	if h == nil {
+		return false
+	}
+	for _, name := range proxyForwardingHeaders {
+		if _, exists := h[http.CanonicalHeaderKey(name)]; exists {
+			return true
+		}
+	}
+	return false
+}
+
+// IsDirectLoopback returns true ONLY when the raw TCP peer is loopback (127.0.0.1 or ::1),
+// the resolved client IP is loopback, AND zero proxy/Tailscale forwarding headers are present.
+// This prevents remote callers behind Tailscale Serve (or any local reverse proxy) from bypassing
+// loopback-only endpoints even when --trust-proxy is enabled or misconfigured.
+func IsDirectLoopback(remoteAddr string, headers http.Header, resolvedClientIP string) bool {
+	peerIP := ExtractPeerIP(remoteAddr)
+	if !IsLoopbackIP(peerIP) {
+		return false
+	}
+	if !IsLoopbackIP(resolvedClientIP) {
+		return false
+	}
+	if HasProxyForwardingHeaders(headers) {
+		return false
+	}
+	return true
 }

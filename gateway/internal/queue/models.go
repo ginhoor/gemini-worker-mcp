@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf16"
 )
 
 var (
@@ -57,6 +58,142 @@ func IsBusyState(state string) bool {
 	return ok
 }
 
+// IsTerminalState reports whether a job state is terminal (done, error, canceled, unconfirmed).
+func IsTerminalState(state string) bool {
+	switch state {
+	case "done", "error", "canceled", "unconfirmed":
+		return true
+	default:
+		return false
+	}
+}
+
+// UTF16Len returns the number of UTF-16 code units in s (matching Swift/JS string length bounds).
+func UTF16Len(s string) int {
+	return len(utf16.Encode([]rune(s)))
+}
+
+// WorkScope extracts the effective task work directory (project preferred over folder) from a job request map.
+func WorkScope(req map[string]any) string {
+	if p, ok := req["project"].(string); ok && strings.TrimSpace(p) != "" {
+		return strings.TrimSpace(p)
+	}
+	if f, ok := req["folder"].(string); ok && strings.TrimSpace(f) != "" {
+		return strings.TrimSpace(f)
+	}
+	return ""
+}
+
+// ScopesOverlap reports whether two local directory paths are identical or parent/child overlapping
+// (case-insensitive to match macOS APFS and Swift WorkerClient.scopesOverlap).
+func ScopesOverlap(a, b string) bool {
+	aClean := strings.Trim(strings.TrimSpace(a), "/")
+	bClean := strings.Trim(strings.TrimSpace(b), "/")
+	if aClean == "" || bClean == "" {
+		return false
+	}
+	left := strings.ToLower(aClean) + "/"
+	right := strings.ToLower(bClean) + "/"
+	return strings.HasPrefix(left, right) || strings.HasPrefix(right, left)
+}
+
+// RuntimeTelemetry captures live Swift runner status for an active/queued job from ready.json + paused.
+type RuntimeTelemetry struct {
+	WorkerState               string
+	BlockedReason             string
+	AwaitingApproval          bool
+	AwaitingInputKind         string
+	ApprovalPrompt            string
+	AwaitingQuestion          bool
+	Question                  string
+	QuestionSHA256            string
+	QuestionOptions           []string
+	QuestionAllowsCustom      *bool
+	IdleSeconds               *int
+	LastActivityAt            *float64
+}
+
+// ExtractRuntimeTelemetry derives blocked_reason, awaiting_approval, and awaiting_question
+// for a job from ready.json and the paused sentinel, matching Swift WorkerClient.swift semantics.
+func ExtractRuntimeTelemetry(row *JobRow, snap map[string]any, paused bool) RuntimeTelemetry {
+	var t RuntimeTelemetry
+	if row == nil || !IsBusyState(row.State) {
+		return t
+	}
+	isFlow := row.Conversation != nil && strings.HasPrefix(*row.Conversation, "google-flow:")
+	if isFlow {
+		if fm := ExtractFlowJobMetadata(row.Request); fm != nil && fm.BlockedReason != nil {
+			t.BlockedReason = strings.TrimSpace(*fm.BlockedReason)
+		}
+		return t
+	}
+
+	ws, _ := snap["state"].(string)
+	ws = strings.TrimSpace(ws)
+	t.WorkerState = ws
+
+	// Active job telemetry (idle_s, awaiting_approval, awaiting_question) from ready.json active_jobs[job_id].
+	if row.State == "running" && snap != nil {
+		if activeMap, ok := snap["active_jobs"].(map[string]any); ok {
+			if entry, ok := activeMap[row.ID].(map[string]any); ok {
+				if v, ok := entry["idle_s"].(float64); ok {
+					iv := int(v)
+					if iv < 0 {
+						iv = 0
+					}
+					t.IdleSeconds = &iv
+				}
+				if v, ok := entry["last_activity_at"].(float64); ok {
+					t.LastActivityAt = &v
+				}
+				if b, _ := entry["awaiting_approval"].(bool); b {
+					t.AwaitingApproval = true
+					if s, _ := entry["awaiting_input_kind"].(string); strings.TrimSpace(s) != "" {
+						t.AwaitingInputKind = strings.TrimSpace(s)
+					}
+					if s, _ := entry["approval_prompt"].(string); strings.TrimSpace(s) != "" {
+						t.ApprovalPrompt = strings.TrimSpace(s)
+					}
+				}
+				if b, _ := entry["awaiting_question"].(bool); b {
+					t.AwaitingQuestion = true
+					if s, _ := entry["question"].(string); strings.TrimSpace(s) != "" {
+						t.Question = strings.TrimSpace(s)
+					}
+					if s, _ := entry["question_sha256"].(string); strings.TrimSpace(s) != "" {
+						t.QuestionSHA256 = strings.TrimSpace(s)
+					}
+					if rawOpts, ok := entry["question_options"].([]any); ok {
+						for _, item := range rawOpts {
+							if osStr, ok := item.(string); ok && strings.TrimSpace(osStr) != "" {
+								t.QuestionOptions = append(t.QuestionOptions, osStr)
+							}
+						}
+					}
+					if allow, ok := entry["question_allows_custom_answer"].(bool); ok {
+						t.QuestionAllowsCustom = &allow
+					}
+				}
+			}
+		}
+	}
+
+	// Blocker classification:
+	// - Running jobs ignore paused (paused only stops dispatching new queued jobs).
+	// - Non-normal runner states (including hard blockers and composer waits) surface as blocked_reason.
+	if (paused || ws == "paused") && row.State != "running" {
+		t.BlockedReason = "paused"
+		return t
+	}
+	if ws != "" && ws != "paused" {
+		_, isNormal := NormalRunnerStates[ws]
+		if !isNormal {
+			t.BlockedReason = ws
+		}
+	}
+	return t
+}
+
 // JobRow mirrors the SQLite schema v2 `jobs` table row.
 type JobRow struct {
 	ID            string
@@ -84,11 +221,40 @@ type ImageManifest struct {
 }
 
 type ImageManifestEntry struct {
-	Digest     string  `json:"digest"`
-	Width      int     `json:"width"`
-	Height     int     `json:"height"`
-	Size       int     `json:"size"`
-	ExportPath *string `json:"exportPath,omitempty"`
+	Digest        string  `json:"digest"`
+	FileExtension string  `json:"fileExtension,omitempty"` // default "png"; allows "png", "jpg", "webp"
+	MimeType      string  `json:"mimeType,omitempty"`      // default "image/png"
+	Width         int     `json:"width"`
+	Height        int     `json:"height"`
+	Size          int     `json:"size"`
+	Quality       string  `json:"quality,omitempty"`
+	ClipIndex     *int    `json:"clipIndex,omitempty"`
+	ExportJobID   string  `json:"exportJobId,omitempty"`
+	ExportPath    *string `json:"exportPath,omitempty"`
+}
+
+// ResolvedExtension returns the lowercase normalized image extension ("png", "jpg", or "webp").
+func (e ImageManifestEntry) ResolvedExtension() string {
+	switch strings.ToLower(strings.TrimSpace(e.FileExtension)) {
+	case "jpg", "jpeg":
+		return "jpg"
+	case "webp":
+		return "webp"
+	default:
+		return "png"
+	}
+}
+
+// ResolvedMimeType returns the strict whitelisted MIME type for this image manifest entry.
+func (e ImageManifestEntry) ResolvedMimeType() string {
+	switch e.ResolvedExtension() {
+	case "jpg":
+		return "image/jpeg"
+	case "webp":
+		return "image/webp"
+	default:
+		return "image/png"
+	}
 }
 
 // VideoManifest matches Swift App/ReplyVideos.swift Codable JSON.
@@ -108,7 +274,77 @@ type VideoManifestEntry struct {
 	HasAudio        bool    `json:"hasAudio"`
 	Size            int     `json:"size"`
 	PreviewDigest   *string `json:"previewDigest,omitempty"`
+	Quality         string  `json:"quality,omitempty"`
+	ClipIndex       *int    `json:"clipIndex,omitempty"`
+	ExportJobID     string  `json:"exportJobId,omitempty"`
 	ExportPath      *string `json:"exportPath,omitempty"`
+}
+
+// FlowExportRecord stores sanitized metadata for a secondary Google Flow export on a job.
+// Host filesystem paths are never stored here.
+type FlowExportRecord struct {
+	ExportJobID     string  `json:"export_job_id"`
+	FlowExportJobID string  `json:"flow_export_job_id,omitempty"`
+	RequestID       string  `json:"request_id,omitempty"`
+	ClipIndex       int     `json:"clip_index"`
+	Quality         string  `json:"quality"`
+	State           string  `json:"state"`
+	SelectedOption  *string `json:"selected_option,omitempty"`
+	Filename        string  `json:"filename,omitempty"`
+	DownloadURL     string  `json:"download_url,omitempty"`
+	PreviewURL      string  `json:"preview_image_url,omitempty"`
+	MimeType        string  `json:"mime_type,omitempty"`
+	Width           int     `json:"width,omitempty"`
+	Height          int     `json:"height,omitempty"`
+	DurationSeconds float64 `json:"duration_seconds,omitempty"`
+	Bytes           int64   `json:"bytes,omitempty"`
+	SHA256          string  `json:"sha256,omitempty"`
+	Error           *string `json:"error,omitempty"`
+	ErrorCode       *string `json:"error_code,omitempty"`
+	CreatedAt       int64   `json:"created_at"`
+	CompletedAt     *int64  `json:"completed_at,omitempty"`
+}
+
+// FlowJobMetadata holds Google Flow execution & export telemetry persisted inside request["gateway_flow"].
+type FlowJobMetadata struct {
+	FlowJobID        string             `json:"flow_job_id,omitempty"`
+	FlowKind         string             `json:"flow_kind,omitempty"`
+	FlowState        string             `json:"flow_state,omitempty"`
+	Progress         *string            `json:"progress,omitempty"`
+	EstimatedCredits *int               `json:"estimated_credits,omitempty"`
+	CreditsAfter     *int               `json:"credits_after,omitempty"`
+	CreditsRemaining *int               `json:"credits_remaining,omitempty"`
+	CreditsResetText *string            `json:"credits_reset_text,omitempty"`
+	CancelRequested  bool               `json:"cancel_requested,omitempty"`
+	BlockedReason    *string            `json:"blocked_reason,omitempty"`
+	ErrorCode        *string            `json:"error_code,omitempty"`
+	ClientAction     string             `json:"client_action,omitempty"`
+	FlowModel        string             `json:"flow_model,omitempty"`
+	Resolution       string             `json:"resolution,omitempty"`
+	DownloadQuality  string             `json:"download_quality,omitempty"`
+	ClipCount        int                `json:"clip_count,omitempty"`
+	Exports          []FlowExportRecord `json:"exports,omitempty"`
+}
+
+// IsFlowTerminalState reports whether a Google Flow job or export state is terminal.
+func IsFlowTerminalState(state string) bool {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "done", "error", "canceled", "unconfirmed":
+		return true
+	default:
+		return false
+	}
+}
+
+// ExtractFlowJobMetadata decodes gateway_flow metadata from a job's request JSON if present.
+func ExtractFlowJobMetadata(rawRequest string) *FlowJobMetadata {
+	var wrapper struct {
+		GatewayFlow *FlowJobMetadata `json:"gateway_flow"`
+	}
+	if err := json.Unmarshal([]byte(rawRequest), &wrapper); err != nil {
+		return nil
+	}
+	return wrapper.GatewayFlow
 }
 
 // UsageLimitItem matches Swift App/Desktop.swift UsageLimitItem.

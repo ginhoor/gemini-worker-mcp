@@ -1194,10 +1194,12 @@ final class GeminiWorkerTests: XCTestCase {
     XCTAssertEqual((dshInstalled["dsh"] as? [String: Any])?["installed"] as? Bool, true)
     let dshPluginIndex = dshDir.appendingPathComponent("local-plugins/gemini-worker-relay/index.mjs").path
     let dshPluginCore = dshDir.appendingPathComponent("local-plugins/gemini-worker-relay/relay-core.mjs").path
+    let dshPluginGatewayClient = dshDir.appendingPathComponent("local-plugins/gemini-worker-relay/gateway-client.mjs").path
     let dshRelaySkill = dshDir.appendingPathComponent("skills/gemini-worker-relay/SKILL.md").path
     let dshOffSkill = dshDir.appendingPathComponent("skills/gemini-worker-off/SKILL.md").path
     XCTAssertTrue(fm.fileExists(atPath: dshPluginIndex))
     XCTAssertTrue(fm.fileExists(atPath: dshPluginCore))
+    XCTAssertTrue(fm.fileExists(atPath: dshPluginGatewayClient))
     XCTAssertTrue(fm.fileExists(atPath: dshRelaySkill))
     XCTAssertTrue(fm.fileExists(atPath: dshOffSkill))
 
@@ -1227,6 +1229,7 @@ final class GeminiWorkerTests: XCTestCase {
       dataDir: dataDir)
     XCTAssertEqual((dshUninstalled["dsh"] as? [String: Any])?["uninstalled"] as? Bool, true)
     XCTAssertFalse(fm.fileExists(atPath: dshPluginIndex))
+    XCTAssertFalse(fm.fileExists(atPath: dshPluginGatewayClient))
     XCTAssertFalse(fm.fileExists(atPath: dshRelaySkill))
     XCTAssertFalse(fm.fileExists(atPath: dshOffSkill))
     let restoredPatch = try String(contentsOf: dshPatchURL, encoding: .utf8)
@@ -3199,12 +3202,18 @@ final class GeminiWorkerTests: XCTestCase {
     )
     XCTAssertNil(parseGeminiTaskLimitReply("All unit tests passed. Task limit updated to 15."))
 
-    // 2. SidebarQueue active task detection (in progress + needs attention).
+    // 2. SidebarQueue slot vs attention decoupling: only genuine in-progress tasks occupy slots;
+    // orange "Needs attention" / "需要注意" badges do NOT count as active concurrency slots.
     XCTAssertTrue(SidebarQueue.isInProgress("“Layout Standardization”，进行中"))
     XCTAssertTrue(SidebarQueue.isActiveTask("“Layout Standardization”，进行中"))
-    XCTAssertTrue(SidebarQueue.isActiveTask("“Build Fix”，需要注意"))
+    XCTAssertTrue(SidebarQueue.needsAttention("“Build Fix”，需要注意"))
+    XCTAssertFalse(SidebarQueue.isInProgress("“Build Fix”，需要注意"))
+    XCTAssertFalse(SidebarQueue.isActiveTask("“Build Fix”，需要注意"))
     XCTAssertTrue(SidebarQueue.isInProgress("Build feature, In progress"))
-    XCTAssertTrue(SidebarQueue.isActiveTask("Build feature, Needs attention"))
+    XCTAssertTrue(SidebarQueue.isActiveTask("Build feature, In progress"))
+    XCTAssertTrue(SidebarQueue.needsAttention("Build feature, Needs attention"))
+    XCTAssertFalse(SidebarQueue.isInProgress("Build feature, Needs attention"))
+    XCTAssertFalse(SidebarQueue.isActiveTask("Build feature, Needs attention"))
     XCTAssertFalse(SidebarQueue.isActiveTask("超出任务数量上限"))
     XCTAssertFalse(SidebarQueue.isActiveTask("Completed Architecture Review"))
 
@@ -4263,6 +4272,389 @@ final class GeminiWorkerTests: XCTestCase {
     XCTAssertEqual(afterCircuit["fallback_reason"] as? String, "flow_circuit_open:captcha")
   }
 
+  func testGoogleFlowUpstreamUDSIPCClientAndBootstrapSafety() throws {
+    // Keep Unix socket path short (<104 bytes on macOS).
+    let sockDir = URL(fileURLWithPath: "/tmp/gf-sw-\(UUID().uuidString.prefix(8))", isDirectory: true)
+    try FileManager.default.createDirectory(at: sockDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: sockDir) }
+
+    let sockPath = sockDir.appendingPathComponent("w.sock").path
+    let outPNG = sockDir.appendingPathComponent("uds-out.png")
+    let outGIF = sockDir.appendingPathComponent("uds-out.gif")
+
+    // Generate valid 4x4 PNG & tiny GIF89a.
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let ctx = try XCTUnwrap(
+      CGContext(
+        data: nil, width: 4, height: 4, bitsPerComponent: 8, bytesPerRow: 0,
+        space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    ctx.setFillColor(CGColor(red: 0.1, green: 0.7, blue: 0.4, alpha: 1.0))
+    ctx.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
+    let cgImg = try XCTUnwrap(ctx.makeImage())
+    let pngBuf = NSMutableData()
+    let pngDest = try XCTUnwrap(
+      CGImageDestinationCreateWithData(pngBuf, "public.png" as CFString, 1, nil))
+    CGImageDestinationAddImage(pngDest, cgImg, nil)
+    XCTAssertTrue(CGImageDestinationFinalize(pngDest))
+    try (pngBuf as Data).write(to: outPNG)
+
+    let tinyGIF = Data([
+      0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x21, 0xF9, 0x04, 0x01, 0x00,
+      0x00, 0x00, 0x00, 0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00,
+      0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3B,
+    ])
+    try tinyGIF.write(to: outGIF)
+
+    // Launch a minimal Python AF_UNIX HTTP/1.1 mock UDS server speaking IPC v1.
+    let serverPy = sockDir.appendingPathComponent("mock_uds.py")
+    let pyCode = """
+      import http.server, json, os, socketserver, sys
+      sock_path = sys.argv[1]
+      out_png = sys.argv[2]
+      out_gif = sys.argv[3]
+      last_path = {"path": "", "body": {}}
+      class H(http.server.BaseHTTPRequestHandler):
+          def log_message(self, *args): pass
+          def _send(self, code, obj):
+              raw = (json.dumps(obj) + "\\n").encode()
+              self.send_response(code)
+              self.send_header("Content-Type", "application/json")
+              self.send_header("Content-Length", str(len(raw)))
+              self.end_headers()
+              self.wfile.write(raw)
+          def do_GET(self):
+              if self.path == "/v1/health":
+                  self._send(200, {"ok": True, "ipc_version": "1", "state": "idle", "credits": 1000, "credits_exhausted": False})
+              elif self.path.startswith("/v1/jobs/uds-img-1"):
+                  self._send(200, {"ok": True, "job_id": "uds-img-1", "kind": "image", "state": "done", "provider_meta": {"model": "Nano Banana 3"}, "outputs": [{"path": out_png}]})
+              elif self.path.startswith("/v1/jobs/uds-anim-1"):
+                  self._send(200, {"ok": True, "job_id": "uds-anim-1", "kind": "animate", "state": "done", "provider_meta": {"model": "Omni 1.2 Flash"}, "outputs": [{"path": out_gif}]})
+              elif self.path.startswith("/v1/jobs/uds-unc-1"):
+                  self._send(200, {"ok": True, "job_id": "uds-unc-1", "kind": "video", "state": "unconfirmed", "error": "chat_bind_unconfirmed"})
+              else:
+                  self._send(404, {"ok": False, "error": {"code": "not_found", "message": "not found"}})
+          def do_POST(self):
+              n = int(self.headers.get("Content-Length", "0"))
+              body = json.loads(self.rfile.read(n).decode() or "{}")
+              last_path["path"] = self.path
+              last_path["body"] = body
+              if self.path == "/v1/jobs/image":
+                  self._send(202, {"ok": True, "job_id": "uds-img-1", "kind": "image", "state": "queued"})
+              elif self.path == "/v1/jobs/animate":
+                  if not body.get("start_frame") or not body.get("end_frame"):
+                      self._send(400, {"ok": False, "error": {"code": "invalid_request", "message": "missing frames"}})
+                  else:
+                      self._send(202, {"ok": True, "job_id": "uds-anim-1", "kind": "animate", "state": "queued"})
+              elif self.path == "/v1/jobs/video":
+                  if body.get("prompt") == "trigger_exhausted":
+                      self._send(429, {"ok": False, "error": {"code": "credits_exhausted", "message": "0 credits remaining"}})
+                  elif body.get("prompt") == "trigger_unconfirmed":
+                      self._send(202, {"ok": True, "job_id": "uds-unc-1", "kind": "video", "state": "running"})
+                  else:
+                      self._send(202, {"ok": True, "job_id": "uds-anim-1", "kind": "video", "state": "queued"})
+              else:
+                  self._send(404, {"ok": False, "error": {"code": "not_found", "message": "not found"}})
+      class S(socketserver.UnixStreamServer): pass
+      srv = S(sock_path, H)
+      os.chmod(sock_path, 0o600)
+      srv.serve_forever()
+      """
+    try pyCode.write(to: serverPy, atomically: true, encoding: .utf8)
+
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+    proc.arguments = [serverPy.path, sockPath, outPNG.path, outGIF.path]
+    proc.standardOutput = FileHandle.nullDevice
+    proc.standardError = FileHandle.nullDevice
+    try proc.run()
+    defer {
+      if proc.isRunning { proc.terminate() }
+      proc.waitUntilExit()
+    }
+    // Wait up to 3s for socket to bind.
+    let bindDeadline = Date().addingTimeInterval(3.0)
+    while !FileManager.default.fileExists(atPath: sockPath) && Date() < bindDeadline {
+      Thread.sleep(forTimeInterval: 0.02)
+    }
+    XCTAssertTrue(FileManager.default.fileExists(atPath: sockPath))
+
+    // Marker binary MUST NOT be spawned when UDS socket is already warm!
+    let markerPath = sockDir.appendingPathComponent("should-not-spawn.marker")
+    let sentinelBin = sockDir.appendingPathComponent("sentinel-flow.sh")
+    try "#!/bin/sh\ntouch '\(markerPath.path)'\nexit 1\n".write(
+      to: sentinelBin, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: sentinelBin.path)
+
+    let udsSpec = GoogleFlowServerSpec(
+      command: sentinelBin.path,
+      args: ["mcp"],
+      env: ["GOOGLE_FLOW_WORKER_SOCK": sockPath, "GOOGLE_FLOW_WORKER_HOME": sockDir.path],
+      source: "test"
+    )
+
+    // 1. Image over UDS (zero subprocess spawn!).
+    let imgReq = Request(
+      op: "submit", prompt: "uds image test", expectImage: true, imageAspectRatio: "1:1",
+      mediaRawPrompt: "uds image test", mediaProvider: "flow",
+      flowModel: "nano-banana-3", flowResolution: "2K", flowThinking: "high")
+    let imgReply = try GoogleFlowUpstream.execute(
+      request: imgReq, jobID: "aaaa1111aaaa1111aaaa1111aaaa1111",
+      config: GoogleFlowConfig(), serverSpec: udsSpec, isCancelled: { false })
+    XCTAssertEqual(imgReply.images.count, 1)
+    XCTAssertEqual(imgReply.actualModel, "google-flow:Nano Banana 3")
+    XCTAssertFalse(FileManager.default.fileExists(atPath: markerPath.path))
+
+    // 2. Dual-frame animate over UDS `/v1/jobs/animate`!
+    let animReq = Request(
+      op: "submit", prompt: "camera pan", expectVideo: true, videoDuration: 5,
+      videoAspectRatio: "16:9", videoFormat: "gif", mediaRawPrompt: "camera pan",
+      mediaProvider: "flow", flowStartFrame: outPNG.path, flowEndFrame: outPNG.path)
+    let animReply = try GoogleFlowUpstream.execute(
+      request: animReq, jobID: "bbbb2222bbbb2222bbbb2222bbbb2222",
+      config: GoogleFlowConfig(), serverSpec: udsSpec, isCancelled: { false })
+    XCTAssertEqual(animReply.videos.count, 1)
+    XCTAssertEqual(animReply.videos[0].fileExtension, "gif")
+    XCTAssertFalse(FileManager.default.fileExists(atPath: markerPath.path))
+
+    // 3. 429 credits_exhausted over UDS maps to flow_credits_exhausted.
+    let exhReq = Request(
+      op: "submit", prompt: "trigger_exhausted", expectVideo: true, videoDuration: 8,
+      videoAspectRatio: "16:9", mediaRawPrompt: "trigger_exhausted", mediaProvider: "flow")
+    XCTAssertThrowsError(
+      try GoogleFlowUpstream.execute(
+        request: exhReq, jobID: "cccc3333cccc3333cccc3333cccc3333",
+        config: GoogleFlowConfig(), serverSpec: udsSpec, isCancelled: { false })
+    ) { err in
+      XCTAssertTrue(((err as? Problem)?.message ?? "").contains("flow_credits_exhausted"))
+    }
+
+    // 4. unconfirmed terminal state over UDS maps to flow_unconfirmed (never retried/double-charged).
+    let uncReq = Request(
+      op: "submit", prompt: "trigger_unconfirmed", expectVideo: true, videoDuration: 8,
+      videoAspectRatio: "16:9", mediaRawPrompt: "trigger_unconfirmed", mediaProvider: "auto")
+    XCTAssertThrowsError(
+      try GoogleFlowUpstream.execute(
+        request: uncReq, jobID: "dddd4444dddd4444dddd4444dddd4444",
+        config: GoogleFlowConfig(), serverSpec: udsSpec, isCancelled: { false })
+    ) { err in
+      XCTAssertTrue(((err as? Problem)?.message ?? "").hasPrefix("flow_unconfirmed"))
+    }
+
+    // 5. QueueStore.bootstrap() preserves gateway-managed `google-flow:gw:*` jobs while still marking Swift-owned `google-flow:*` unconfirmed.
+    let db = try QueueStore(at: sockDir.appendingPathComponent("queue.sqlite"))
+    let nowTS = Date().timeIntervalSince1970
+    try db.exec(
+      "INSERT INTO jobs(id,created,changed,state,request,conversation,owner_key_id) VALUES(?,?,?,'running','{}','google-flow:gw:flow123','key-a')",
+      [.text("11112222333344445555666677778888"), .double(nowTS), .double(nowTS)])
+    try db.exec(
+      "INSERT INTO jobs(id,created,changed,state,request,conversation,owner_key_id) VALUES(?,?,?,'running','{}','google-flow:swift456','local')",
+      [.text("88887777666655554444333322221111"), .double(nowTS), .double(nowTS)])
+    try db.bootstrap()
+    XCTAssertEqual(try db.getJob("11112222333344445555666677778888").state, "running")
+    XCTAssertEqual(try db.getJob("88887777666655554444333322221111").state, "unconfirmed")
+  }
+
+  func testGoogleFlowUpstreamP1_2AndP2_3_5ResilienceAndValidation() throws {
+    // 1. P2-3.5(b): flowJobID character allowlist rejects traversal/query injection cleanly.
+    XCTAssertTrue(GoogleFlowUpstream.isValidFlowJobID("uds-img-1"))
+    XCTAssertTrue(GoogleFlowUpstream.isValidFlowJobID("job_550e8400-e29b-41d4-a716-446655440000"))
+    XCTAssertTrue(GoogleFlowUpstream.isValidFlowJobID("a.b:c_d-1"))
+    XCTAssertFalse(GoogleFlowUpstream.isValidFlowJobID(""))
+    XCTAssertFalse(GoogleFlowUpstream.isValidFlowJobID("../evil/path"))
+    XCTAssertFalse(GoogleFlowUpstream.isValidFlowJobID("job..1"))
+    XCTAssertFalse(GoogleFlowUpstream.isValidFlowJobID("job?foo=bar"))
+    XCTAssertFalse(GoogleFlowUpstream.isValidFlowJobID("job/sub"))
+    XCTAssertFalse(GoogleFlowUpstream.isValidFlowJobID("job with space"))
+    XCTAssertFalse(GoogleFlowUpstream.isValidFlowJobID(String(repeating: "a", count: 97)))
+
+    // 2. P2-3.5(a): FlowUDSClient.ensureWorker asynchronously drains >100 KiB stderr/stdout without pipe deadlock.
+    let sockDir = URL(fileURLWithPath: "/tmp/gf-sw2-\(UUID().uuidString.prefix(8))", isDirectory: true)
+    try FileManager.default.createDirectory(at: sockDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: sockDir) }
+
+    let noisyScript = sockDir.appendingPathComponent("noisy-ensure.py")
+    let noisyPy = """
+      #!/usr/bin/env python3
+      import json, sys
+      # Emit >128 KiB to stderr (exceeds macOS 64 KiB pipe buffer) then valid ready JSON to stdout.
+      sys.stderr.write("E" * 131072 + "\\n")
+      sys.stderr.flush()
+      sys.stdout.write(json.dumps({"ok": True, "ready": True, "ipc_version": "1"}) + "\\n")
+      sys.stdout.flush()
+      """
+    try noisyPy.write(to: noisyScript, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: noisyScript.path)
+
+    let noisySpec = GoogleFlowServerSpec(
+      command: noisyScript.path,
+      args: ["mcp"],
+      env: ["GOOGLE_FLOW_WORKER_SOCK": sockDir.appendingPathComponent("unused.sock").path, "GOOGLE_FLOW_WORKER_HOME": sockDir.path],
+      source: "test"
+    )
+    let noisyClient = FlowUDSClient(serverSpec: noisySpec)
+    let tStart = Date()
+    XCTAssertEqual(noisyClient.ensureWorker(), .ready)
+    XCTAssertLessThan(Date().timeIntervalSince(tStart), 3.0)
+
+    // 3. P1-2 (Swift): Post-202 transient poll retries, exhausted poll -> flow_unconfirmed,
+    //    overall timeout -> flow_unconfirmed:flow_timeout, post-connect submit drop -> flow_unconfirmed,
+    //    and invalid job_id -> flow_unconfirmed:invalid_job_id.
+    let sockPath = sockDir.appendingPathComponent("w.sock").path
+    let outPNG = sockDir.appendingPathComponent("uds-retry.png")
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let ctx = try XCTUnwrap(
+      CGContext(
+        data: nil, width: 4, height: 4, bitsPerComponent: 8, bytesPerRow: 0,
+        space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+    ctx.setFillColor(CGColor(red: 0.9, green: 0.3, blue: 0.2, alpha: 1.0))
+    ctx.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
+    let cgImg = try XCTUnwrap(ctx.makeImage())
+    let pngBuf = NSMutableData()
+    let pngDest = try XCTUnwrap(CGImageDestinationCreateWithData(pngBuf, "public.png" as CFString, 1, nil))
+    CGImageDestinationAddImage(pngDest, cgImg, nil)
+    XCTAssertTrue(CGImageDestinationFinalize(pngDest))
+    try (pngBuf as Data).write(to: outPNG)
+
+    let serverPy = sockDir.appendingPathComponent("mock_uds_resilience.py")
+    let pyCode = """
+      import http.server, json, os, socketserver, sys
+      sock_path = sys.argv[1]
+      out_png = sys.argv[2]
+      poll_counts = {}
+      class H(http.server.BaseHTTPRequestHandler):
+          def log_message(self, *args): pass
+          def _send(self, code, obj):
+              raw = (json.dumps(obj) + "\\n").encode()
+              self.send_response(code)
+              self.send_header("Content-Type", "application/json")
+              self.send_header("Content-Length", str(len(raw)))
+              self.end_headers()
+              self.wfile.write(raw)
+          def do_GET(self):
+              if self.path == "/v1/health":
+                  self._send(200, {"ok": True, "ipc_version": "1", "state": "idle", "credits": 1000, "credits_exhausted": False})
+              elif self.path.startswith("/v1/jobs/uds-retry-1"):
+                  c = poll_counts.get("uds-retry-1", 0) + 1
+                  poll_counts["uds-retry-1"] = c
+                  if c == 1:
+                      self._send(500, {"ok": False, "error": {"code": "internal_error", "message": "transient 500"}})
+                  elif c == 2:
+                      # Abrupt EOF / malformed response -> tests retry recovery.
+                      self.connection.close()
+                  else:
+                      self._send(200, {"ok": True, "job_id": "uds-retry-1", "kind": "image", "state": "done", "provider_meta": {"model": "Nano Banana 3"}, "outputs": [{"path": out_png}]})
+              elif self.path.startswith("/v1/jobs/uds-failpoll-1"):
+                  self._send(503, {"ok": False, "error": {"code": "internal_error", "message": "persistent 503"}})
+              elif self.path.startswith("/v1/jobs/uds-slow-1"):
+                  self._send(200, {"ok": True, "job_id": "uds-slow-1", "kind": "image", "state": "running"})
+              else:
+                  self._send(404, {"ok": False, "error": {"code": "not_found", "message": "not found"}})
+          def do_POST(self):
+              n = int(self.headers.get("Content-Length", "0"))
+              body = json.loads(self.rfile.read(n).decode() or "{}")
+              prompt = body.get("prompt", "")
+              if prompt == "trigger_retry_recover":
+                  self._send(202, {"ok": True, "job_id": "uds-retry-1", "kind": "image", "state": "queued"})
+              elif prompt == "trigger_poll_exhaust":
+                  self._send(202, {"ok": True, "job_id": "uds-failpoll-1", "kind": "image", "state": "queued"})
+              elif prompt == "trigger_poll_timeout":
+                  self._send(202, {"ok": True, "job_id": "uds-slow-1", "kind": "image", "state": "queued"})
+              elif prompt == "trigger_bad_id":
+                  self._send(202, {"ok": True, "job_id": "../evil/path", "kind": "image", "state": "queued"})
+              elif prompt == "trigger_submit_drop":
+                  self.connection.close()
+              else:
+                  self._send(404, {"ok": False, "error": {"code": "not_found", "message": "unknown"}})
+      class S(socketserver.UnixStreamServer): pass
+      srv = S(sock_path, H)
+      os.chmod(sock_path, 0o600)
+      srv.serve_forever()
+      """
+    try pyCode.write(to: serverPy, atomically: true, encoding: .utf8)
+
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+    proc.arguments = [serverPy.path, sockPath, outPNG.path]
+    proc.standardOutput = FileHandle.nullDevice
+    proc.standardError = FileHandle.nullDevice
+    try proc.run()
+    defer {
+      if proc.isRunning { proc.terminate() }
+      proc.waitUntilExit()
+    }
+    let bindDeadline = Date().addingTimeInterval(3.0)
+    while !FileManager.default.fileExists(atPath: sockPath) && Date() < bindDeadline {
+      Thread.sleep(forTimeInterval: 0.02)
+    }
+    XCTAssertTrue(FileManager.default.fileExists(atPath: sockPath))
+
+    let udsSpec = GoogleFlowServerSpec(
+      command: noisyScript.path,
+      args: ["mcp"],
+      env: ["GOOGLE_FLOW_WORKER_SOCK": sockPath, "GOOGLE_FLOW_WORKER_HOME": sockDir.path],
+      source: "test"
+    )
+
+    // 3a. Transient poll 500 + abrupt EOF recovers cleanly on poll #3.
+    let retryReq = Request(
+      op: "submit", prompt: "trigger_retry_recover", expectImage: true, imageAspectRatio: "1:1",
+      mediaRawPrompt: "trigger_retry_recover", mediaProvider: "auto")
+    let retryReply = try GoogleFlowUpstream.execute(
+      request: retryReq, jobID: "1111aaaa1111aaaa1111aaaa1111aaaa",
+      config: GoogleFlowConfig(), serverSpec: udsSpec, isCancelled: { false })
+    XCTAssertEqual(retryReply.images.count, 1)
+
+    // 3b. Exhausted poll 503 throws flow_unconfirmed: (never triggers provider=auto Gemini fallback!).
+    let failPollReq = Request(
+      op: "submit", prompt: "trigger_poll_exhaust", expectImage: true, imageAspectRatio: "1:1",
+      mediaRawPrompt: "trigger_poll_exhaust", mediaProvider: "auto")
+    XCTAssertThrowsError(
+      try GoogleFlowUpstream.execute(
+        request: failPollReq, jobID: "2222bbbb2222bbbb2222bbbb2222bbbb",
+        config: GoogleFlowConfig(), serverSpec: udsSpec, isCancelled: { false })
+    ) { err in
+      XCTAssertTrue(((err as? Problem)?.message ?? "").hasPrefix("flow_unconfirmed:poll_"))
+    }
+
+    // 3c. Post-202 timeout throws flow_unconfirmed:flow_timeout (never raw flow_timeout fallback!).
+    let slowReq = Request(
+      op: "submit", prompt: "trigger_poll_timeout", expectImage: true, imageAspectRatio: "1:1",
+      mediaRawPrompt: "trigger_poll_timeout", mediaProvider: "auto")
+    XCTAssertThrowsError(
+      try GoogleFlowUpstream.execute(
+        request: slowReq, jobID: "3333cccc3333cccc3333cccc3333cccc",
+        config: GoogleFlowConfig(), serverSpec: udsSpec, isCancelled: { false },
+        pollTimeoutOverride: 0.35)
+    ) { err in
+      XCTAssertEqual((err as? Problem)?.message, "flow_unconfirmed:flow_timeout")
+    }
+
+    // 3d. Malicious job_id in 202 response throws flow_unconfirmed:invalid_job_id.
+    let badIDReq = Request(
+      op: "submit", prompt: "trigger_bad_id", expectImage: true, imageAspectRatio: "1:1",
+      mediaRawPrompt: "trigger_bad_id", mediaProvider: "auto")
+    XCTAssertThrowsError(
+      try GoogleFlowUpstream.execute(
+        request: badIDReq, jobID: "4444dddd4444dddd4444dddd4444dddd",
+        config: GoogleFlowConfig(), serverSpec: udsSpec, isCancelled: { false })
+    ) { err in
+      XCTAssertEqual((err as? Problem)?.message, "flow_unconfirmed:invalid_job_id")
+    }
+
+    // 3e. Post-connect EOF during POST submit throws flow_unconfirmed:submit_... (prevents double-execution).
+    let dropReq = Request(
+      op: "submit", prompt: "trigger_submit_drop", expectImage: true, imageAspectRatio: "1:1",
+      mediaRawPrompt: "trigger_submit_drop", mediaProvider: "auto")
+    XCTAssertThrowsError(
+      try GoogleFlowUpstream.execute(
+        request: dropReq, jobID: "5555eeee5555eeee5555eeee5555eeee",
+        config: GoogleFlowConfig(), serverSpec: udsSpec, isCancelled: { false })
+    ) { err in
+      XCTAssertTrue(((err as? Problem)?.message ?? "").hasPrefix("flow_unconfirmed:submit_"))
+    }
+  }
+
   func testV400SecurityGuardrailsSecretRedactionAnchoringKillSwitchAndDryRun() throws {
     // 1. User-owned pass-through approval policy: zero secondary path blocking on Gemini inline cards.
     var rules = ApprovalRules()
@@ -4657,5 +5049,441 @@ final class GeminiWorkerTests: XCTestCase {
       jobIDs: [jid], pollSeconds: 0.1, maxWait: 5.0, blockerGrace: 5.0)
     XCTAssertEqual(watchEvt["event"] as? String, "job_finished")
     XCTAssertEqual(watchEvt["triggered_ids"] as? [String], [jid])
+  }
+
+  func testP0StarvationAuditNewlyLaunchedVsGenuineStarvation() throws {
+    let daemonStart: Double = 1_000.0
+    let nowUp: Double = 15_400.0 // Daemon has been running for 4 hours.
+    let nowWall: Double = 1_767_175_200.0
+
+    // 1. Newly launched job (6s ago) with lastPolledAt populated by launch() -> 0 false starvation.
+    let freshJob = ActiveJobAuditRecord(
+      id: "job-fresh",
+      changedWallTime: nowWall - 6.0,
+      timeoutSeconds: 900.0
+    )
+    let freshMetrics = computeActiveJobStarvationMetrics(
+      active: [freshJob],
+      lastPolledAt: ["job-fresh": nowUp - 6.0],
+      lastActivity: ["job-fresh": nowUp - 6.0],
+      daemonStartedAt: daemonStart,
+      nowUptime: nowUp,
+      nowWallTime: nowWall,
+      overdueGraceSeconds: QueueWatchdogPolicy.default.activeOverdueGraceSeconds
+    )
+    XCTAssertEqual(freshMetrics.maxPollStarvationSeconds, 6.0, accuracy: 0.01)
+    let freshAudit = QueueAuditInput(
+      state: "busy",
+      paused: false,
+      activeCount: 1,
+      queuedCount: 0,
+      allActiveAwaitingUser: false,
+      hasGenuineUserDraft: false,
+      userInteracting: false,
+      boxEmpty: true,
+      hasAttachment: false,
+      hasStopButton: true,
+      modelName: "carbon",
+      maxActivePollStarvationSeconds: freshMetrics.maxPollStarvationSeconds,
+      maxActiveOverdueStallSeconds: freshMetrics.maxOverdueStallSeconds,
+      pollIntervalSeconds: pollIntervalSeconds(activeCount: 1),
+      secondsSinceQueueProgress: 6.0,
+      secondsInUnexpectedUIState: 0
+    )
+    XCTAssertTrue(detectQueueAnomalies(freshAudit).isEmpty)
+
+    // 2. Defensive fallback: even if lastPolledAt is missing on a newly launched job,
+    // fallback uses max(daemonStartedAt, lastActivity, changed) instead of 4-hour-old daemonStartedAt.
+    let fallbackMetrics = computeActiveJobStarvationMetrics(
+      active: [freshJob],
+      lastPolledAt: [:],
+      lastActivity: [:],
+      daemonStartedAt: daemonStart,
+      nowUptime: nowUp,
+      nowWallTime: nowWall,
+      overdueGraceSeconds: QueueWatchdogPolicy.default.activeOverdueGraceSeconds
+    )
+    XCTAssertEqual(fallbackMetrics.maxPollStarvationSeconds, 6.0, accuracy: 0.01)
+    XCTAssertEqual(fallbackMetrics.maxOverdueStallSeconds, 0.0, accuracy: 0.01)
+
+    // 3. Genuinely unpolled running job (lastPolledAt 120s ago) STILL triggers active_job_starvation.
+    let starvedJob = ActiveJobAuditRecord(
+      id: "job-starved",
+      changedWallTime: nowWall - 300.0,
+      timeoutSeconds: 900.0
+    )
+    let starvedMetrics = computeActiveJobStarvationMetrics(
+      active: [starvedJob],
+      lastPolledAt: ["job-starved": nowUp - 120.0],
+      lastActivity: ["job-starved": nowUp - 120.0],
+      daemonStartedAt: daemonStart,
+      nowUptime: nowUp,
+      nowWallTime: nowWall,
+      overdueGraceSeconds: QueueWatchdogPolicy.default.activeOverdueGraceSeconds
+    )
+    XCTAssertEqual(starvedMetrics.maxPollStarvationSeconds, 120.0, accuracy: 0.01)
+    let starvedAudit = QueueAuditInput(
+      state: "busy",
+      paused: false,
+      activeCount: 1,
+      queuedCount: 0,
+      allActiveAwaitingUser: false,
+      hasGenuineUserDraft: false,
+      userInteracting: false,
+      boxEmpty: true,
+      hasAttachment: false,
+      hasStopButton: true,
+      modelName: "carbon",
+      maxActivePollStarvationSeconds: starvedMetrics.maxPollStarvationSeconds,
+      maxActiveOverdueStallSeconds: starvedMetrics.maxOverdueStallSeconds,
+      pollIntervalSeconds: pollIntervalSeconds(activeCount: 1),
+      secondsSinceQueueProgress: 120.0,
+      secondsInUnexpectedUIState: 0
+    )
+    XCTAssertEqual(detectQueueAnomalies(starvedAudit), [.activeJobStarvation])
+
+    // 4. Restored in-flight job after daemon restart (changed predates restart, never polled for 95s since restart)
+    // still triggers active_job_starvation via daemonStartedAt fallback.
+    let restartedDaemonAt = nowUp - 95.0
+    let restoredJob = ActiveJobAuditRecord(
+      id: "job-restored",
+      changedWallTime: nowWall - 500.0,
+      timeoutSeconds: 900.0
+    )
+    let restoredMetrics = computeActiveJobStarvationMetrics(
+      active: [restoredJob],
+      lastPolledAt: [:],
+      lastActivity: [:],
+      daemonStartedAt: restartedDaemonAt,
+      nowUptime: nowUp,
+      nowWallTime: nowWall,
+      overdueGraceSeconds: QueueWatchdogPolicy.default.activeOverdueGraceSeconds
+    )
+    XCTAssertEqual(restoredMetrics.maxPollStarvationSeconds, 95.0, accuracy: 0.01)
+    let restoredAudit = QueueAuditInput(
+      state: "busy",
+      paused: false,
+      activeCount: 1,
+      queuedCount: 0,
+      allActiveAwaitingUser: false,
+      hasGenuineUserDraft: false,
+      userInteracting: false,
+      boxEmpty: true,
+      hasAttachment: false,
+      hasStopButton: true,
+      modelName: "carbon",
+      maxActivePollStarvationSeconds: restoredMetrics.maxPollStarvationSeconds,
+      maxActiveOverdueStallSeconds: restoredMetrics.maxOverdueStallSeconds,
+      pollIntervalSeconds: pollIntervalSeconds(activeCount: 1),
+      secondsSinceQueueProgress: 95.0,
+      secondsInUnexpectedUIState: 0
+    )
+    XCTAssertEqual(detectQueueAnomalies(restoredAudit), [.activeJobStarvation])
+  }
+
+  func testP1OrangeFlagSlotDecouplingAndTerminalWorkerFilter() throws {
+    // (a) Terminated sessions carrying orange "Needs attention" / "需要注意" badges contribute 0 external_running.
+    let sidebarRows: [(id: String, label: String)] = [
+      ("conv-stalled-zh", "“审计任务”，需要注意"),
+      ("conv-stalled-en", "Build check, Needs attention"),
+      ("conv-managed-attention", "“在途受管任务”，需要注意"),
+      ("conv-manual-running", "“手动任务”，进行中"),
+      ("conv-stale-worker-error", "“已终止残标”，进行中"),
+      ("conv-done-plain", "“已完成会话”"),
+    ]
+    let inProgressIDs = Set(sidebarRows.filter { SidebarQueue.isInProgress($0.label) }.map(\.id))
+    let attentionIDs = Set(sidebarRows.filter { SidebarQueue.needsAttention($0.label) }.map(\.id))
+
+    XCTAssertEqual(inProgressIDs, Set(["conv-manual-running", "conv-stale-worker-error"]))
+    XCTAssertEqual(
+      attentionIDs,
+      Set(["conv-stalled-zh", "conv-stalled-en", "conv-managed-attention"])
+    )
+
+    // Verify QueueStore.terminalConversationIDs filters error/canceled/done/unconfirmed,
+    // while NOT filtering conversations whose latest job is running (e.g. active followup).
+    let dir = try makeTempDir("p1-terminal-filter")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let cfg = dir.appendingPathComponent("settings.json")
+    WorkerPaths.ensureDefaultSettingsIfNeeded(at: cfg)
+    let client = WorkerClient(dataDir: dir, configURL: cfg, allowLaunch: false)
+    let db = try QueueStore(inDataDir: dir)
+
+    let jErr = try XCTUnwrap(
+      (try client.enqueue(request: try client.plan(prompt: "err job"), requestID: "p1-err"))["job_id"]
+        as? String)
+    try db.exec(
+      "UPDATE jobs SET state='error', error='stalled_timeout', conversation='conv-stale-worker-error' WHERE id=?",
+      [.text(jErr)])
+
+    let jDone = try XCTUnwrap(
+      (try client.enqueue(request: try client.plan(prompt: "done job"), requestID: "p1-done"))["job_id"]
+        as? String)
+    try db.exec(
+      "UPDATE jobs SET state='done', answer='ok', conversation='conv-done-then-running' WHERE id=?",
+      [.text(jDone)])
+    let jFollow = try XCTUnwrap(
+      (try client.followup(jobID: jDone, prompt: "continue", requestID: "p1-follow"))["job_id"]
+        as? String)
+    try db.exec(
+      "UPDATE jobs SET state='running', conversation='conv-done-then-running' WHERE id=?",
+      [.text(jFollow)])
+
+    let terminalMatches = try db.terminalConversationIDs(
+      matching: Set(["conv-stale-worker-error", "conv-manual-running", "conv-done-then-running"])
+    )
+    XCTAssertEqual(terminalMatches, Set(["conv-stale-worker-error"]))
+
+    // (a)+(b) Orange-flagged terminated sessions contribute 0; stale terminal Worker conversation
+    // filtered defensively; genuinely in-progress manual session counts as external_running = 1.
+    let gate = evaluateConcurrencyGate(
+      managedRunningCount: 1,
+      managedConversationIDs: Set(["conv-managed-attention"]),
+      observedActiveSidebarIDs: inProgressIDs,
+      terminalWorkerConversationIDs: terminalMatches,
+      configuredCapacity: 5,
+      now: 100,
+      cooldownUntil: 0,
+      cooldownObservedRunning: nil
+    )
+    XCTAssertEqual(gate.externalRunning, 1)
+    XCTAssertEqual(gate.effectiveRunning, 2)
+    XCTAssertTrue(gate.allowed)
+
+    // When only orange-flagged terminated sessions exist, external_running is strictly 0.
+    let onlyOrangeRows = Set(
+      [
+        ("c-err-1", "“中断任务1”，需要注意"),
+        ("c-err-2", "Stalled Task 2, Needs attention"),
+        ("c-err-3", "“中断任务3”，需要注意！"),
+      ]
+      .filter { SidebarQueue.isInProgress($0.1) }
+      .map(\.0)
+    )
+    let orangeOnlyGate = evaluateConcurrencyGate(
+      managedRunningCount: 0,
+      managedConversationIDs: [],
+      observedActiveSidebarIDs: onlyOrangeRows,
+      terminalWorkerConversationIDs: [],
+      configuredCapacity: 5,
+      now: 100,
+      cooldownUntil: 0,
+      cooldownObservedRunning: nil
+    )
+    XCTAssertEqual(orangeOnlyGate.externalRunning, 0)
+    XCTAssertEqual(orangeOnlyGate.effectiveRunning, 0)
+    XCTAssertTrue(orangeOnlyGate.allowed)
+
+    // (c) Managed running job with "Needs attention" still preempts normal polling immediately.
+    let managedCandidates = [
+      ActivePollCandidate(
+        jobID: "job-other", conversationID: "conv-other", nextPollAt: 90, lastPolledAt: 80,
+        attentionCooldownUntil: 0, awaitingQuestion: false),
+      ActivePollCandidate(
+        jobID: "job-managed-attn", conversationID: "conv-managed-attention", nextPollAt: 120,
+        lastPolledAt: 99, attentionCooldownUntil: 0, awaitingQuestion: false),
+    ]
+    let preemptPick = try XCTUnwrap(
+      selectNextPollJob(
+        candidates: managedCandidates,
+        now: 100,
+        sidebarOrder: sidebarRows.map(\.id),
+        attentionConversations: attentionIDs,
+        lastCursorIndex: -1
+      ))
+    XCTAssertEqual(preemptPick.jobID, "job-managed-attn")
+    XCTAssertTrue(preemptPick.isAttentionPreemption)
+  }
+
+  func testP2TaskDefaultTimeoutWorkspaceLivenessAndL2StallThrottle() throws {
+    // 1. Default timeout policy: mode=task -> 900s, mode=chat -> 600s, explicit overrides respected.
+    XCTAssertEqual(JobTimeoutPolicy.defaultSeconds(forMode: "task"), 900)
+    XCTAssertEqual(JobTimeoutPolicy.defaultSeconds(forMode: "chat"), 600)
+    XCTAssertEqual(JobTimeoutPolicy.defaultSeconds(forMode: nil), 600)
+
+    let dir = try makeTempDir("p2-timeout-and-liveness")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let projDir = dir.appendingPathComponent("sample-repo")
+    try FileManager.default.createDirectory(at: projDir, withIntermediateDirectories: true)
+    let cfg = dir.appendingPathComponent("settings.json")
+    try Data(
+      #"{"chat":{"model":"carbon","thinking":"high"},"task":{"model":"carbon","fixed_home":false},"max_running":5,"folders":{}}"#
+        .utf8
+    ).write(to: cfg)
+    let client = WorkerClient(dataDir: dir, configURL: cfg, allowLaunch: false)
+    let db = try QueueStore(inDataDir: dir)
+
+    let taskPlanDefault = try client.plan(
+      prompt: "Audit repo", mode: "task", folder: projDir.path, project: projDir.path)
+    XCTAssertEqual(taskPlanDefault["timeout"] as? Int, 900)
+
+    let chatPlanDefault = try client.plan(prompt: "Quick question", mode: "chat")
+    XCTAssertEqual(chatPlanDefault["timeout"] as? Int, 600)
+
+    let taskPlanExplicit = try client.plan(
+      prompt: "Fast task", mode: "task", folder: projDir.path, timeout: 420, project: projDir.path)
+    XCTAssertEqual(taskPlanExplicit["timeout"] as? Int, 420)
+
+    let chatPlanExplicit = try client.plan(
+      prompt: "Long chat", mode: "chat", timeout: 1200)
+    XCTAssertEqual(chatPlanExplicit["timeout"] as? Int, 1200)
+
+    // Followup inherits parent mode default (900 for task, 600 for chat) when timeout is omitted.
+    let taskEnq = try client.enqueue(request: taskPlanDefault, requestID: "p2-task-parent")
+    let taskID = try XCTUnwrap(taskEnq["job_id"] as? String)
+    try db.exec(
+      "UPDATE jobs SET state='done', answer='done', conversation='conv-p2-task' WHERE id=?",
+      [.text(taskID)])
+    let taskFollow = try client.followup(
+      jobID: taskID, prompt: "Second step", requestID: "p2-task-follow")
+    let taskFollowRow = try db.getJob(try XCTUnwrap(taskFollow["job_id"] as? String))
+    let taskFollowReq = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: Data(taskFollowRow.request.utf8)) as? [String: Any])
+    XCTAssertEqual(taskFollowReq["timeout"] as? Int, 900)
+
+    let chatEnq = try client.enqueue(request: chatPlanDefault, requestID: "p2-chat-parent")
+    let chatID = try XCTUnwrap(chatEnq["job_id"] as? String)
+    try db.exec(
+      "UPDATE jobs SET state='done', answer='done', conversation='conv-p2-chat' WHERE id=?",
+      [.text(chatID)])
+    let chatFollow = try client.followup(
+      jobID: chatID, prompt: "Follow chat", requestID: "p2-chat-follow")
+    let chatFollowRow = try db.getJob(try XCTUnwrap(chatFollow["job_id"] as? String))
+    let chatFollowReq = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: Data(chatFollowRow.request.utf8)) as? [String: Any])
+    XCTAssertEqual(chatFollowReq["timeout"] as? Int, 600)
+
+    // 2. Bounded workspace mtime scanner ignores .git/node_modules/.build/DerivedData/.venv and enforces bounds.
+    let fm = FileManager.default
+    let srcDir = projDir.appendingPathComponent("Sources")
+    try fm.createDirectory(at: srcDir, withIntermediateDirectories: true)
+    let srcFile = srcDir.appendingPathComponent("App.swift")
+    try Data("let a = 1\n".utf8).write(to: srcFile)
+    let baseTime = Date(timeIntervalSince1970: 1_767_100_000)
+    try fm.setAttributes([.modificationDate: baseTime], ofItemAtPath: srcDir.path)
+    try fm.setAttributes([.modificationDate: baseTime], ofItemAtPath: srcFile.path)
+
+    for ignored in [".git", "node_modules", ".build", "DerivedData", ".venv"] {
+      let ignoredDir = projDir.appendingPathComponent(ignored)
+      try fm.createDirectory(at: ignoredDir, withIntermediateDirectories: true)
+      let f = ignoredDir.appendingPathComponent("noise.tmp")
+      try Data("noise".utf8).write(to: f)
+      let newerNoise = Date(timeIntervalSince1970: 1_767_105_000)
+      try fm.setAttributes([.modificationDate: newerNoise], ofItemAtPath: f.path)
+      try fm.setAttributes([.modificationDate: newerNoise], ofItemAtPath: ignoredDir.path)
+    }
+
+    let scan1 = WorkspaceMtimeScanner.scanMaxMtime(
+      at: projDir.path, nowWallTime: 1_767_110_000)
+    XCTAssertNotNil(scan1.maxMtime)
+    XCTAssertEqual(scan1.maxMtime ?? 0, 1_767_100_000, accuracy: 1.0)
+    XCTAssertFalse(scan1.truncated)
+
+    // Modifying a real source file advances maxMtime.
+    let editedTime = Date(timeIntervalSince1970: 1_767_102_500)
+    try fm.setAttributes([.modificationDate: editedTime], ofItemAtPath: srcFile.path)
+    let scan2 = WorkspaceMtimeScanner.scanMaxMtime(
+      at: projDir.path, nowWallTime: 1_767_110_000)
+    XCTAssertGreaterThan(scan2.maxMtime ?? 0, scan1.maxMtime ?? 0)
+    XCTAssertEqual(scan2.maxMtime ?? 0, 1_767_102_500, accuracy: 1.0)
+
+    // Entry cap truncates cleanly without traversing unboundedly.
+    let cappedScan = WorkspaceMtimeScanner.scanMaxMtime(
+      at: projDir.path, maxDepth: 4, maxEntries: 1, nowWallTime: 1_767_110_000)
+    XCTAssertTrue(cappedScan.truncated)
+    XCTAssertLessThanOrEqual(cappedScan.scannedEntries, 1)
+
+    // Never scans filesystem root or home directory.
+    XCTAssertFalse(WorkspaceMtimeScanner.isEligibleProjectDirectory("/"))
+    XCTAssertFalse(
+      WorkspaceMtimeScanner.isEligibleProjectDirectory(
+        FileManager.default.homeDirectoryForCurrentUser.path))
+
+    // 3. evaluateTaskStall: workspace liveness extends past 900s, stops if workspace goes idle,
+    // and enforces hard cap against infinite temp-file loops.
+    let noWsStalled = evaluateTaskStall(
+      axIdleSeconds: 900, workspaceActivityUptime: nil, lastAXActivityUptime: 1_000,
+      nowUptime: 1_900, timeoutSeconds: 900)
+    XCTAssertTrue(noWsStalled.shouldStop)
+    XCTAssertFalse(noWsStalled.extendedByWorkspace)
+
+    let wsAlive = evaluateTaskStall(
+      axIdleSeconds: 1_100, workspaceActivityUptime: 2_050, lastAXActivityUptime: 1_000,
+      nowUptime: 2_100, timeoutSeconds: 900)
+    XCTAssertFalse(wsAlive.shouldStop)
+    XCTAssertTrue(wsAlive.extendedByWorkspace)
+    XCTAssertFalse(wsAlive.hitWorkspaceHardCap)
+    XCTAssertEqual(wsAlive.effectiveIdleSeconds, 50, accuracy: 0.01)
+
+    let wsGoneIdle = evaluateTaskStall(
+      axIdleSeconds: 1_050, workspaceActivityUptime: 1_100, lastAXActivityUptime: 1_000,
+      nowUptime: 2_050, timeoutSeconds: 900)
+    XCTAssertTrue(wsGoneIdle.shouldStop)
+    XCTAssertFalse(wsGoneIdle.hitWorkspaceHardCap)
+
+    // Runaway temp-file writer at t=2800 (1800s without AX change, hard cap = 900 + 900 = 1800s) MUST stop!
+    let wsHardCapHit = evaluateTaskStall(
+      axIdleSeconds: 1_800, workspaceActivityUptime: 2_799, lastAXActivityUptime: 1_000,
+      nowUptime: 2_800, timeoutSeconds: 900)
+    XCTAssertTrue(wsHardCapHit.shouldStop)
+    XCTAssertTrue(wsHardCapHit.hitWorkspaceHardCap)
+
+    // 4. L2 reconcileStarvedRunningJobs single-tick stall-stop throttling:
+    // Scenario A: 3 overdue candidates -> all 3 inspected, ONLY 1st stops, 2nd & 3rd deferred.
+    var seenAllowFlagsA: [(String, Bool)] = []
+    let sumA = runBoundedL2Reconcile(
+      candidates: ["job-1", "job-2", "job-3"],
+      maxCandidates: 3,
+      maxStallStopsPerTick: 1
+    ) { job, allowStop in
+      seenAllowFlagsA.append((job, allowStop))
+      return L2ReconcilePollOutcome(
+        inspected: true,
+        triggeredStallStop: allowStop,
+        wasStallEligible: true
+      )
+    }
+    XCTAssertEqual(sumA.inspectedCount, 3)
+    XCTAssertEqual(sumA.stallStopsTriggered, 1)
+    XCTAssertEqual(sumA.deferredStallCandidates, 2)
+    XCTAssertEqual(seenAllowFlagsA.map(\.0), ["job-1", "job-2", "job-3"])
+    XCTAssertEqual(seenAllowFlagsA.map(\.1), [true, false, false])
+
+    // Scenario B: 1st completes normally (no stop), 2nd triggers stall stop, 3rd deferred with allowStop=false.
+    var seenAllowFlagsB: [(String, Bool)] = []
+    let sumB = runBoundedL2Reconcile(
+      candidates: ["done-1", "stalled-2", "stalled-3"],
+      maxCandidates: 3,
+      maxStallStopsPerTick: 1
+    ) { job, allowStop in
+      seenAllowFlagsB.append((job, allowStop))
+      if job == "done-1" {
+        return L2ReconcilePollOutcome(inspected: true, triggeredStallStop: false, wasStallEligible: false)
+      }
+      return L2ReconcilePollOutcome(
+        inspected: true,
+        triggeredStallStop: allowStop,
+        wasStallEligible: true
+      )
+    }
+    XCTAssertEqual(sumB.inspectedCount, 3)
+    XCTAssertEqual(sumB.stallStopsTriggered, 1)
+    XCTAssertEqual(sumB.deferredStallCandidates, 1)
+    XCTAssertEqual(seenAllowFlagsB.map(\.1), [true, true, false])
+
+    // Scenario C: 1st triggers stall stop, 2nd finishes cleanly during non-stop inspection, 3rd progresses.
+    let sumC = runBoundedL2Reconcile(
+      candidates: ["stalled-1", "completed-2", "progressed-3"],
+      maxCandidates: 3,
+      maxStallStopsPerTick: 1
+    ) { job, allowStop in
+      if job == "stalled-1" {
+        return L2ReconcilePollOutcome(inspected: true, triggeredStallStop: allowStop, wasStallEligible: true)
+      }
+      return L2ReconcilePollOutcome(inspected: true, triggeredStallStop: false, wasStallEligible: false)
+    }
+    XCTAssertEqual(sumC.inspectedCount, 3)
+    XCTAssertEqual(sumC.stallStopsTriggered, 1)
+    XCTAssertEqual(sumC.deferredStallCandidates, 0)
   }
 }

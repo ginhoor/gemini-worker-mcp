@@ -14,7 +14,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/callback"
 	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/config"
+	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/flow"
 	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/keystore"
 	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/media"
 	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/queue"
@@ -71,6 +73,14 @@ func errConflict(code, param, msg string) *apiError {
 	return &apiError{Status: http.StatusConflict, Type: "conflict_error", Code: code, Param: param, Message: msg}
 }
 
+func errConflictExtra(code, param, msg string, extra map[string]any) *apiError {
+	return &apiError{Status: http.StatusConflict, Type: "conflict_error", Code: code, Param: param, Message: msg, ExtraFields: extra}
+}
+
+func errUnprocessable(code, param, msg string, extra map[string]any) *apiError {
+	return &apiError{Status: http.StatusUnprocessableEntity, Type: "invalid_request_error", Code: code, Param: param, Message: msg, ExtraFields: extra}
+}
+
 func errPayloadTooLarge(maxBytes int64) *apiError {
 	return &apiError{
 		Status:  http.StatusRequestEntityTooLarge,
@@ -95,6 +105,10 @@ func errServiceUnavailable(code, msg string) *apiError {
 	return &apiError{Status: http.StatusServiceUnavailable, Type: "service_unavailable_error", Code: code, Message: msg}
 }
 
+func errServiceUnavailableExtra(code, msg string, extra map[string]any) *apiError {
+	return &apiError{Status: http.StatusServiceUnavailable, Type: "service_unavailable_error", Code: code, Message: msg, ExtraFields: extra}
+}
+
 func errGatewayTimeout(jobID, msg string) *apiError {
 	return &apiError{Status: http.StatusGatewayTimeout, Type: "timeout_error", Code: "gateway_timeout", Message: msg, JobID: jobID}
 }
@@ -111,23 +125,34 @@ func errInternal(msg string) *apiError {
 	return &apiError{Status: http.StatusInternalServerError, Type: "server_error", Code: "internal_error", Message: msg}
 }
 
-// Server is the pure Go P2 HTTP/SSE/Media API Gateway over Gemini Worker's SQLite WAL queue.
+// Server is the pure Go P2 HTTP/SSE/Media API Gateway over Gemini Worker's SQLite WAL queue
+// and Google Flow's resident UDS HTTP IPC v1 worker.
 type Server struct {
-	opts          config.Options
-	keyStore      *keystore.Store
-	queueStore    *queue.Store
-	fail2ban      *security.IPFail2Ban
-	rateLimiter   *security.RateLimiter
-	audit         *security.AuditLogger
-	mediaVerifier *media.Verifier
-	shortGate     chan struct{}
-	longGate      chan struct{}
-	extraPaths    []string
+	opts                config.Options
+	keyStore            *keystore.Store
+	queueStore          *queue.Store
+	cbStore             *callback.Store
+	cbDispatcher        *callback.Dispatcher
+	flowClient          *flow.Client
+	fail2ban            *security.IPFail2Ban
+	authMissingFail2Ban *security.IPFail2Ban
+	rateLimiter         *security.RateLimiter
+	audit               *security.AuditLogger
+	mediaVerifier       *media.Verifier
+	shortGate           chan struct{}
+	longGate            chan struct{}
+	extraPaths          []string
 
 	httpServer *http.Server
 	listener   net.Listener
 	boundAddr  string
 	boundPort  int
+
+	bgCtx         context.Context
+	bgCancel      context.CancelFunc
+	bgWG          sync.WaitGroup
+	syncMu        sync.Mutex
+	activeSyncers map[string]struct{}
 
 	mu       sync.RWMutex
 	nowFn    func() time.Time
@@ -145,25 +170,66 @@ func New(opts config.Options) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open queue store: %w", err)
 	}
+	cbStore, err := callback.Open(opts.DataDir)
+	if err != nil {
+		_ = qStore.Close()
+		return nil, fmt.Errorf("open callback store: %w", err)
+	}
 
-	extraPaths := []string{opts.DataDir, opts.ConfigPath}
+	extraPaths := []string{opts.DataDir, opts.ConfigPath, opts.FlowHomeDir, opts.FlowSocketPath}
 	if resolved, err := filepath.EvalSymlinks(opts.DataDir); err == nil && resolved != "" && resolved != opts.DataDir {
 		extraPaths = append(extraPaths, resolved)
 	}
+	if resolved, err := filepath.EvalSymlinks(opts.FlowHomeDir); err == nil && resolved != "" && resolved != opts.FlowHomeDir {
+		extraPaths = append(extraPaths, resolved)
+	}
+
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	auditLogger := security.NewAuditLogger(opts.DataDir, opts.MaxAuditLogBytes, extraPaths...)
 
 	s := &Server{
-		opts:          opts,
-		keyStore:      keystore.NewStore(opts.DataDir),
-		queueStore:    qStore,
-		fail2ban:      security.NewIPFail2Ban(security.DefaultFail2BanWindow, security.DefaultFail2BanMaxFailures, security.DefaultFail2BanBanDuration, security.DefaultFail2BanMaxEntries),
+		opts:       opts,
+		keyStore:   keystore.NewStore(opts.DataDir),
+		queueStore: qStore,
+		cbStore:    cbStore,
+		cbDispatcher: callback.NewDispatcher(callback.DispatcherConfig{
+			DataDir:       opts.DataDir,
+			OrcaBinPath:   opts.OrcaBinPath,
+			PollInterval:  opts.CallbackPollInterval,
+			RetryBackoffs: opts.CallbackRetryBackoffs,
+			QueueStore:    qStore,
+			CallbackStore: cbStore,
+			AuditLogger:   auditLogger,
+			ExtraPaths:    extraPaths,
+		}),
+		flowClient: flow.NewClient(flow.ClientConfig{
+			HomeDir:              opts.FlowHomeDir,
+			SocketPath:           opts.FlowSocketPath,
+			BinPath:              opts.FlowBinPath,
+			ConfigPath:           opts.ConfigPath,
+			DisableAutoDiscovery: opts.DisableFlowDiscovery,
+		}),
+		fail2ban:      security.NewIPFail2Ban(opts.Fail2BanWindow, opts.Fail2BanMaxFailures, opts.Fail2BanBanDuration, opts.Fail2BanMaxEntries, opts.Fail2BanTrustedCIDRs...),
 		rateLimiter:   security.NewRateLimiter(60 * time.Second),
-		audit:         security.NewAuditLogger(opts.DataDir, opts.MaxAuditLogBytes, extraPaths...),
+		audit:         auditLogger,
 		mediaVerifier: media.NewVerifier(),
 		shortGate:     make(chan struct{}, opts.MaxShortRequests),
 		longGate:      make(chan struct{}, opts.MaxLongConns),
 		extraPaths:    extraPaths,
+		bgCtx:         bgCtx,
+		bgCancel:      bgCancel,
+		activeSyncers: make(map[string]struct{}),
 		nowFn:         time.Now,
 		pollStep:      150 * time.Millisecond,
+	}
+	if opts.Fail2BanAuthMissingMaxFailures > 0 {
+		s.authMissingFail2Ban = security.NewIPFail2Ban(
+			opts.Fail2BanWindow,
+			opts.Fail2BanAuthMissingMaxFailures,
+			opts.Fail2BanBanDuration,
+			opts.Fail2BanMaxEntries,
+			opts.Fail2BanTrustedCIDRs...,
+		)
 	}
 	s.httpServer = &http.Server{
 		Handler:           s,
@@ -191,13 +257,25 @@ func (s *Server) Start() error {
 	s.gcDone = make(chan struct{})
 	go s.runStagingGC(gcCtx)
 
+	// Recover any interrupted gateway-owned Flow UDS jobs/exports from prior crash or restart.
+	s.RecoverInflightFlowJobs(s.bgCtx)
+
+	// Start persistent Orca callback scheduler (recovers interrupted/pending callbacks on startup).
+	if s.cbDispatcher != nil {
+		s.bgWG.Add(1)
+		go func() {
+			defer s.bgWG.Done()
+			s.cbDispatcher.RunLoop(s.bgCtx)
+		}()
+	}
+
 	go func() {
 		_ = s.httpServer.Serve(ln)
 	}()
 	return nil
 }
 
-// Shutdown gracefully drains active HTTP/SSE requests, stops background GC, and closes SQLite pools.
+// Shutdown gracefully drains active HTTP/SSE requests, stops background Flow syncers & GC, and closes SQLite pools.
 func (s *Server) Shutdown(ctx context.Context) error {
 	var firstErr error
 	if s.httpServer != nil {
@@ -205,10 +283,22 @@ func (s *Server) Shutdown(ctx context.Context) error {
 			firstErr = err
 		}
 	}
+	if s.bgCancel != nil {
+		s.bgCancel()
+	}
+	s.bgWG.Wait()
+	if s.flowClient != nil {
+		s.flowClient.Close()
+	}
 	if s.gcCancel != nil {
 		s.gcCancel()
 		if s.gcDone != nil {
 			<-s.gcDone
+		}
+	}
+	if s.cbStore != nil {
+		if err := s.cbStore.Close(); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
 	if s.queueStore != nil {
@@ -219,7 +309,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return firstErr
 }
 
-// Close releases HTTP server/listener, staging GC, and SQLite resources immediately.
+// Close releases HTTP server/listener, background Flow syncers, staging GC, and SQLite resources immediately.
 func (s *Server) Close() error {
 	var firstErr error
 	if s.httpServer != nil {
@@ -233,10 +323,22 @@ func (s *Server) Close() error {
 		}
 		s.listener = nil
 	}
+	if s.bgCancel != nil {
+		s.bgCancel()
+	}
+	s.bgWG.Wait()
+	if s.flowClient != nil {
+		s.flowClient.Close()
+	}
 	if s.gcCancel != nil {
 		s.gcCancel()
 		if s.gcDone != nil {
 			<-s.gcDone
+		}
+	}
+	if s.cbStore != nil {
+		if err := s.cbStore.Close(); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
 	if s.queueStore != nil {
@@ -247,14 +349,17 @@ func (s *Server) Close() error {
 	return firstErr
 }
 
-func (s *Server) BoundAddr() string              { return s.boundAddr }
-func (s *Server) BoundPort() int                 { return s.boundPort }
-func (s *Server) Host() string                   { return s.opts.Host }
-func (s *Server) KeyStore() *keystore.Store      { return s.keyStore }
-func (s *Server) QueueStore() *queue.Store       { return s.queueStore }
-func (s *Server) Fail2Ban() *security.IPFail2Ban { return s.fail2ban }
+func (s *Server) BoundAddr() string                        { return s.boundAddr }
+func (s *Server) BoundPort() int                           { return s.boundPort }
+func (s *Server) Host() string                             { return s.opts.Host }
+func (s *Server) KeyStore() *keystore.Store                { return s.keyStore }
+func (s *Server) QueueStore() *queue.Store                 { return s.queueStore }
+func (s *Server) CallbackStore() *callback.Store           { return s.cbStore }
+func (s *Server) CallbackDispatcher() *callback.Dispatcher { return s.cbDispatcher }
+func (s *Server) FlowClient() *flow.Client                 { return s.flowClient }
+func (s *Server) Fail2Ban() *security.IPFail2Ban           { return s.fail2ban }
 
-// SetClock overrides time across Server, QueueStore, Fail2Ban, and RateLimiter for deterministic tests.
+// SetClock overrides time across Server, QueueStore, CallbackDispatcher, Fail2Ban, and RateLimiter for deterministic tests.
 func (s *Server) SetClock(fn func() time.Time) {
 	s.mu.Lock()
 	if fn == nil {
@@ -264,7 +369,13 @@ func (s *Server) SetClock(fn func() time.Time) {
 	}
 	s.mu.Unlock()
 	s.queueStore.SetClock(fn)
+	if s.cbDispatcher != nil {
+		s.cbDispatcher.SetClock(fn)
+	}
 	s.fail2ban.SetClock(fn)
+	if s.authMissingFail2Ban != nil {
+		s.authMissingFail2Ban.SetClock(fn)
+	}
 	s.rateLimiter.SetClock(fn)
 }
 
@@ -374,6 +485,14 @@ func (s *Server) errorEnvelope(apiErr *apiError) map[string]any {
 }
 
 func (s *Server) readJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64) (map[string]any, *apiError) {
+	return s.readJSONBodyWithOpts(w, r, maxBytes, false)
+}
+
+func (s *Server) readJSONBodyAllowEmpty(w http.ResponseWriter, r *http.Request, maxBytes int64) (map[string]any, *apiError) {
+	return s.readJSONBodyWithOpts(w, r, maxBytes, true)
+}
+
+func (s *Server) readJSONBodyWithOpts(w http.ResponseWriter, r *http.Request, maxBytes int64, allowEmpty bool) (map[string]any, *apiError) {
 	if r.ContentLength > maxBytes {
 		return nil, errPayloadTooLarge(maxBytes)
 	}
@@ -401,6 +520,9 @@ func (s *Server) readJSONBody(w http.ResponseWriter, r *http.Request, maxBytes i
 		return nil, errBadRequest("invalid_json", "", "Failed to read request body.")
 	}
 	if len(strings.TrimSpace(string(raw))) == 0 {
+		if allowEmpty {
+			return map[string]any{}, nil
+		}
 		return nil, errBadRequest("invalid_json", "", "Request body must be a non-empty JSON object.")
 	}
 	var obj map[string]any
@@ -469,10 +591,21 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 6. Bearer API Key authentication (zero plaintext logging, constant-time HMAC, fail-closed on corruption).
-	bearer := extractBearerToken(r.Header.Get("Authorization"))
+	rawAuth := strings.TrimSpace(r.Header.Get("Authorization"))
+	bearer := extractBearerToken(rawAuth)
 	if bearer == "" {
-		banned := s.fail2ban.RecordFailure(clientIP)
-		s.audit.Log("auth_missing ip=%s path=%s banned=%v", clientIP, r.URL.Path, banned)
+		banned := false
+		if rawAuth == "" || strings.EqualFold(rawAuth, "bearer") {
+			if s.authMissingFail2Ban != nil && !isFail2BanExemptUnauthPath(r.URL.Path) {
+				if s.authMissingFail2Ban.RecordFailure(clientIP) {
+					banned = s.fail2ban.Ban(clientIP)
+				}
+			}
+			s.audit.Log("auth_missing ip=%s path=%s banned=%v", clientIP, r.URL.Path, banned)
+		} else {
+			banned = s.fail2ban.RecordFailure(clientIP)
+			s.audit.Log("auth_failed ip=%s path=%s banned=%v", clientIP, r.URL.Path, banned)
+		}
 		s.writeAPIError(w, errUnauthorized("invalid_api_key", "Missing or malformed Authorization: Bearer <api_key> header."))
 		return
 	}
@@ -530,6 +663,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.routeAuthenticated(w, r, keyRec, clientIP)
 }
 
+func isFail2BanExemptUnauthPath(path string) bool {
+	switch path {
+	case "/", "/docs", "/docs/", "/openapi.json", "/v1/health", "/healthz":
+		return true
+	default:
+		return false
+	}
+}
+
 func extractBearerToken(authHeader string) string {
 	trimmed := strings.TrimSpace(authHeader)
 	if len(trimmed) < 7 || !strings.EqualFold(trimmed[:7], "bearer ") {
@@ -540,6 +682,10 @@ func extractBearerToken(authHeader string) string {
 
 func isLongRunningRoute(r *http.Request) bool {
 	if r.Method == http.MethodPost && (r.URL.Path == "/v1/chat/completions" || r.URL.Path == "/v1/images/generations") {
+		return true
+	}
+	if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/jobs/") &&
+		(strings.HasSuffix(r.URL.Path, "/export") || strings.HasSuffix(r.URL.Path, "/answer") || strings.HasSuffix(r.URL.Path, "/recover")) {
 		return true
 	}
 	if (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.HasPrefix(r.URL.Path, "/v1/jobs/") {
@@ -560,6 +706,26 @@ func isLongRunningRoute(r *http.Request) bool {
 func (s *Server) requireScope(key keystore.Record, scope string) *apiError {
 	if !key.HasScope(scope) {
 		return errForbidden("insufficient_scope", fmt.Sprintf("API key '%s' lacks required scope '%s'.", key.KeyID, scope))
+	}
+	return nil
+}
+
+func (s *Server) isDirectLoopback(r *http.Request, clientIP string) bool {
+	return security.IsDirectLoopback(r.RemoteAddr, r.Header, clientIP)
+}
+
+func (s *Server) isLoopbackJobsAdmin(r *http.Request, key keystore.Record, clientIP string) bool {
+	return s.isDirectLoopback(r, clientIP) && key.HasJobsAdminScope()
+}
+
+func (s *Server) requireDirectLoopbackAndJobsScope(r *http.Request, key keystore.Record, clientIP, action string) *apiError {
+	if !s.isDirectLoopback(r, clientIP) {
+		s.audit.Log("loopback_denied ip=%s key=%s path=%s action=%s", clientIP, key.KeyID, r.URL.Path, action)
+		return errForbidden("loopback_only", fmt.Sprintf("Action '%s' is strictly restricted to direct loopback connections (127.0.0.1 or ::1) without proxy forwarding headers.", action))
+	}
+	if !key.HasLocalJobsScope() {
+		s.audit.Log("scope_denied ip=%s key=%s path=%s need=jobs action=%s", clientIP, key.KeyID, r.URL.Path, action)
+		return errForbidden("insufficient_scope", fmt.Sprintf("API key '%s' lacks required scope 'jobs' (or 'local_jobs') for %s.", key.KeyID, action))
 	}
 	return nil
 }
@@ -624,6 +790,28 @@ func (s *Server) routeAuthenticated(w http.ResponseWriter, r *http.Request, key 
 			return
 		}
 		s.handleUsage(w, r, key, clientIP)
+		return
+	case "/v1/admin/fail2ban":
+		if r.Method != http.MethodGet {
+			s.writeAPIError(w, errMethodNotAllowed("GET"))
+			return
+		}
+		if apiErr := s.requireDirectLoopbackAndJobsScope(r, key, clientIP, "inspect fail2ban status"); apiErr != nil {
+			s.writeAPIError(w, apiErr)
+			return
+		}
+		s.handleFail2BanStatus(w, r, key, clientIP)
+		return
+	case "/v1/admin/fail2ban/unban":
+		if r.Method != http.MethodPost {
+			s.writeAPIError(w, errMethodNotAllowed("POST"))
+			return
+		}
+		if apiErr := s.requireDirectLoopbackAndJobsScope(r, key, clientIP, "unban fail2ban IP"); apiErr != nil {
+			s.writeAPIError(w, apiErr)
+			return
+		}
+		s.handleFail2BanUnban(w, r, key, clientIP)
 		return
 	case "/v1/chat/completions":
 		if r.Method != http.MethodPost {
@@ -694,10 +882,6 @@ func (s *Server) routeAuthenticated(w http.ResponseWriter, r *http.Request, key 
 				}
 				s.handleGetJob(w, r, jobID, key, clientIP)
 			case http.MethodDelete:
-				if !key.CanCancelJobs() {
-					s.writeAPIError(w, errForbidden("insufficient_scope", fmt.Sprintf("API key '%s' lacks scope to cancel jobs.", key.KeyID)))
-					return
-				}
 				s.handleCancelJob(w, r, jobID, key, clientIP)
 			default:
 				s.writeAPIError(w, errMethodNotAllowed("GET, DELETE"))
@@ -705,21 +889,46 @@ func (s *Server) routeAuthenticated(w http.ResponseWriter, r *http.Request, key 
 			return
 
 		case 2:
-			if segs[1] == "cancel" {
-				jobID := segs[0]
-				if !safeJobIDRx.MatchString(jobID) {
-					s.writeAPIError(w, errNotFound("job_not_found", "Job not found."))
-					return
-				}
+			jobID := segs[0]
+			if !safeJobIDRx.MatchString(jobID) {
+				s.writeAPIError(w, errNotFound("job_not_found", "Job not found."))
+				return
+			}
+			switch segs[1] {
+			case "cancel":
 				if r.Method != http.MethodPost {
 					s.writeAPIError(w, errMethodNotAllowed("POST"))
 					return
 				}
-				if !key.CanCancelJobs() {
-					s.writeAPIError(w, errForbidden("insufficient_scope", fmt.Sprintf("API key '%s' lacks scope to cancel jobs.", key.KeyID)))
+				s.handleCancelJob(w, r, jobID, key, clientIP)
+				return
+			case "export":
+				if r.Method != http.MethodPost {
+					s.writeAPIError(w, errMethodNotAllowed("POST"))
 					return
 				}
-				s.handleCancelJob(w, r, jobID, key, clientIP)
+				s.handleExportJob(w, r, jobID, key, clientIP)
+				return
+			case "followup":
+				if r.Method != http.MethodPost {
+					s.writeAPIError(w, errMethodNotAllowed("POST"))
+					return
+				}
+				s.handleFollowupJob(w, r, jobID, key, clientIP)
+				return
+			case "answer":
+				if r.Method != http.MethodPost {
+					s.writeAPIError(w, errMethodNotAllowed("POST"))
+					return
+				}
+				s.handleAnswerJob(w, r, jobID, key, clientIP)
+				return
+			case "recover":
+				if r.Method != http.MethodPost {
+					s.writeAPIError(w, errMethodNotAllowed("POST"))
+					return
+				}
+				s.handleRecoverJob(w, r, jobID, key, clientIP)
 				return
 			}
 

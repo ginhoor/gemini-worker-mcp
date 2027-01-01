@@ -30,7 +30,9 @@
     - `images`: `/v1/images/generations`, `POST /v1/jobs` (`kind=generate_image`), job cancel & own media download
     - `videos`: `/v1/videos/generations`, `POST /v1/jobs` (`kind=generate_video`), job cancel & own media download
     - `media`: P1 compatibility umbrella granting both `images` and `videos`
-    - `jobs:read` / `jobs` / `read`: job list/get/long-poll & own media download (`read` also grants `usage:read`)
+    - `jobs` / `local_jobs`: **loopback-only** local async job orchestration (`mode=task` with existing local `project`, Orca callbacks, `dry_run`, task `followup`, `cancel --force`, interactive `answer`, read-only `recover`, plus implies `jobs:read`). Any non-loopback peer, `X-Forwarded-For` / `Forwarded` / `Tailscale-User-*` proxied request, or non-`jobs` key calling `mode=task` or registering a `callback` is unconditionally rejected with **`403 Forbidden`**.
+    - `jobs:admin`: explicit **loopback-only** operator scope for cross-key inspection (`GET /v1/jobs?all=true`) and management (never granted by default).
+    - `jobs:read` / `read`: job list/get/long-poll & own media download (`read` also grants `usage:read`)
     - `usage:read`: `GET /v1/usage`
     - A `chat`-only key calling `/v1/images/generations` or `/v1/videos/generations` is unconditionally denied with **`403 insufficient_scope`**.
   - Enforces per-key `allowed_cidrs`, `rpm_limit`, `max_concurrent_jobs`, `daily_job_quota`, and atomic UTC `daily_media_quota` (`429 key_quota_exceeded` + `Retry-After`).
@@ -57,23 +59,62 @@
 - `GET /v1/models` — Lists `gemini-thinking`, `gemini-pro`, `gemini-fast`, `gemini-auto`, `gemini-image`, `gemini-video`, plus configured custom models.
 - `GET /v1/usage` — Per-key quota usage (`jobs_used_today`, `media_jobs_used_today`, etc.) + sanitized `usage.json` windows (`raw_texts` stripped).
 - `POST /v1/chat/completions` — Mode A stateless multi-turn transcript, Mode B `X-Gemini-Parent-Job-Id` continuation, optional inline Base64 vision inputs, and SSE (`stream: true`) with `12s` `: keepalive` heartbeats and disconnect cancellation.
-- `POST /v1/jobs` — Async job submission (`kind`: `ask`, `generate_image`, `generate_video`) returning `202 Accepted`.
-- `GET /v1/jobs` — Tenant-isolated job listing (`?limit=1..100&state=...`).
-- `GET /v1/jobs/{job_id}` — Status/result with long-polling (`?wait=0..30` or `?wait_seconds=0..30`) and sanitized relative `media` URLs.
-- `DELETE /v1/jobs/{job_id}` & `POST /v1/jobs/{job_id}/cancel` — Tenant-isolated cancellation.
+- `POST /v1/jobs` — Async job submission (`kind`: `ask`, `generate_image`, `generate_video`, or loopback `jobs`-scoped `mode`: `task` | `chat` with `project`, `thinking`, `request_id`, `timeout`, `dry_run`, and optional Orca `callback`) returning `202 Accepted` (or `200 OK` for `dry_run: true` / completed replay with `replayed: true`).
+- `GET /v1/jobs` — Tenant-isolated job listing (`?limit=1..100&state=...`; loopback `jobs:admin` supports `?all=true`).
+- `GET /v1/jobs/{job_id}` — Status/result with bounded long-polling (`?wait=0..45` or `?wait_seconds=0..45`), live runtime telemetry (`blocked_reason`, `awaiting_approval`, `awaiting_question`, `question_sha256`), `result_path` (loopback `jobs` scope only), `callback_status`, and sanitized relative `media` URLs.
+- `POST /v1/jobs/{job_id}/followup` — Same-conversation follow-up on a completed job (`prompt`, `request_id`, `timeout`, `dry_run`, optional `callback`; task follow-ups require direct loopback + `jobs` scope).
+- `DELETE /v1/jobs/{job_id}` & `POST /v1/jobs/{job_id}/cancel` — Tenant-isolated cancellation (`POST` accepts optional `{"force": true}` for direct loopback `jobs`-scoped keys).
+- `POST /v1/jobs/{job_id}/answer` — Direct loopback + `jobs`-scoped remote answer for an interactive Gemini question card (`choice` | `text` | `dismiss`, optional `expected_question_sha256`).
+- `POST /v1/jobs/{job_id}/recover` — Direct loopback + `jobs`-scoped read-only recovery for `unconfirmed` or `done` conversations (never resends prompts).
 
-### P2 Multimodal & Streaming Media Endpoints
+### Local Orca Callback Wakeups, Result Persistence & Zero-MCP `job` CLI
+- **Sidecar State Store (`<dataDir>/gateway-callbacks.sqlite`, `0600` + WAL)**: Persists callback registrations and delivery state (`pending` / `delivering` / `delivered` / `failed`, `attempts`, `last_error`, `result_path`, `notified_event`) without altering Swift `queue.sqlite`. Automatically recovers interrupted `delivering` / `pending` callbacks on gateway restart.
+- **Result Persistence (`<dataDir>/job-results/<job_id>.md`, `0600`)**: Atomically writes full untruncated output to disk. Answers `<= 8 KiB` are inlined inside `[Untrusted Gemini Worker Output] ... [/Untrusted Gemini Worker Output]` boundaries; answers `> 8 KiB` include a UTF-8 safe preview plus exact `result_path` (0 truncation loss).
+- **Zero-Command-Injection Delivery**: Executes `--orca-bin` (default `$ORCA_CLI_COMMAND` or auto-detected `orca`) strictly via `exec.CommandContext` fixed argv (`orchestration send --from plugin:gemini-worker-gateway --to ... --type handoff --subject ... --body-file <0600-temp>`), deleting the temp body file immediately afterward. Retries failures with bounded backoff (`2s`, `10s`, `30s`).
+- **Least-Privilege Local Key & Zero-MCP Client**:
+  ```sh
+  # Mint a loopback-only least-privilege key for local Orca / agent scripts
+  ./gemini-worker-gateway key create \
+    --key-id local-orca \
+    --label "Local Orca Orchestrator" \
+    --scopes "jobs,usage:read" \
+    --cidr "127.0.0.1/32,::1/128" \
+    --daily-media-quota 0
+  # Save printed api_key to ~/.config/gemini-worker/local-gateway.key (chmod 600)
+
+  # Zero-MCP CLI usage (outputs compact JSON; never puts API key in argv)
+  ./gemini-worker-gateway job submit --mode task --project /abs/path/to/repo --prompt "Audit module" --dry-run
+  ./gemini-worker-gateway job submit --mode task --project /abs/path/to/repo --prompt "Audit module" \
+    --request-id audit-001 --callback-bot ops --callback-item 42
+  ./gemini-worker-gateway job status <job_id> --wait 30
+  ./gemini-worker-gateway job followup <job_id> --prompt "Apply fix" --callback-bot ops --callback-chat new
+  ./gemini-worker-gateway job answer <job_id> --choice 1 --expected-question-sha256 <hash>
+  ./gemini-worker-gateway job recover <job_id>
+  ./gemini-worker-gateway job cancel <job_id> --force
+  ```
+
+### P2 Multimodal, Google Flow UDS IPC v1 & Streaming Media Endpoints
+- **Resident Google Flow UDS IPC v1 Integration (Zero Per-Job MCP Subprocess Spawn)**:
+  - Both `gemini-worker-gateway` (Go `net.Dial("unix", worker.sock)`) and `Gemini Worker.app` (`App/GoogleFlowUpstream.swift`) talk directly to `google-flow-mcp`'s resident `0600` Unix Domain Socket (`GOOGLE_FLOW_WORKER_SOCK`, default `~/Library/Application Support/Google Flow Worker/worker.sock`), waking the daemon on demand via `google-flow-mcp ensure-worker` without implicitly launching Chrome.
+  - `provider=auto` automatically falls back **once** to Gemini App when Flow UDS is unavailable, blocked, or out of credits (never re-submitting `unconfirmed` jobs to prevent double charging).
+  - Read-only `GET /v1/health` and `GET /v1/usage` expose a sanitized `upstream_flow` snapshot (via live UDS `GET /v1/health` when `worker.sock` is active, or local read-only `credits.json` + `ready.json` otherwise — never spawning `ensure-worker` or Chrome).
 - `POST /v1/images/generations` (`images` / `media` scope):
   - Supports `provider=auto|flow|gemini`, `aspect_ratio` / standard `size`, `response_format=url|b64_json`, sync default (`200 OK`) or `async: true` (`202 Accepted`).
+  - Google Flow extensions: `flow_model` (`nano-banana-3` | `nano-banana-2.1` | `nano-banana-2-lite`), `resolution` (`1K` | `2K`), `thinking` (`low` | `medium` | `high`), `download_quality` (`original` | `1k` | `2k` | `4k` | `8k`), `n` (`1..4`), `max_credits` (`0..10000`).
   - Inline Base64 `reference_images`: strict PNG/JPEG/WebP magic-byte validation, max `8 MiB` per image / `16 MiB` total / max `4` images; hard-rejects `file://` and HTTP(S) URLs; stages into `<dataDir>/gateway-staging/<job_id>/` (`0700`/`0600`) and cleans up automatically on error, cancel, completion, or background terminal GC.
   - Enforces atomic UTC `daily_media_quota` (`429` when exhausted).
-  - Returns safe relative gateway paths `/v1/jobs/{job_id}/media/{sha256}.png`.
+  - Returns safe relative gateway paths `/v1/jobs/{job_id}/media/{sha256}.{png|jpg|webp}`.
 - `POST /v1/videos/generations` (`videos` / `media` scope):
-  - Default asynchronous **`202 Accepted`**; supports `provider=auto|flow|gemini`, `aspect_ratio=16:9|9:16`, `format=video|gif`, `duration`, and inline Base64 `start_frame` / `end_frame` / `reference_images` with identical magic-byte/size/sandbox protections.
-  - Completed jobs expose `/v1/jobs/{job_id}/media/{digest}.mp4` and `/v1/jobs/{job_id}/media/{previewDigest}.preview.png`.
+  - Default asynchronous **`202 Accepted`**; supports `provider=auto|flow|gemini`, `aspect_ratio=16:9|9:16`, `format=video|gif`, `duration` (`3..15` for Flow; `10|15` for Gemini), and inline Base64 `start_frame` / `end_frame` / `reference_images` with identical magic-byte/size/sandbox protections.
+  - Google Flow extensions: `flow_model` (`omni` | `veo-lite` | `veo-lite-lp`), `resolution` (`360p` | `720p`), `download_quality` (`original` | `gif` | `360p` | `720p` | `1080p` | `4k`), `n` (`1..4`), `max_credits` (`0..10000`). When `start_frame` (and optional `end_frame`) is supplied on Flow, automatically routes to UDS `POST /v1/jobs/animate`.
+  - Completed jobs expose `progress`, `estimated_credits`, `credits_after`, `exports[]`, `blocked_reason`, and `/v1/jobs/{job_id}/media/{digest}.mp4` + `/v1/jobs/{job_id}/media/{previewDigest}.preview.png`.
+- `POST /v1/jobs/{job_id}/export` (`videos` scope for video jobs, `images` scope for image jobs):
+  - Enqueues secondary high-resolution / upscaled exports (`clip_index`, `quality`: `720p|1080p|4k|8k|gif|original|1k|2k`, optional tenant-scoped `request_id` / `Idempotency-Key`, optional `wait_seconds=0..30`) on an owned completed Flow job.
+  - Enforces strict `owner_key_id` isolation (`404` on foreign jobs), `max_concurrent_jobs`, `daily_job_quota`, `daily_media_quota`, per-job cap (`max_exports_per_job=16`), `longGate` concurrency isolation, and local `output_dir`/path blocking (`400`), ingesting completed exports content-addressed into the source job's whitelisted media manifest for Range 206 download via `GET /v1/jobs/{job_id}/media/{filename}`.
 - `GET` / `HEAD /v1/jobs/{job_id}/media/{filename}`:
-  - Enforces `owner_key_id` (`404` on foreign jobs), strict filename regex (`^[0-9a-f]{64}(\.preview)?\.(png|mp4|gif)$`), raw/encoded traversal refusal, SHA-256 manifest whitelist membership, `O_NOFOLLOW` + non-symlink directory checks, and streaming SHA-256 content verification.
-  - Streams via Go `http.ServeContent` with native **HTTP Range 206** (single range, suffix range, `416` on invalid range), `X-Content-Type-Options: nosniff`, and strict `Content-Type` whitelist (`image/png`, `video/mp4`, `image/gif`).
+  - Enforces `owner_key_id` (`404` on foreign jobs), strict filename regex (`^[0-9a-f]{64}(\.preview)?\.(png|jpg|webp|mp4|gif)$`), raw/encoded traversal refusal, SHA-256 manifest whitelist membership, `O_NOFOLLOW` + non-symlink directory checks, and streaming SHA-256 content verification.
+  - Streams via Go `http.ServeContent` with native **HTTP Range 206** (single range, suffix range, `416` on invalid range), `X-Content-Type-Options: nosniff`, and strict `Content-Type` whitelist (`image/png`, `image/jpeg`, `image/webp`, `video/mp4`, `image/gif`).
+- **Google Flow Error Mapping (All Sanitized)**: `429 credits_exhausted` (with `credits_reset_text`), `503 flow_blocked` / `flow_unavailable` / `flow_uds_unavailable`, `422 credit_cap_exceeded` / `unsupported_export` / `invalid_request`, `409 idempotency_conflict` / `busy`.
 
 ## 4. Prebuilt Release Archive, Source Build, CLI & Operations Templates
 

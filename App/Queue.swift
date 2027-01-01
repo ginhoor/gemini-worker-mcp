@@ -298,11 +298,13 @@ struct ConcurrencyGateDecision: Equatable {
 
 /// Evaluates whether a new queued job may be dispatched into Gemini.app without breaching
 /// either the user's configured `max_running` or Gemini's official 15-task hard ceiling
-/// (accounting for both Worker-managed running jobs and manually started active Gemini sidebar tasks).
+/// (accounting for both Worker-managed running jobs and manually started in-progress Gemini sidebar tasks,
+/// while excluding terminated Worker conversations whose sidebar badges may lag behind).
 func evaluateConcurrencyGate(
   managedRunningCount: Int,
   managedConversationIDs: Set<String>,
   observedActiveSidebarIDs: Set<String>,
+  terminalWorkerConversationIDs: Set<String> = [],
   configuredCapacity: Int,
   hardCeiling: Int = Preferences.maxRunningRange.upperBound,
   observedTaskLimit: Int? = nil,
@@ -310,7 +312,11 @@ func evaluateConcurrencyGate(
   cooldownUntil: Double,
   cooldownObservedRunning: Int?
 ) -> ConcurrencyGateDecision {
-  let externalRunning = observedActiveSidebarIDs.subtracting(managedConversationIDs).count
+  let externalRunning =
+    observedActiveSidebarIDs
+    .subtracting(managedConversationIDs)
+    .subtracting(terminalWorkerConversationIDs)
+    .count
   let effectiveRunning = max(0, managedRunningCount) + externalRunning
   var effectiveLimit = min(max(0, configuredCapacity), max(1, hardCeiling))
   if let observedTaskLimit, observedTaskLimit >= 1 {
@@ -390,6 +396,12 @@ final class DesktopQueue {
   private var lastPollCursorIndex = -1
   private var lastActivity = [String: Double]()
   private var lastActivityWall = [String: Double]()
+  private var lastWorkspaceActivity = [String: Double]()
+  private var lastWorkspaceMtime = [String: Double]()
+  private var lastWorkspaceProbeAt = [String: Double]()
+  private var inFlightWorkspaceProbes = Set<String>()
+  private let workspaceProbeQueue = DispatchQueue(
+    label: "GeminiWorker.workspaceProbe", qos: .utility)
   private var lastFingerprint = [String: UInt64]()
   private var awaitingInput = [String: PendingUserInput]()
   private var lastAwaitingInput = [String: PendingUserInput]()
@@ -799,7 +811,7 @@ final class DesktopQueue {
       )
     }
     let latestActive =
-      (try? db?.queryRecords("SELECT id,changed FROM jobs WHERE state='running'")) ?? []
+      (try? db?.queryRecords("SELECT id,changed,request FROM jobs WHERE state='running'")) ?? []
     let latestWaitingCount =
       (try? db?.queryRecords("SELECT id FROM jobs WHERE state='queued'").count) ?? snap.waiting
     snap.running = latestActive.count
@@ -851,7 +863,16 @@ final class DesktopQueue {
     for job in active {
       guard let id = job["id"] else { continue }
       let activityUptime = lastActivity[id] ?? now
-      let idleSec = max(0, Int(now - activityUptime))
+      let req = try? request(job)
+      let timeout = Double(req?.timeout ?? JobTimeoutPolicy.defaultSeconds(forMode: req?.mode))
+      let stallEval = evaluateTaskStall(
+        axIdleSeconds: max(0, now - activityUptime),
+        workspaceActivityUptime: lastWorkspaceActivity[id],
+        lastAXActivityUptime: activityUptime,
+        nowUptime: now,
+        timeoutSeconds: timeout
+      )
+      let idleSec = max(0, Int(stallEval.effectiveIdleSeconds))
       let wallTs =
         lastActivityWall[id] ?? (Double(job["changed"] ?? "") ?? Date().timeIntervalSince1970)
       var entry: [String: Any] = [
@@ -1104,6 +1125,10 @@ final class DesktopQueue {
             if isCancelled() || code == "canceled_by_user" {
               _ = try? store.finish(id, "canceled", error: nil, onlyFromStates: ["running"])
               log("任务 \(id.prefix(8)) 在 Google Flow 执行期间已被用户取消。")
+            } else if code.hasPrefix("flow_unconfirmed") {
+              _ = try? store.finish(
+                id, "unconfirmed", error: code, onlyFromStates: ["running"])
+              log("任务 \(id.prefix(8)) 在 Google Flow 执行状态未确认（\(code)），已标记为 unconfirmed，不自动重发以免重复扣点。")
             } else {
               self.recordFlowFailureCircuit(code: code, kind: kind)
               if explicitFlowOnly {
@@ -1202,21 +1227,29 @@ final class DesktopQueue {
       return inspectComposerStateForAudit(appAX, screen: screen, recentWorkerPrompts: prompts)
     }()
 
-    var maxPollStarvation = 0.0
-    var maxOverdueStall = 0.0
-    var allActiveOverdue = !active.isEmpty
-    for job in active {
-      guard let id = job["id"] else { continue }
-      let lastPolled = lastPolledAt[id] ?? daemonStartedAt
-      maxPollStarvation = max(maxPollStarvation, max(0, now - lastPolled))
-      let actAt = lastActivity[id] ?? daemonStartedAt
-      let timeout = Double((try? request(job))?.timeout ?? 600)
-      let overdue = (now - actAt) - timeout
-      if overdue > maxOverdueStall { maxOverdueStall = overdue }
-      if overdue < selfHeal.policy.activeOverdueGraceSeconds {
-        allActiveOverdue = false
-      }
+    let auditRecords: [ActiveJobAuditRecord] = active.compactMap { job in
+      guard let id = job["id"] else { return nil }
+      let req = try? request(job)
+      let timeout = Double(req?.timeout ?? JobTimeoutPolicy.defaultSeconds(forMode: req?.mode))
+      return ActiveJobAuditRecord(
+        id: id,
+        changedWallTime: Double(job["changed"] ?? ""),
+        timeoutSeconds: timeout
+      )
     }
+    let starvationMetrics = computeActiveJobStarvationMetrics(
+      active: auditRecords,
+      lastPolledAt: lastPolledAt,
+      lastActivity: lastActivity,
+      lastWorkspaceActivity: lastWorkspaceActivity,
+      daemonStartedAt: daemonStartedAt,
+      nowUptime: now,
+      nowWallTime: Date().timeIntervalSince1970,
+      overdueGraceSeconds: selfHeal.policy.activeOverdueGraceSeconds
+    )
+    let maxPollStarvation = starvationMetrics.maxPollStarvationSeconds
+    let maxOverdueStall = starvationMetrics.maxOverdueStallSeconds
+    let allActiveOverdue = starvationMetrics.allActiveOverdue
     let allActiveAwaitingUser =
       !active.isEmpty
       && active.allSatisfy { job in
@@ -1398,10 +1431,13 @@ final class DesktopQueue {
         let tb = lastPolledAt[b["id"] ?? ""] ?? 0
         return ta < tb
       }
-    var reconciledCount = 0
-    for job in candidates.prefix(3) {
+    let summary = runBoundedL2Reconcile(
+      candidates: candidates,
+      maxCandidates: 3,
+      maxStallStopsPerTick: 1
+    ) { job, allowStallStop in
       do {
-        _ = try pollRunningJob(
+        let outcome = try pollRunningJob(
           jobs,
           app,
           job: job,
@@ -1409,15 +1445,91 @@ final class DesktopQueue {
           managedRunning: managedRunning,
           sidebarAttentionIDs: sidebarSnap.attentionIDs,
           isAttentionPreemption: false,
+          allowStallStop: allowStallStop,
           extraModels: extraModels,
           recentWorkerPrompts: recentWorkerPrompts
         )
-        reconciledCount += 1
+        return L2ReconcilePollOutcome(
+          inspected: true,
+          triggeredStallStop: outcome.triggeredStallStop,
+          wasStallEligible: outcome.wasStallEligible
+        )
       } catch {
-        continue
+        return L2ReconcilePollOutcome(
+          inspected: false,
+          triggeredStallStop: false,
+          wasStallEligible: false
+        )
       }
     }
-    return reconciledCount > 0
+    if summary.deferredStallCandidates > 0 {
+      log(
+        "队列自愈 L2 限停节流：本轮已执行 \(summary.stallStopsTriggered) 次 stalled_timeout 强停，其余 \(summary.deferredStallCandidates) 条已到期在途任务保留待下一轮正常轮询复核。"
+      )
+    }
+    return summary.inspectedCount > 0
+  }
+
+  private struct PollJobResult {
+    let progressed: Bool
+    let triggeredStallStop: Bool
+    let wasStallEligible: Bool
+  }
+
+  private func clearActiveTracking(for id: String, keepLastPolled: Bool = true) {
+    lastActivity.removeValue(forKey: id)
+    lastActivityWall.removeValue(forKey: id)
+    lastWorkspaceActivity.removeValue(forKey: id)
+    lastWorkspaceMtime.removeValue(forKey: id)
+    lastWorkspaceProbeAt.removeValue(forKey: id)
+    inFlightWorkspaceProbes.remove(id)
+    lastFingerprint.removeValue(forKey: id)
+    awaitingInput.removeValue(forKey: id)
+    attentionCooldown.removeValue(forKey: id)
+    if !keepLastPolled {
+      nextPoll.removeValue(forKey: id)
+      lastPolledAt.removeValue(forKey: id)
+    }
+  }
+
+  private func scheduleWorkspaceProbeIfNeeded(
+    jobID: String,
+    request: Request,
+    isBaseline: Bool = false
+  ) {
+    guard request.mode?.lowercased() == "task",
+      let projectPath = request.project,
+      WorkspaceMtimeScanner.isEligibleProjectDirectory(projectPath)
+    else { return }
+    let probeNow = now
+    guard !inFlightWorkspaceProbes.contains(jobID) else { return }
+    if !isBaseline,
+      let prevProbe = lastWorkspaceProbeAt[jobID],
+      probeNow - prevProbe < WorkspaceMtimeScanner.minProbeIntervalSeconds
+    {
+      return
+    }
+    inFlightWorkspaceProbes.insert(jobID)
+    lastWorkspaceProbeAt[jobID] = probeNow
+    workspaceProbeQueue.async { [weak self] in
+      let scan = WorkspaceMtimeScanner.scanMaxMtime(at: projectPath)
+      Self.shared.async { [weak self] in
+        guard let self else { return }
+        self.inFlightWorkspaceProbes.remove(jobID)
+        // Ignore stale results after the job left active tracking.
+        guard self.lastActivity[jobID] != nil || self.lastPolledAt[jobID] != nil else { return }
+        guard let maxMtime = scan.maxMtime else { return }
+        let observedNow = now
+        if let prev = self.lastWorkspaceMtime[jobID] {
+          if !isBaseline && maxMtime > prev + 0.001 {
+            self.lastWorkspaceMtime[jobID] = maxMtime
+            self.lastWorkspaceActivity[jobID] = observedNow
+          }
+        } else {
+          self.lastWorkspaceMtime[jobID] = maxMtime
+        }
+      }
+    }
   }
 
   @discardableResult
@@ -1429,23 +1541,39 @@ final class DesktopQueue {
     managedRunning: Set<String>,
     sidebarAttentionIDs: Set<String>,
     isAttentionPreemption: Bool,
+    allowStallStop: Bool = true,
     extraModels: [String],
     recentWorkerPrompts: [String]
-  ) throws -> Bool {
-    guard let id = job["id"], let cid = job["conversation"] else { return false }
+  ) throws -> PollJobResult {
+    guard let id = job["id"], let cid = job["conversation"] else {
+      return PollJobResult(progressed: false, triggeredStallStop: false, wasStallEligible: false)
+    }
     let r = try request(job)
     let pollNow = now
     nextPoll[id] = pollNow + pollIntervalSeconds(activeCount: active.count)
     lastPolledAt[id] = pollNow
-    let stallTimeout = Double(r.timeout ?? 600)
-    let activityStart = lastActivity[id] ?? now
+    let stallTimeout = Double(r.timeout ?? JobTimeoutPolicy.defaultSeconds(forMode: r.mode))
+    let activityStart = lastActivity[id] ?? pollNow
     if lastActivity[id] == nil {
       lastActivity[id] = activityStart
       lastActivityWall[id] = Date().timeIntervalSince1970
     }
-    let idleSeconds = now - activityStart
-    let stallCandidate = shouldStopForStall(
-      idleSeconds: idleSeconds, timeoutSeconds: stallTimeout, progressed: false)
+    let axIdleSeconds = max(0.0, pollNow - activityStart)
+    if r.mode?.lowercased() == "task",
+      axIdleSeconds >= WorkspaceMtimeScanner.minProbeIntervalSeconds || lastWorkspaceMtime[id] == nil
+    {
+      scheduleWorkspaceProbeIfNeeded(
+        jobID: id, request: r, isBaseline: lastWorkspaceMtime[id] == nil)
+    }
+    let stallEval = evaluateTaskStall(
+      axIdleSeconds: axIdleSeconds,
+      workspaceActivityUptime: lastWorkspaceActivity[id],
+      lastAXActivityUptime: activityStart,
+      nowUptime: pollNow,
+      timeoutSeconds: stallTimeout
+    )
+    let rawStallCandidate = stallEval.shouldStop
+    let stallCandidate = allowStallStop && rawStallCandidate
     do {
       switch try inspectTurn(
         app,
@@ -1459,25 +1587,15 @@ final class DesktopQueue {
         recentWorkerPrompts: recentWorkerPrompts
       ) {
       case .complete(let reply):
-        lastActivity.removeValue(forKey: id)
-        lastActivityWall.removeValue(forKey: id)
-        lastFingerprint.removeValue(forKey: id)
-        awaitingInput.removeValue(forKey: id)
-        attentionCooldown.removeValue(forKey: id)
+        clearActiveTracking(for: id)
         taskLimitRequeueCounts.removeValue(forKey: id)
         try jobs.finishReply(
           id, reply, exportTo: r.imageOutputDirectory, videoExportTo: r.videoOutputDirectory,
           from: ["running"])
         recordQueueProgress()
-        return true
+        return PollJobResult(progressed: true, triggeredStallStop: false, wasStallEligible: false)
       case .taskLimitExceeded(let reportedLimit):
-        lastActivity.removeValue(forKey: id)
-        lastActivityWall.removeValue(forKey: id)
-        lastFingerprint.removeValue(forKey: id)
-        awaitingInput.removeValue(forKey: id)
-        attentionCooldown.removeValue(forKey: id)
-        nextPoll.removeValue(forKey: id)
-        lastPolledAt.removeValue(forKey: id)
+        clearActiveTracking(for: id, keepLastPolled: false)
         observedGeminiTaskLimit = min(
           observedGeminiTaskLimit ?? Preferences.maxRunningRange.upperBound,
           max(1, reportedLimit)
@@ -1510,40 +1628,28 @@ final class DesktopQueue {
           )
         }
         recordQueueProgress()
-        return true
+        return PollJobResult(progressed: true, triggeredStallStop: false, wasStallEligible: false)
       case .canceled(let partialText):
-        lastActivity.removeValue(forKey: id)
-        lastActivityWall.removeValue(forKey: id)
-        lastFingerprint.removeValue(forKey: id)
-        awaitingInput.removeValue(forKey: id)
-        attentionCooldown.removeValue(forKey: id)
+        clearActiveTracking(for: id)
         try jobs.finish(
           id, "canceled", answer: partialText, incomplete: partialText != nil,
           onlyFromStates: ["running"])
         recordQueueProgress()
-        return true
+        return PollJobResult(progressed: true, triggeredStallStop: false, wasStallEligible: false)
       case .stalledStopped(let partialText):
-        lastActivity.removeValue(forKey: id)
-        lastActivityWall.removeValue(forKey: id)
-        lastFingerprint.removeValue(forKey: id)
-        awaitingInput.removeValue(forKey: id)
-        attentionCooldown.removeValue(forKey: id)
+        clearActiveTracking(for: id)
         try jobs.finish(
           id, "error", error: "stalled_timeout", answer: partialText,
           incomplete: partialText != nil, onlyFromStates: ["running"])
         recordQueueProgress()
-        return true
+        return PollJobResult(progressed: true, triggeredStallStop: true, wasStallEligible: true)
       case .failed(let err, let unconfirmed, let partialText):
-        lastActivity.removeValue(forKey: id)
-        lastActivityWall.removeValue(forKey: id)
-        lastFingerprint.removeValue(forKey: id)
-        awaitingInput.removeValue(forKey: id)
-        attentionCooldown.removeValue(forKey: id)
+        clearActiveTracking(for: id)
         try jobs.finish(
           id, unconfirmed ? "unconfirmed" : "error", error: err, answer: partialText,
           incomplete: partialText != nil, onlyFromStates: ["running"])
         recordQueueProgress()
-        return true
+        return PollJobResult(progressed: true, triggeredStallStop: false, wasStallEligible: false)
       case .waiting(let fp, _, let pendingInput):
         if let pendingInput {
           awaitingInput[id] = pendingInput
@@ -1561,20 +1667,19 @@ final class DesktopQueue {
           lastFingerprint[id] = fp
           lastActivity[id] = now
           lastActivityWall[id] = Date().timeIntervalSince1970
+          lastWorkspaceActivity.removeValue(forKey: id)
           recordQueueProgress()
-          return true
+          return PollJobResult(progressed: true, triggeredStallStop: false, wasStallEligible: false)
         }
-        return false
+        return PollJobResult(
+          progressed: false, triggeredStallStop: false, wasStallEligible: rawStallCandidate)
       }
     } catch let e as Problem {
       if e.message == "gemini_server_error" || e.message == "gemini_session_ended" {
-        lastActivity.removeValue(forKey: id)
-        lastActivityWall.removeValue(forKey: id)
-        lastFingerprint.removeValue(forKey: id)
-        awaitingInput.removeValue(forKey: id)
+        clearActiveTracking(for: id)
         try jobs.finish(id, "error", error: e.message, onlyFromStates: ["running"])
         recordQueueProgress()
-        return true
+        return PollJobResult(progressed: true, triggeredStallStop: false, wasStallEligible: false)
       } else if [
         "conversation_modified",
         "gemini_failed_turn",
@@ -1583,13 +1688,14 @@ final class DesktopQueue {
         "stalled_timeout_check_gemini",
         "response_not_text",
       ].contains(e.message) {
-        lastActivity.removeValue(forKey: id)
-        lastActivityWall.removeValue(forKey: id)
-        lastFingerprint.removeValue(forKey: id)
-        awaitingInput.removeValue(forKey: id)
+        let isStallStop =
+          e.message == "stalled_timeout_stop_unconfirmed"
+          || e.message == "stalled_timeout_check_gemini"
+        clearActiveTracking(for: id)
         try jobs.finish(id, "unconfirmed", error: e.message, onlyFromStates: ["running"])
         recordQueueProgress()
-        return true
+        return PollJobResult(
+          progressed: true, triggeredStallStop: isStallStop, wasStallEligible: rawStallCandidate)
       } else {
         throw e
       }
@@ -1607,6 +1713,10 @@ final class DesktopQueue {
     attentionCooldown = attentionCooldown.filter { activeIDs.contains($0.key) }
     lastActivity = lastActivity.filter { activeIDs.contains($0.key) }
     lastActivityWall = lastActivityWall.filter { activeIDs.contains($0.key) }
+    lastWorkspaceActivity = lastWorkspaceActivity.filter { activeIDs.contains($0.key) }
+    lastWorkspaceMtime = lastWorkspaceMtime.filter { activeIDs.contains($0.key) }
+    lastWorkspaceProbeAt = lastWorkspaceProbeAt.filter { activeIDs.contains($0.key) }
+    inFlightWorkspaceProbes = inFlightWorkspaceProbes.intersection(activeIDs)
     lastFingerprint = lastFingerprint.filter { activeIDs.contains($0.key) }
     awaitingInput = awaitingInput.filter { activeIDs.contains($0.key) }
     taskLimitRequeueCounts = taskLimitRequeueCounts.filter { liveIDs.contains($0.key) }
@@ -1647,14 +1757,18 @@ final class DesktopQueue {
       quotaExhaustionInfo(from: latestUsage, maxAgeSeconds: 120) == nil ? waiting : []
     let shouldScanFullSidebar =
       !remainingWaiting.isEmpty && active.count < hardCap && canLeaveCurrent
-    let observedActiveSidebarIDs =
+    let observedInProgressSidebarIDs =
       shouldScanFullSidebar
-      ? screen.allActiveSidebarConversationIDs().union(sidebarSnap.activeIDs)
-      : sidebarSnap.activeIDs
+      ? screen.allInProgressSidebarConversationIDs().union(sidebarSnap.inProgressIDs)
+      : sidebarSnap.inProgressIDs
+    let externalCandidates = observedInProgressSidebarIDs.subtracting(managedRunning)
+    let terminalWorkerIDs =
+      (try? jobs.terminalConversationIDs(matching: externalCandidates)) ?? []
     let gate = evaluateConcurrencyGate(
       managedRunningCount: active.count,
       managedConversationIDs: managedRunning,
-      observedActiveSidebarIDs: observedActiveSidebarIDs,
+      observedActiveSidebarIDs: observedInProgressSidebarIDs,
+      terminalWorkerConversationIDs: terminalWorkerIDs,
       configuredCapacity: capacity,
       observedTaskLimit: observedGeminiTaskLimit,
       now: now,
@@ -1777,10 +1891,16 @@ final class DesktopQueue {
         "UPDATE jobs SET state='running',changed=?,conversation=?,actual_model=? WHERE id=?",
         [.double(Date().timeIntervalSince1970), .text(cid), actualModelVal, .text(id)])
       QueueNotify.postQueueChanged()
-      nextPoll[id] = now + 3
-      lastActivity[id] = now
+      let launchNow = now
+      nextPoll[id] = launchNow + 3
+      lastPolledAt[id] = launchNow
+      lastActivity[id] = launchNow
       lastActivityWall[id] = Date().timeIntervalSince1970
+      lastWorkspaceActivity.removeValue(forKey: id)
+      lastWorkspaceMtime.removeValue(forKey: id)
+      lastWorkspaceProbeAt.removeValue(forKey: id)
       lastFingerprint.removeValue(forKey: id)
+      scheduleWorkspaceProbeIfNeeded(jobID: id, request: r, isBaseline: true)
       recordQueueProgress()
       let restored = restore(app, cid, screen.current)
       try jobs.exec("UPDATE jobs SET restored=? WHERE id=?", [.bool(restored), .text(id)])
@@ -1940,10 +2060,13 @@ final class DesktopQueue {
         } else {
           awaitingInput.removeValue(forKey: targetJobID)
         }
-        lastActivity[targetJobID] = now
+        let answerNow = now
+        lastPolledAt[targetJobID] = answerNow
+        lastActivity[targetJobID] = answerNow
         lastActivityWall[targetJobID] = Date().timeIntervalSince1970
+        lastWorkspaceActivity.removeValue(forKey: targetJobID)
         lastFingerprint.removeValue(forKey: targetJobID)
-        nextPoll[targetJobID] = now + 1.5
+        nextPoll[targetJobID] = answerNow + 1.5
         let postSnap = WorkerStatus(
           state: paused ? "paused" : (active.isEmpty ? "ready" : "busy"),
           running: active.count,
