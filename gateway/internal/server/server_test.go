@@ -1106,3 +1106,330 @@ func TestP2ConsistencyFixesEndFrameChatHashAndServerClose(t *testing.T) {
 		t.Fatalf("expected Server.Close() to close listening socket %s", addr)
 	}
 }
+
+func TestFail2BanTuningLoopbackExemptTieredAuthMissingProbePathsAdminAndConfig(t *testing.T) {
+	t.Parallel()
+
+	// (a) Loopback IPs (127.0.0.1, 127.0.0.2, ::1) making >=5 consecutive unauthenticated requests
+	// across /, /docs, /openapi.json, /v1/health (and /v1/jobs) never trigger a ban; subsequent valid-key requests pass.
+	t.Run("LoopbackAndProbePathsNeverBanUnauthThenAllowValidKey", func(t *testing.T) {
+		t.Parallel()
+		now := time.Date(2027, 1, 1, 9, 54, 0, 0, time.UTC)
+		env := newTestEnv(t, func(o *config.Options) {
+			o.TrustProxy = true
+		})
+		env.srv.SetClock(func() time.Time { return now })
+
+		probePaths := []string{"/", "/docs", "/openapi.json", "/v1/health"}
+		loopbackRemotes := []string{"127.0.0.1:50100", "127.0.0.2:50101", "[::1]:50102"}
+
+		// Mint a key permitted across 127.0.0.0/8, ::1/128, and 100.64.0.0/10.
+		keyLoop, err := env.srv.KeyStore().CreateKey(keystore.CreateOptions{
+			KeyID:        "loop-probe",
+			Label:        "Loopback Probe",
+			Scopes:       []string{"chat", "jobs:read", "usage:read"},
+			AllowedCIDRs: []string{"127.0.0.0/8", "::1/128", "100.64.0.0/10"},
+			RPMLimit:     500,
+		})
+		if err != nil {
+			t.Fatalf("mint loop-probe key: %v", err)
+		}
+
+		for _, remote := range loopbackRemotes {
+			for round := 0; round < 3; round++ { // 3 * 4 = 12 >= 5 unauthenticated hits per loopback IP
+				for _, p := range probePaths {
+					rec := env.doReq(http.MethodGet, p, "", nil, nil, remote)
+					if rec.Code != http.StatusUnauthorized {
+						t.Fatalf("unauth GET %s from %s: expected 401 (unchanged auth posture), got %d", p, remote, rec.Code)
+					}
+				}
+			}
+			// Even wrong API keys from loopback are exempted from fail2ban ban counting (still 401 + audited).
+			for i := 0; i < 6; i++ {
+				rec := env.doReq(http.MethodGet, "/v1/jobs", "gw_sk_wrong_0123456789abcdef0123456789", nil, nil, remote)
+				if rec.Code != http.StatusUnauthorized {
+					t.Fatalf("wrong key #%d from %s: expected 401, got %d", i+1, remote, rec.Code)
+				}
+			}
+			// /healthz remains 200 OK unauthenticated.
+			if h := env.doReq(http.MethodGet, "/healthz", "", nil, nil, remote); h.Code != http.StatusOK {
+				t.Fatalf("/healthz from %s: expected 200, got %d", remote, h.Code)
+			}
+			// Subsequent authenticated requests pass normally (200 OK).
+			for _, authedPath := range []string{"/v1/health", "/v1/models", "/v1/jobs"} {
+				okRec := env.doReq(http.MethodGet, authedPath, keyLoop.APIKey, nil, nil, remote)
+				if okRec.Code != http.StatusOK {
+					t.Fatalf("authenticated GET %s after unauth burst from %s: expected 200, got %d body=%s", authedPath, remote, okRec.Code, okRec.Body.String())
+				}
+			}
+		}
+		if tracked := env.srv.Fail2Ban().TrackedEntries(); tracked != 0 {
+			t.Fatalf("expected 0 tracked fail2ban entries after loopback requests, got %d", tracked)
+		}
+
+		// Also verify non-exempt IP (100.64.50.10 via XFF) sending >=5 auth_missing across /, /docs, /openapi.json, /v1/health, /v1/jobs
+		// is NOT banned by default (Requirement 2 + 3), and subsequent valid key succeeds!
+		xffHdr := map[string]string{"X-Forwarded-For": "100.64.50.10"}
+		for i := 0; i < 8; i++ {
+			p := append(probePaths, "/v1/jobs")[i%5]
+			rec := env.doReq(http.MethodGet, p, "", nil, xffHdr, "127.0.0.1:50110")
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("non-exempt unauth #%d on %s: expected 401, got %d", i+1, p, rec.Code)
+			}
+		}
+		okAfterMissing := env.doReq(http.MethodGet, "/v1/health", keyLoop.APIKey, nil, xffHdr, "127.0.0.1:50110")
+		if okAfterMissing.Code != http.StatusOK {
+			t.Fatalf("expected valid key from 100.64.50.10 to pass after auth_missing burst, got %d body=%s", okAfterMissing.Code, okAfterMissing.Body.String())
+		}
+
+		// Confirm audit log still prints auth_missing with banned=false.
+		auditBytes, err := os.ReadFile(filepath.Join(env.dataDir, "api-gateway.log"))
+		if err != nil {
+			t.Fatalf("read audit log: %v", err)
+		}
+		if !strings.Contains(string(auditBytes), "auth_missing ip=127.0.0.1 path=/docs banned=false") {
+			t.Fatalf("expected auth_missing banned=false in audit log, got:\n%s", string(auditBytes))
+		}
+
+		// Verify Requirement 3 specifically when optional Fail2BanAuthMissingMaxFailures > 0 is enabled:
+		// /, /docs, /openapi.json, /v1/health STILL exempt unauthenticated requests, whereas /v1/models counts them.
+		envOptMissing := newTestEnv(t, func(o *config.Options) {
+			o.TrustProxy = true
+			o.Fail2BanAuthMissingMaxFailures = 3
+		})
+		envOptMissing.srv.SetClock(func() time.Time { return now })
+		xffProbe := map[string]string{"X-Forwarded-For": "100.64.60.11"}
+		for round := 0; round < 3; round++ {
+			for _, p := range probePaths {
+				rec := envOptMissing.doReq(http.MethodGet, p, "", nil, xffProbe, "127.0.0.1:50120")
+				if rec.Code != http.StatusUnauthorized {
+					t.Fatalf("exempt probe %s: expected 401, got %d", p, rec.Code)
+				}
+			}
+		}
+		if okRec := envOptMissing.doReq(http.MethodGet, "/v1/health", envOptMissing.keyA.APIKey, nil, xffProbe, "127.0.0.1:50120"); okRec.Code != http.StatusOK {
+			t.Fatalf("exempt probe paths should never trigger auth_missing ban even when threshold=3, got %d", okRec.Code)
+		}
+		// Non-exempt /v1/models hits threshold=3 on 3rd auth_missing.
+		for i := 0; i < 3; i++ {
+			rec := envOptMissing.doReq(http.MethodGet, "/v1/models", "", nil, xffProbe, "127.0.0.1:50120")
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("non-exempt auth_missing #%d: expected 401, got %d", i+1, rec.Code)
+			}
+		}
+		if banRec := envOptMissing.doReq(http.MethodGet, "/v1/models", envOptMissing.keyA.APIKey, nil, xffProbe, "127.0.0.1:50120"); banRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 ip_temporarily_banned after 3 non-exempt auth_missing when opted in, got %d", banRec.Code)
+		}
+	})
+
+	// (b) Non-exempt IP making 5 consecutive wrong-key (auth_failed) requests within window triggers ban;
+	// during ban period even a valid key gets 403 ip_temporarily_banned; after ban expires valid key passes.
+	t.Run("NonExemptWrongKeyTriggersBanBlocksValidKeyUntilExpiry", func(t *testing.T) {
+		t.Parallel()
+		now := time.Date(2027, 1, 1, 10, 0, 0, 0, time.UTC)
+		env := newTestEnv(t, func(o *config.Options) {
+			o.TrustProxy = true
+		})
+		env.srv.SetClock(func() time.Time { return now })
+
+		xffAttacker := map[string]string{"X-Forwarded-For": "100.64.77.88"}
+		for i := 0; i < 5; i++ {
+			now = now.Add(30 * time.Second) // all 5 within 5m window (total 2m30s)
+			rec := env.doReq(http.MethodGet, "/v1/models", "gw_sk_badkey_0123456789abcdef0123456789", nil, xffAttacker, "127.0.0.1:50200")
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("wrong key #%d: expected 401, got %d", i+1, rec.Code)
+			}
+		}
+
+		// Within 15m ban duration -> valid key is rejected with 403 ip_temporarily_banned!
+		now = now.Add(10 * time.Minute)
+		blockedRec := env.doReq(http.MethodGet, "/v1/models", env.keyA.APIKey, nil, xffAttacker, "127.0.0.1:50200")
+		if blockedRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 during active ban even with valid key, got %d body=%s", blockedRec.Code, blockedRec.Body.String())
+		}
+		if code := decodeJSON(t, blockedRec)["error"].(map[string]any)["code"]; code != "ip_temporarily_banned" {
+			t.Fatalf("expected error.code=ip_temporarily_banned, got %v", code)
+		}
+
+		// Loopback client (127.0.0.1 without XFF) remains completely unaffected while 100.64.77.88 is banned.
+		localOK := env.doReq(http.MethodGet, "/v1/models", env.keyA.APIKey, nil, nil, "127.0.0.1:50201")
+		if localOK.Code != http.StatusOK {
+			t.Fatalf("expected direct loopback unaffected, got %d", localOK.Code)
+		}
+
+		// Also verify URL query-param credential attempts (auth_rejected_query_param) still count toward ban.
+		xffQuery := map[string]string{"X-Forwarded-For": "100.64.77.89"}
+		for i := 0; i < 5; i++ {
+			rec := env.doReq(http.MethodGet, "/v1/models?api_key=leaked", "", nil, xffQuery, "127.0.0.1:50202")
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("query param #%d: expected 401, got %d", i+1, rec.Code)
+			}
+		}
+		if qBan := env.doReq(http.MethodGet, "/v1/models", env.keyA.APIKey, nil, xffQuery, "127.0.0.1:50202"); qBan.Code != http.StatusForbidden {
+			t.Fatalf("expected query-param credential abuse to trigger 403 ban, got %d", qBan.Code)
+		}
+
+		// Advance clock past 15m ban duration -> valid key succeeds again!
+		now = now.Add(5*time.Minute + time.Second)
+		recoveredRec := env.doReq(http.MethodGet, "/v1/models", env.keyA.APIKey, nil, xffAttacker, "127.0.0.1:50200")
+		if recoveredRec.Code != http.StatusOK {
+			t.Fatalf("expected valid key 200 after 15m ban expiry, got %d body=%s", recoveredRec.Code, recoveredRec.Body.String())
+		}
+	})
+
+	// (c) Management endpoints GET /v1/admin/fail2ban & POST /v1/admin/fail2ban/unban:
+	// unbans specified IP; rejects no-key, read-only keys, non-jobs tenant keys, and proxied/non-loopback callers.
+	t.Run("AdminEndpointsStatusUnbanAndStrictAccessControl", func(t *testing.T) {
+		t.Parallel()
+		now := time.Date(2027, 1, 1, 11, 0, 0, 0, time.UTC)
+		env := newTestEnv(t, func(o *config.Options) {
+			o.TrustProxy = true
+		})
+		env.srv.SetClock(func() time.Time { return now })
+
+		keyOps := mintTestKey(t, env.srv, "local-ops", []string{"jobs"}, []string{"127.0.0.1/32", "::1/128", "100.64.0.0/10"})
+		keyAdmin := mintTestKey(t, env.srv, "local-admin", []string{"jobs:admin"}, []string{"127.0.0.1/32", "::1/128", "100.64.0.0/10"})
+		keyReadOnly := mintTestKey(t, env.srv, "ro-key", []string{"read"}, []string{"127.0.0.1/32", "::1/128"})
+		keyJobsReadOnly := mintTestKey(t, env.srv, "jobs-ro-key", []string{"jobs:read", "usage:read"}, []string{"127.0.0.1/32", "::1/128"})
+
+		// Ban 100.64.88.55 via 5 bad keys.
+		targetIP := "100.64.88.55"
+		xffBanned := map[string]string{"X-Forwarded-For": targetIP}
+		for i := 0; i < 5; i++ {
+			env.doReq(http.MethodGet, "/v1/models", "gw_sk_bad_0123456789abcdef0123456789", nil, xffBanned, "127.0.0.1:50300")
+		}
+		if r := env.doReq(http.MethodGet, "/v1/models", env.keyA.APIKey, nil, xffBanned, "127.0.0.1:50300"); r.Code != http.StatusForbidden {
+			t.Fatalf("precondition: expected %s banned (403), got %d", targetIP, r.Code)
+		}
+
+		// 1. Unauthenticated access to management endpoints -> 401.
+		if r := env.doReq(http.MethodGet, "/v1/admin/fail2ban", "", nil, nil, "127.0.0.1:50301"); r.Code != http.StatusUnauthorized {
+			t.Fatalf("no-key GET /v1/admin/fail2ban: expected 401, got %d", r.Code)
+		}
+		if r := env.doReq(http.MethodPost, "/v1/admin/fail2ban/unban", "", map[string]any{"ip": targetIP}, nil, "127.0.0.1:50301"); r.Code != http.StatusUnauthorized {
+			t.Fatalf("no-key POST /v1/admin/fail2ban/unban: expected 401, got %d", r.Code)
+		}
+
+		// 2. Read-only keys & chat-only tenant keys -> 403 insufficient_scope on BOTH status & unban.
+		for _, deniedKey := range []keystore.MintedKey{keyReadOnly, keyJobsReadOnly, env.keyChat, env.keyA} {
+			rGet := env.doReq(http.MethodGet, "/v1/admin/fail2ban", deniedKey.APIKey, nil, nil, "127.0.0.1:50302")
+			if rGet.Code != http.StatusForbidden || decodeJSON(t, rGet)["error"].(map[string]any)["code"] != "insufficient_scope" {
+				t.Fatalf("key %s GET /v1/admin/fail2ban: expected 403 insufficient_scope, got %d body=%s", deniedKey.Record.KeyID, rGet.Code, rGet.Body.String())
+			}
+			rPost := env.doReq(http.MethodPost, "/v1/admin/fail2ban/unban", deniedKey.APIKey, map[string]any{"ip": targetIP}, nil, "127.0.0.1:50302")
+			if rPost.Code != http.StatusForbidden || decodeJSON(t, rPost)["error"].(map[string]any)["code"] != "insufficient_scope" {
+				t.Fatalf("key %s POST /v1/admin/fail2ban/unban: expected 403 insufficient_scope, got %d body=%s", deniedKey.Record.KeyID, rPost.Code, rPost.Body.String())
+			}
+		}
+
+		// 3. Remote / proxied callers (even with jobs or jobs:admin key) -> 403 loopback_only.
+		for _, k := range []keystore.MintedKey{keyOps, keyAdmin} {
+			rRemoteGet := env.doReq(http.MethodGet, "/v1/admin/fail2ban", k.APIKey, nil, map[string]string{"X-Forwarded-For": "100.64.1.2"}, "127.0.0.1:50303")
+			if rRemoteGet.Code != http.StatusForbidden || decodeJSON(t, rRemoteGet)["error"].(map[string]any)["code"] != "loopback_only" {
+				t.Fatalf("proxied GET with %s: expected 403 loopback_only, got %d body=%s", k.Record.KeyID, rRemoteGet.Code, rRemoteGet.Body.String())
+			}
+			rRemotePost := env.doReq(http.MethodPost, "/v1/admin/fail2ban/unban", k.APIKey, map[string]any{"ip": targetIP}, map[string]string{"Tailscale-User-Login": "u@example.com"}, "127.0.0.1:50303")
+			if rRemotePost.Code != http.StatusForbidden || decodeJSON(t, rRemotePost)["error"].(map[string]any)["code"] != "loopback_only" {
+				t.Fatalf("proxied POST with %s: expected 403 loopback_only, got %d body=%s", k.Record.KeyID, rRemotePost.Code, rRemotePost.Body.String())
+			}
+		}
+
+		// 4. Direct loopback with jobs/jobs:admin key -> GET status inspects active ban, POST unban clears it!
+		rStatus := env.doReq(http.MethodGet, "/v1/admin/fail2ban", keyOps.APIKey, nil, nil, "127.0.0.1:50304")
+		if rStatus.Code != http.StatusOK {
+			t.Fatalf("GET /v1/admin/fail2ban: expected 200, got %d body=%s", rStatus.Code, rStatus.Body.String())
+		}
+		stObj := decodeJSON(t, rStatus)
+		if stObj["tracked_entries"] != float64(1) || stObj["active_bans_count"] != float64(1) {
+			t.Fatalf("unexpected status counts: %+v", stObj)
+		}
+		bans := stObj["active_bans"].([]any)
+		ban0 := bans[0].(map[string]any)
+		if ban0["ip"] != targetIP || ban0["expires_at"] != float64(now.Add(15*time.Minute).Unix()) {
+			t.Fatalf("unexpected active ban item: %+v", ban0)
+		}
+
+		// Invalid IP payload returns 400.
+		rBadIP := env.doReq(http.MethodPost, "/v1/admin/fail2ban/unban", keyOps.APIKey, map[string]any{"ip": "not-an-ip"}, nil, "127.0.0.1:50304")
+		if rBadIP.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for invalid unban IP, got %d", rBadIP.Code)
+		}
+
+		// Unban targetIP -> 200 OK unbanned=true, and targetIP can immediately access /v1/models with valid key!
+		rUnban := env.doReq(http.MethodPost, "/v1/admin/fail2ban/unban", keyAdmin.APIKey, map[string]any{"ip": targetIP}, nil, "127.0.0.1:50305")
+		if rUnban.Code != http.StatusOK {
+			t.Fatalf("POST /v1/admin/fail2ban/unban: expected 200, got %d body=%s", rUnban.Code, rUnban.Body.String())
+		}
+		unbanObj := decodeJSON(t, rUnban)
+		if unbanObj["ok"] != true || unbanObj["unbanned"] != true || unbanObj["tracked_entries"] != float64(0) {
+			t.Fatalf("unexpected unban payload: %+v", unbanObj)
+		}
+
+		rAfterUnban := env.doReq(http.MethodGet, "/v1/models", env.keyA.APIKey, nil, xffBanned, "127.0.0.1:50300")
+		if rAfterUnban.Code != http.StatusOK {
+			t.Fatalf("expected %s unblocked immediately (200), got %d body=%s", targetIP, rAfterUnban.Code, rAfterUnban.Body.String())
+		}
+	})
+
+	// (d) Config override of window / max_failures / ban_duration / trusted_cidrs via settings.json works end-to-end.
+	t.Run("SettingsFileOverridesWindowMaxFailuresBanDurationAndTrustedCIDRs", func(t *testing.T) {
+		t.Parallel()
+		now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+		env := newTestEnv(t, func(o *config.Options) {
+			o.TrustProxy = true
+			cfgJSON := `{
+  "fail2ban": {
+    "window": "1m",
+    "max_failures": 3,
+    "ban_duration": "2m",
+    "max_entries": 512,
+    "trusted_cidrs": ["100.64.0.0/10"]
+  }
+}`
+			if err := os.WriteFile(o.ConfigPath, []byte(cfgJSON), 0o600); err != nil {
+				t.Fatalf("write settings.json: %v", err)
+			}
+		})
+		env.srv.SetClock(func() time.Time { return now })
+
+		keyExt := mintTestKey(t, env.srv, "ext-cidr", []string{"chat"}, []string{"127.0.0.1/32", "100.64.0.0/10", "198.51.100.0/24"})
+
+		// 1. Tailscale IP 100.64.10.99 is now in configured trusted_cidrs -> 6 wrong keys do NOT ban it!
+		xffTailscale := map[string]string{"X-Forwarded-For": "100.64.10.99"}
+		for i := 0; i < 6; i++ {
+			r := env.doReq(http.MethodGet, "/v1/models", "gw_sk_bad_0123456789abcdef0123456789", nil, xffTailscale, "127.0.0.1:50400")
+			if r.Code != http.StatusUnauthorized {
+				t.Fatalf("trusted tailscale wrong key #%d: expected 401, got %d", i+1, r.Code)
+			}
+		}
+		if r := env.doReq(http.MethodGet, "/v1/models", keyExt.APIKey, nil, xffTailscale, "127.0.0.1:50400"); r.Code != http.StatusOK {
+			t.Fatalf("expected trusted tailscale IP not banned, got %d", r.Code)
+		}
+
+		// 2. Non-trusted IP 198.51.100.25 respects window=1m, max_failures=3, ban_duration=2m!
+		xffUntrusted := map[string]string{"X-Forwarded-For": "198.51.100.25"}
+		// 2 failures at t=0, then advance 65s (outside 1m window) -> previous 2 failures expire!
+		for i := 0; i < 2; i++ {
+			env.doReq(http.MethodGet, "/v1/models", "gw_sk_bad_0123456789abcdef0123456789", nil, xffUntrusted, "127.0.0.1:50401")
+		}
+		now = now.Add(65 * time.Second)
+		// 2 more failures at t=65s -> total in 1m window is 2 (< 3), so NOT banned yet!
+		for i := 0; i < 2; i++ {
+			env.doReq(http.MethodGet, "/v1/models", "gw_sk_bad_0123456789abcdef0123456789", nil, xffUntrusted, "127.0.0.1:50401")
+		}
+		if r := env.doReq(http.MethodGet, "/v1/models", keyExt.APIKey, nil, xffUntrusted, "127.0.0.1:50401"); r.Code != http.StatusOK {
+			t.Fatalf("expected 1m window expiry to prevent ban at 2 in-window failures, got %d", r.Code)
+		}
+
+		// 3rd failure within the 1m window triggers ban (max_failures=3)!
+		env.doReq(http.MethodGet, "/v1/models", "gw_sk_bad_0123456789abcdef0123456789", nil, xffUntrusted, "127.0.0.1:50401")
+		now = now.Add(119 * time.Second) // 1s before 2m ban_duration expires
+		if r := env.doReq(http.MethodGet, "/v1/models", keyExt.APIKey, nil, xffUntrusted, "127.0.0.1:50401"); r.Code != http.StatusForbidden {
+			t.Fatalf("expected still banned at 119s (ban_duration=2m), got %d", r.Code)
+		}
+		now = now.Add(2 * time.Second) // 121s -> past 2m ban_duration!
+		if r := env.doReq(http.MethodGet, "/v1/models", keyExt.APIKey, nil, xffUntrusted, "127.0.0.1:50401"); r.Code != http.StatusOK {
+			t.Fatalf("expected unbanned at 121s (ban_duration=2m), got %d", r.Code)
+		}
+	})
+}

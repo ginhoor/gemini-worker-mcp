@@ -128,19 +128,20 @@ func errInternal(msg string) *apiError {
 // Server is the pure Go P2 HTTP/SSE/Media API Gateway over Gemini Worker's SQLite WAL queue
 // and Google Flow's resident UDS HTTP IPC v1 worker.
 type Server struct {
-	opts          config.Options
-	keyStore      *keystore.Store
-	queueStore    *queue.Store
-	cbStore       *callback.Store
-	cbDispatcher  *callback.Dispatcher
-	flowClient    *flow.Client
-	fail2ban      *security.IPFail2Ban
-	rateLimiter   *security.RateLimiter
-	audit         *security.AuditLogger
-	mediaVerifier *media.Verifier
-	shortGate     chan struct{}
-	longGate      chan struct{}
-	extraPaths    []string
+	opts                config.Options
+	keyStore            *keystore.Store
+	queueStore          *queue.Store
+	cbStore             *callback.Store
+	cbDispatcher        *callback.Dispatcher
+	flowClient          *flow.Client
+	fail2ban            *security.IPFail2Ban
+	authMissingFail2Ban *security.IPFail2Ban
+	rateLimiter         *security.RateLimiter
+	audit               *security.AuditLogger
+	mediaVerifier       *media.Verifier
+	shortGate           chan struct{}
+	longGate            chan struct{}
+	extraPaths          []string
 
 	httpServer *http.Server
 	listener   net.Listener
@@ -208,7 +209,7 @@ func New(opts config.Options) (*Server, error) {
 			ConfigPath:           opts.ConfigPath,
 			DisableAutoDiscovery: opts.DisableFlowDiscovery,
 		}),
-		fail2ban:      security.NewIPFail2Ban(security.DefaultFail2BanWindow, security.DefaultFail2BanMaxFailures, security.DefaultFail2BanBanDuration, security.DefaultFail2BanMaxEntries),
+		fail2ban:      security.NewIPFail2Ban(opts.Fail2BanWindow, opts.Fail2BanMaxFailures, opts.Fail2BanBanDuration, opts.Fail2BanMaxEntries, opts.Fail2BanTrustedCIDRs...),
 		rateLimiter:   security.NewRateLimiter(60 * time.Second),
 		audit:         auditLogger,
 		mediaVerifier: media.NewVerifier(),
@@ -220,6 +221,15 @@ func New(opts config.Options) (*Server, error) {
 		activeSyncers: make(map[string]struct{}),
 		nowFn:         time.Now,
 		pollStep:      150 * time.Millisecond,
+	}
+	if opts.Fail2BanAuthMissingMaxFailures > 0 {
+		s.authMissingFail2Ban = security.NewIPFail2Ban(
+			opts.Fail2BanWindow,
+			opts.Fail2BanAuthMissingMaxFailures,
+			opts.Fail2BanBanDuration,
+			opts.Fail2BanMaxEntries,
+			opts.Fail2BanTrustedCIDRs...,
+		)
 	}
 	s.httpServer = &http.Server{
 		Handler:           s,
@@ -339,15 +349,15 @@ func (s *Server) Close() error {
 	return firstErr
 }
 
-func (s *Server) BoundAddr() string                  { return s.boundAddr }
-func (s *Server) BoundPort() int                     { return s.boundPort }
-func (s *Server) Host() string                       { return s.opts.Host }
-func (s *Server) KeyStore() *keystore.Store          { return s.keyStore }
-func (s *Server) QueueStore() *queue.Store           { return s.queueStore }
-func (s *Server) CallbackStore() *callback.Store     { return s.cbStore }
+func (s *Server) BoundAddr() string                        { return s.boundAddr }
+func (s *Server) BoundPort() int                           { return s.boundPort }
+func (s *Server) Host() string                             { return s.opts.Host }
+func (s *Server) KeyStore() *keystore.Store                { return s.keyStore }
+func (s *Server) QueueStore() *queue.Store                 { return s.queueStore }
+func (s *Server) CallbackStore() *callback.Store           { return s.cbStore }
 func (s *Server) CallbackDispatcher() *callback.Dispatcher { return s.cbDispatcher }
-func (s *Server) FlowClient() *flow.Client           { return s.flowClient }
-func (s *Server) Fail2Ban() *security.IPFail2Ban     { return s.fail2ban }
+func (s *Server) FlowClient() *flow.Client                 { return s.flowClient }
+func (s *Server) Fail2Ban() *security.IPFail2Ban           { return s.fail2ban }
 
 // SetClock overrides time across Server, QueueStore, CallbackDispatcher, Fail2Ban, and RateLimiter for deterministic tests.
 func (s *Server) SetClock(fn func() time.Time) {
@@ -363,6 +373,9 @@ func (s *Server) SetClock(fn func() time.Time) {
 		s.cbDispatcher.SetClock(fn)
 	}
 	s.fail2ban.SetClock(fn)
+	if s.authMissingFail2Ban != nil {
+		s.authMissingFail2Ban.SetClock(fn)
+	}
 	s.rateLimiter.SetClock(fn)
 }
 
@@ -578,10 +591,21 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 6. Bearer API Key authentication (zero plaintext logging, constant-time HMAC, fail-closed on corruption).
-	bearer := extractBearerToken(r.Header.Get("Authorization"))
+	rawAuth := strings.TrimSpace(r.Header.Get("Authorization"))
+	bearer := extractBearerToken(rawAuth)
 	if bearer == "" {
-		banned := s.fail2ban.RecordFailure(clientIP)
-		s.audit.Log("auth_missing ip=%s path=%s banned=%v", clientIP, r.URL.Path, banned)
+		banned := false
+		if rawAuth == "" || strings.EqualFold(rawAuth, "bearer") {
+			if s.authMissingFail2Ban != nil && !isFail2BanExemptUnauthPath(r.URL.Path) {
+				if s.authMissingFail2Ban.RecordFailure(clientIP) {
+					banned = s.fail2ban.Ban(clientIP)
+				}
+			}
+			s.audit.Log("auth_missing ip=%s path=%s banned=%v", clientIP, r.URL.Path, banned)
+		} else {
+			banned = s.fail2ban.RecordFailure(clientIP)
+			s.audit.Log("auth_failed ip=%s path=%s banned=%v", clientIP, r.URL.Path, banned)
+		}
 		s.writeAPIError(w, errUnauthorized("invalid_api_key", "Missing or malformed Authorization: Bearer <api_key> header."))
 		return
 	}
@@ -637,6 +661,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// 9. Route dispatch.
 	s.routeAuthenticated(w, r, keyRec, clientIP)
+}
+
+func isFail2BanExemptUnauthPath(path string) bool {
+	switch path {
+	case "/", "/docs", "/docs/", "/openapi.json", "/v1/health", "/healthz":
+		return true
+	default:
+		return false
+	}
 }
 
 func extractBearerToken(authHeader string) string {
@@ -757,6 +790,28 @@ func (s *Server) routeAuthenticated(w http.ResponseWriter, r *http.Request, key 
 			return
 		}
 		s.handleUsage(w, r, key, clientIP)
+		return
+	case "/v1/admin/fail2ban":
+		if r.Method != http.MethodGet {
+			s.writeAPIError(w, errMethodNotAllowed("GET"))
+			return
+		}
+		if apiErr := s.requireDirectLoopbackAndJobsScope(r, key, clientIP, "inspect fail2ban status"); apiErr != nil {
+			s.writeAPIError(w, apiErr)
+			return
+		}
+		s.handleFail2BanStatus(w, r, key, clientIP)
+		return
+	case "/v1/admin/fail2ban/unban":
+		if r.Method != http.MethodPost {
+			s.writeAPIError(w, errMethodNotAllowed("POST"))
+			return
+		}
+		if apiErr := s.requireDirectLoopbackAndJobsScope(r, key, clientIP, "unban fail2ban IP"); apiErr != nil {
+			s.writeAPIError(w, apiErr)
+			return
+		}
+		s.handleFail2BanUnban(w, r, key, clientIP)
 		return
 	case "/v1/chat/completions":
 		if r.Method != http.MethodPost {

@@ -254,3 +254,85 @@ func TestJobCLISecurityKeyPermsBoundsRedirectsAndJSONErrors(t *testing.T) {
 		t.Fatal("HTTP redirect was followed to trap server!")
 	}
 }
+
+func TestServeCLIFail2BanFlagsAndSettingsFilePrecedence(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "settings.json")
+
+	// 1. Unconfigured defaults remain unchanged.
+	defOpts, code := parseServeOptions([]string{"--data-dir", dir, "--config", cfgPath})
+	if code != 0 {
+		t.Fatalf("expected parseServeOptions default exit 0, got %d", code)
+	}
+	if defOpts.Fail2BanWindow != 5*time.Minute ||
+		defOpts.Fail2BanMaxFailures != 5 ||
+		defOpts.Fail2BanBanDuration != 15*time.Minute ||
+		defOpts.Fail2BanMaxEntries != 4096 ||
+		defOpts.Fail2BanAuthMissingMaxFailures != 0 ||
+		len(defOpts.Fail2BanTrustedCIDRs) != 2 {
+		t.Fatalf("unexpected default fail2ban options: %+v", defOpts)
+	}
+
+	// 2. settings.json fail2ban section overrides defaults, and explicit CLI flags override settings.json.
+	cfgJSON := `{
+  "fail2ban": {
+    "window": "2m",
+    "max_failures": 3,
+    "ban_duration": "10m",
+    "max_entries": 1024,
+    "trusted_cidrs": ["100.64.0.0/10"],
+    "auth_missing_max_failures": 25
+  }
+}`
+	if err := os.WriteFile(cfgPath, []byte(cfgJSON), 0o600); err != nil {
+		t.Fatalf("write settings.json: %v", err)
+	}
+
+	fileOpts, code := parseServeOptions([]string{"--data-dir", dir, "--config", cfgPath})
+	if code != 0 {
+		t.Fatalf("expected parseServeOptions with settings.json exit 0, got %d", code)
+	}
+	if fileOpts.Fail2BanWindow != 2*time.Minute ||
+		fileOpts.Fail2BanMaxFailures != 3 ||
+		fileOpts.Fail2BanBanDuration != 10*time.Minute ||
+		fileOpts.Fail2BanMaxEntries != 1024 ||
+		fileOpts.Fail2BanAuthMissingMaxFailures != 25 ||
+		len(fileOpts.Fail2BanTrustedCIDRs) != 3 ||
+		fileOpts.Fail2BanTrustedCIDRs[2] != "100.64.0.0/10" {
+		t.Fatalf("unexpected settings.json fail2ban options: %+v", fileOpts)
+	}
+
+	// CLI override (including overriding back to 5, which equals default!) beats settings.json.
+	cliOpts, code := parseServeOptions([]string{
+		"--data-dir", dir,
+		"--config", cfgPath,
+		"--fail2ban-window", "90s",
+		"--fail2ban-max-failures", "5",
+		"--fail2ban-ban-duration", "20m",
+		"--fail2ban-max-entries", "2048",
+		"--fail2ban-trusted-cidr", "fd7a:115c:a1e0::/48",
+		"--fail2ban-auth-missing-max-failures", "0",
+	})
+	if code != 0 {
+		t.Fatalf("expected parseServeOptions CLI override exit 0, got %d", code)
+	}
+	if cliOpts.Fail2BanWindow != 90*time.Second ||
+		cliOpts.Fail2BanMaxFailures != 5 ||
+		cliOpts.Fail2BanBanDuration != 20*time.Minute ||
+		cliOpts.Fail2BanMaxEntries != 2048 ||
+		cliOpts.Fail2BanAuthMissingMaxFailures != 0 ||
+		len(cliOpts.Fail2BanTrustedCIDRs) != 3 ||
+		cliOpts.Fail2BanTrustedCIDRs[2] != "fd7a:115c:a1e0::/48" {
+		t.Fatalf("unexpected CLI override fail2ban options: %+v", cliOpts)
+	}
+
+	// Invalid CIDR or invalid threshold fails closed.
+	if _, badCode := parseServeOptions([]string{"--data-dir", dir, "--fail2ban-trusted-cidr", "invalid-cidr"}); badCode == 0 {
+		t.Fatal("expected invalid --fail2ban-trusted-cidr to exit non-zero")
+	}
+	if _, badCode := parseServeOptions([]string{"--data-dir", dir, "--fail2ban-max-failures", "0"}); badCode == 0 {
+		t.Fatal("expected --fail2ban-max-failures 0 to exit non-zero")
+	}
+}
