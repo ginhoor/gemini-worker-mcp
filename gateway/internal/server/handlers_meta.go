@@ -8,7 +8,61 @@ import (
 
 	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/keystore"
 	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/queue"
+	"github.com/ginhoor/gemini-worker-mcp/gateway/internal/security"
 )
+
+func (s *Server) handleFail2BanStatus(w http.ResponseWriter, _ *http.Request, key keystore.Record, clientIP string) {
+	snap := s.fail2ban.Snapshot()
+	s.audit.Log("fail2ban_status_ok ip=%s key=%s active_bans=%d tracked=%d", clientIP, key.KeyID, snap.ActiveBansCount, snap.TrackedEntries)
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"window_seconds":            snap.WindowSeconds,
+		"max_failures":              snap.MaxFailures,
+		"ban_duration_seconds":      snap.BanDurationSeconds,
+		"max_entries":               snap.MaxEntries,
+		"trusted_cidrs":             snap.TrustedCIDRs,
+		"auth_missing_max_failures": s.opts.Fail2BanAuthMissingMaxFailures,
+		"tracked_entries":           snap.TrackedEntries,
+		"active_bans_count":         snap.ActiveBansCount,
+		"active_bans":               snap.ActiveBans,
+	})
+}
+
+func (s *Server) handleFail2BanUnban(w http.ResponseWriter, r *http.Request, key keystore.Record, clientIP string) {
+	body, apiErr := s.readJSONBody(w, r, s.opts.MaxJSONBodyBytes)
+	if apiErr != nil {
+		s.writeAPIError(w, apiErr)
+		return
+	}
+	rawIP, ok := body["ip"].(string)
+	if !ok || strings.TrimSpace(rawIP) == "" {
+		s.writeAPIError(w, errBadRequest("invalid_parameter", "ip", "Parameter 'ip' is required and must be a valid IPv4 or IPv6 address."))
+		return
+	}
+	trimmed := strings.TrimSpace(rawIP)
+	var targetIP string
+	if trimmed == security.InvalidProxyClientIP {
+		targetIP = security.InvalidProxyClientIP
+	} else if addr, valid := security.ParseIP(trimmed); valid {
+		targetIP = addr.String()
+	} else {
+		s.writeAPIError(w, errBadRequest("invalid_parameter", "ip", fmt.Sprintf("Invalid IP address %q.", trimmed)))
+		return
+	}
+
+	unbanned := s.fail2ban.Unban(targetIP)
+	if s.authMissingFail2Ban != nil {
+		_ = s.authMissingFail2Ban.Unban(targetIP)
+	}
+	snap := s.fail2ban.Snapshot()
+	s.audit.Log("fail2ban_unban ip=%s key=%s target_ip=%s unbanned=%v", clientIP, key.KeyID, targetIP, unbanned)
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                true,
+		"ip":                targetIP,
+		"unbanned":          unbanned,
+		"tracked_entries":   snap.TrackedEntries,
+		"active_bans_count": snap.ActiveBansCount,
+	})
+}
 
 func (s *Server) handleModels(w http.ResponseWriter, _ *http.Request, key keystore.Record, clientIP string) {
 	models := queue.ListModels(s.opts.DataDir, s.opts.ConfigPath)

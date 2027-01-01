@@ -1,8 +1,10 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,17 +15,17 @@ import (
 )
 
 const (
-	DefaultHost              = "127.0.0.1"
-	DefaultPort              = 18489
-	DefaultMaxJSONBodyBytes  = 1 * 1024 * 1024
-	DefaultMaxMediaBodyBytes = 24 * 1024 * 1024
-	DefaultReadHeaderTimeout = 15 * time.Second
-	DefaultBodyReadTimeout   = 30 * time.Second
-	DefaultWaitTimeout       = 300 * time.Second
-	MaxWaitTimeout           = 900 * time.Second
-	DefaultKeepaliveInterval = 12 * time.Second
-	DefaultMaxShortRequests  = 16
-	DefaultMaxLongConns      = 48
+	DefaultHost                 = "127.0.0.1"
+	DefaultPort                 = 18489
+	DefaultMaxJSONBodyBytes     = 1 * 1024 * 1024
+	DefaultMaxMediaBodyBytes    = 24 * 1024 * 1024
+	DefaultReadHeaderTimeout    = 15 * time.Second
+	DefaultBodyReadTimeout      = 30 * time.Second
+	DefaultWaitTimeout          = 300 * time.Second
+	MaxWaitTimeout              = 900 * time.Second
+	DefaultKeepaliveInterval    = 12 * time.Second
+	DefaultMaxShortRequests     = 16
+	DefaultMaxLongConns         = 48
 	DefaultMaxAuditLogBytes     = 5 * 1024 * 1024
 	DefaultShutdownTimeout      = 15 * time.Second
 	DefaultCallbackPollInterval = 1 * time.Second
@@ -44,61 +46,80 @@ var DefaultVersion = "4.1.0"
 
 // Options defines the validated runtime configuration for the HTTP API Gateway.
 type Options struct {
-	Host                 string
-	Port                 int
-	DataDir              string
-	ConfigPath           string
-	FlowHomeDir           string // Google Flow Worker runtime home (default $GOOGLE_FLOW_WORKER_HOME or ~/Library/Application Support/Google Flow Worker)
-	FlowSocketPath        string // Google Flow UDS socket path (default $GOOGLE_FLOW_WORKER_SOCK or <FlowHomeDir>/worker.sock)
-	FlowBinPath           string // Optional explicit path to google-flow-mcp binary (empty = auto-discover)
-	OrcaBinPath           string // Optional explicit path to orca CLI binary for async job callbacks (empty = auto-discover)
-	DisableFlowDiscovery  bool   // Test-only guardrail to prevent probing host-installed google-flow-mcp
-	TrustProxy            bool
-	TailscaleMode         string // "", "off", "none", or "serve" ONLY; "funnel" is hard-rejected.
-	AllowedOrigins        map[string]struct{}
-	MaxJSONBodyBytes      int64
-	MaxMediaBodyBytes     int64
-	ReadHeaderTimeout     time.Duration
-	BodyReadTimeout       time.Duration
-	WaitTimeout           time.Duration
-	KeepaliveInterval     time.Duration
-	CallbackPollInterval  time.Duration
-	CallbackRetryBackoffs []time.Duration
-	MaxShortRequests      int
-	MaxLongConns          int
-	MaxAuditLogBytes      int64
-	ShutdownTimeout       time.Duration
-	Version               string
+	Host                           string
+	Port                           int
+	DataDir                        string
+	ConfigPath                     string
+	FlowHomeDir                    string // Google Flow Worker runtime home (default $GOOGLE_FLOW_WORKER_HOME or ~/Library/Application Support/Google Flow Worker)
+	FlowSocketPath                 string // Google Flow UDS socket path (default $GOOGLE_FLOW_WORKER_SOCK or <FlowHomeDir>/worker.sock)
+	FlowBinPath                    string // Optional explicit path to google-flow-mcp binary (empty = auto-discover)
+	OrcaBinPath                    string // Optional explicit path to orca CLI binary for async job callbacks (empty = auto-discover)
+	DisableFlowDiscovery           bool   // Test-only guardrail to prevent probing host-installed google-flow-mcp
+	TrustProxy                     bool
+	TailscaleMode                  string // "", "off", "none", or "serve" ONLY; "funnel" is hard-rejected.
+	AllowedOrigins                 map[string]struct{}
+	MaxJSONBodyBytes               int64
+	MaxMediaBodyBytes              int64
+	ReadHeaderTimeout              time.Duration
+	BodyReadTimeout                time.Duration
+	WaitTimeout                    time.Duration
+	KeepaliveInterval              time.Duration
+	CallbackPollInterval           time.Duration
+	CallbackRetryBackoffs          []time.Duration
+	MaxShortRequests               int
+	MaxLongConns                   int
+	MaxAuditLogBytes               int64
+	ShutdownTimeout                time.Duration
+	Fail2BanWindow                 time.Duration
+	Fail2BanMaxFailures            int
+	Fail2BanBanDuration            time.Duration
+	Fail2BanMaxEntries             int
+	Fail2BanTrustedCIDRs           []string
+	Fail2BanAuthMissingMaxFailures int // 0 (default) disables counting auth_missing; >0 enables independent threshold on non-exempt paths
+	Version                        string
+
+	defaultDataDir    string
+	defaultConfigPath string
+	configFileApplied bool
 }
 
 // DefaultOptions returns secure loopback-only defaults.
 func DefaultOptions() Options {
 	dataDir := ResolveDataDir("")
+	cfgPath := ResolveConfigPath("", dataDir)
 	flowHome := ResolveFlowHomeDir("")
 	return Options{
-		Host:              DefaultHost,
-		Port:              DefaultPort,
-		DataDir:           dataDir,
-		ConfigPath:        ResolveConfigPath("", dataDir),
-		FlowHomeDir:       flowHome,
-		FlowSocketPath:    ResolveFlowSocketPath("", flowHome),
-		FlowBinPath:       "",
-		TrustProxy:        false,
-		TailscaleMode:     "",
-		AllowedOrigins:    map[string]struct{}{},
-		MaxJSONBodyBytes:  DefaultMaxJSONBodyBytes,
-		MaxMediaBodyBytes: DefaultMaxMediaBodyBytes,
-		ReadHeaderTimeout: DefaultReadHeaderTimeout,
-		BodyReadTimeout:   DefaultBodyReadTimeout,
-		WaitTimeout:           DefaultWaitTimeout,
-		KeepaliveInterval:     DefaultKeepaliveInterval,
-		CallbackPollInterval:  DefaultCallbackPollInterval,
-		CallbackRetryBackoffs: append([]time.Duration(nil), DefaultCallbackRetryBackoffs...),
-		MaxShortRequests:      DefaultMaxShortRequests,
-		MaxLongConns:      DefaultMaxLongConns,
-		MaxAuditLogBytes:  DefaultMaxAuditLogBytes,
-		ShutdownTimeout:   DefaultShutdownTimeout,
-		Version:           DefaultVersion,
+		Host:                           DefaultHost,
+		Port:                           DefaultPort,
+		DataDir:                        dataDir,
+		ConfigPath:                     cfgPath,
+		FlowHomeDir:                    flowHome,
+		FlowSocketPath:                 ResolveFlowSocketPath("", flowHome),
+		FlowBinPath:                    "",
+		TrustProxy:                     false,
+		TailscaleMode:                  "",
+		AllowedOrigins:                 map[string]struct{}{},
+		MaxJSONBodyBytes:               DefaultMaxJSONBodyBytes,
+		MaxMediaBodyBytes:              DefaultMaxMediaBodyBytes,
+		ReadHeaderTimeout:              DefaultReadHeaderTimeout,
+		BodyReadTimeout:                DefaultBodyReadTimeout,
+		WaitTimeout:                    DefaultWaitTimeout,
+		KeepaliveInterval:              DefaultKeepaliveInterval,
+		CallbackPollInterval:           DefaultCallbackPollInterval,
+		CallbackRetryBackoffs:          append([]time.Duration(nil), DefaultCallbackRetryBackoffs...),
+		MaxShortRequests:               DefaultMaxShortRequests,
+		MaxLongConns:                   DefaultMaxLongConns,
+		MaxAuditLogBytes:               DefaultMaxAuditLogBytes,
+		ShutdownTimeout:                DefaultShutdownTimeout,
+		Fail2BanWindow:                 security.DefaultFail2BanWindow,
+		Fail2BanMaxFailures:            security.DefaultFail2BanMaxFailures,
+		Fail2BanBanDuration:            security.DefaultFail2BanBanDuration,
+		Fail2BanMaxEntries:             security.DefaultFail2BanMaxEntries,
+		Fail2BanTrustedCIDRs:           append([]string(nil), security.DefaultFail2BanTrustedCIDRs...),
+		Fail2BanAuthMissingMaxFailures: 0,
+		Version:                        DefaultVersion,
+		defaultDataDir:                 dataDir,
+		defaultConfigPath:              cfgPath,
 	}
 }
 
@@ -256,6 +277,217 @@ func ValidateTailscaleMode(raw string) error {
 	}
 }
 
+// ParseFlexibleDuration parses Go duration strings (e.g., "5m", "15m", "300s") or positive numeric seconds ("300").
+func ParseFlexibleDuration(raw string) (time.Duration, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, errors.New("empty duration")
+	}
+	if d, err := time.ParseDuration(trimmed); err == nil {
+		if d <= 0 {
+			return 0, fmt.Errorf("duration %q must be positive", raw)
+		}
+		return d, nil
+	}
+	var secs float64
+	var rest string
+	if n, err := fmt.Sscanf(trimmed, "%f%s", &secs, &rest); err == nil && n == 1 && !math.IsNaN(secs) && !math.IsInf(secs, 0) && secs > 0 {
+		return time.Duration(secs * float64(time.Second)), nil
+	}
+	return 0, fmt.Errorf("invalid duration %q", raw)
+}
+
+type fail2BanFileSection struct {
+	Window                 *time.Duration
+	MaxFailures            *int
+	BanDuration            *time.Duration
+	MaxEntries             *int
+	TrustedCIDRs           []string
+	HasTrustedCIDRs        bool
+	AuthMissingMaxFailures *int
+}
+
+func parseJSONStrictInt(raw any, field string) (int, error) {
+	f, ok := raw.(float64)
+	if !ok || math.IsNaN(f) || math.IsInf(f, 0) || math.Trunc(f) != f {
+		return 0, fmt.Errorf("invalid fail2ban.%s: must be an integer", field)
+	}
+	return int(f), nil
+}
+
+func parseJSONDuration(raw any, field string) (time.Duration, error) {
+	switch v := raw.(type) {
+	case string:
+		d, err := ParseFlexibleDuration(v)
+		if err != nil {
+			return 0, fmt.Errorf("invalid fail2ban.%s %q: %w", field, v, err)
+		}
+		return d, nil
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+			return 0, fmt.Errorf("invalid fail2ban.%s: must be positive seconds", field)
+		}
+		return time.Duration(v * float64(time.Second)), nil
+	default:
+		return 0, fmt.Errorf("invalid fail2ban.%s: must be a duration string or positive number of seconds", field)
+	}
+}
+
+func loadFail2BanConfigFile(path string) (*fail2BanFileSection, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, nil
+	}
+	var root map[string]any
+	if err := json.Unmarshal(data, &root); err != nil || root == nil {
+		return nil, nil
+	}
+	rawSection, exists := root["fail2ban"]
+	if !exists || rawSection == nil {
+		return nil, nil
+	}
+	sec, ok := rawSection.(map[string]any)
+	if !ok {
+		return nil, errors.New("invalid settings.json 'fail2ban': must be a JSON object")
+	}
+
+	out := &fail2BanFileSection{}
+	if rawWin, ok := sec["window"]; ok && rawWin != nil {
+		d, err := parseJSONDuration(rawWin, "window")
+		if err != nil {
+			return nil, err
+		}
+		out.Window = &d
+	} else if rawWinSec, ok := sec["window_seconds"]; ok && rawWinSec != nil {
+		d, err := parseJSONDuration(rawWinSec, "window_seconds")
+		if err != nil {
+			return nil, err
+		}
+		out.Window = &d
+	}
+
+	if rawMax, ok := sec["max_failures"]; ok && rawMax != nil {
+		v, err := parseJSONStrictInt(rawMax, "max_failures")
+		if err != nil || v <= 0 {
+			return nil, errors.New("invalid fail2ban.max_failures: must be a positive integer")
+		}
+		out.MaxFailures = &v
+	}
+
+	if rawBan, ok := sec["ban_duration"]; ok && rawBan != nil {
+		d, err := parseJSONDuration(rawBan, "ban_duration")
+		if err != nil {
+			return nil, err
+		}
+		out.BanDuration = &d
+	} else if rawBanSec, ok := sec["ban_duration_seconds"]; ok && rawBanSec != nil {
+		d, err := parseJSONDuration(rawBanSec, "ban_duration_seconds")
+		if err != nil {
+			return nil, err
+		}
+		out.BanDuration = &d
+	} else if rawBanSec2, ok := sec["ban_seconds"]; ok && rawBanSec2 != nil {
+		d, err := parseJSONDuration(rawBanSec2, "ban_seconds")
+		if err != nil {
+			return nil, err
+		}
+		out.BanDuration = &d
+	}
+
+	if rawCap, ok := sec["max_entries"]; ok && rawCap != nil {
+		v, err := parseJSONStrictInt(rawCap, "max_entries")
+		if err != nil || v <= 0 {
+			return nil, errors.New("invalid fail2ban.max_entries: must be a positive integer")
+		}
+		out.MaxEntries = &v
+	}
+
+	if rawCIDRs, ok := sec["trusted_cidrs"]; ok && rawCIDRs != nil {
+		var list []string
+		switch v := rawCIDRs.(type) {
+		case string:
+			list = append(list, v)
+		case []any:
+			for _, item := range v {
+				s, ok := item.(string)
+				if !ok {
+					return nil, errors.New("invalid fail2ban.trusted_cidrs: entries must be CIDR strings")
+				}
+				list = append(list, s)
+			}
+		default:
+			return nil, errors.New("invalid fail2ban.trusted_cidrs: must be an array of CIDR strings")
+		}
+		merged, err := security.MergeFail2BanTrustedCIDRs(list)
+		if err != nil {
+			return nil, fmt.Errorf("invalid fail2ban.trusted_cidrs: %w", err)
+		}
+		out.TrustedCIDRs = merged
+		out.HasTrustedCIDRs = true
+	}
+
+	if rawMissing, ok := sec["auth_missing_max_failures"]; ok && rawMissing != nil {
+		v, err := parseJSONStrictInt(rawMissing, "auth_missing_max_failures")
+		if err != nil || v < 0 {
+			return nil, errors.New("invalid fail2ban.auth_missing_max_failures: must be a non-negative integer")
+		}
+		out.AuthMissingMaxFailures = &v
+	}
+
+	return out, nil
+}
+
+// ApplyConfigFile loads optional fail2ban settings from settings.json (at path) onto o.
+// CLI callers invoke ApplyConfigFile before applying explicit command-line flag overrides so that
+// precedence is strictly: defaults < settings.json < explicit CLI flags.
+func (o *Options) ApplyConfigFile(path string) error {
+	sec, err := loadFail2BanConfigFile(path)
+	if err != nil {
+		return err
+	}
+	o.configFileApplied = true
+	if sec == nil {
+		return nil
+	}
+	if sec.Window != nil {
+		o.Fail2BanWindow = *sec.Window
+	}
+	if sec.MaxFailures != nil {
+		o.Fail2BanMaxFailures = *sec.MaxFailures
+	}
+	if sec.BanDuration != nil {
+		o.Fail2BanBanDuration = *sec.BanDuration
+	}
+	if sec.MaxEntries != nil {
+		o.Fail2BanMaxEntries = *sec.MaxEntries
+	}
+	if sec.HasTrustedCIDRs {
+		o.Fail2BanTrustedCIDRs = append([]string(nil), sec.TrustedCIDRs...)
+	}
+	if sec.AuthMissingMaxFailures != nil {
+		o.Fail2BanAuthMissingMaxFailures = *sec.AuthMissingMaxFailures
+	}
+	return nil
+}
+
+func stringSlicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // ValidateAndNormalize enforces all P1/P2 fail-closed startup guardrails.
 func (o *Options) ValidateAndNormalize() error {
 	rawHost := strings.TrimSpace(o.Host)
@@ -281,7 +513,13 @@ func (o *Options) ValidateAndNormalize() error {
 	}
 	o.TailscaleMode = strings.ToLower(strings.TrimSpace(o.TailscaleMode))
 
-	o.DataDir = normalizeAbsPath(ResolveDataDir(o.DataDir))
+	resolvedDataDir := normalizeAbsPath(ResolveDataDir(o.DataDir))
+	if o.defaultDataDir != "" && o.ConfigPath == o.defaultConfigPath &&
+		resolvedDataDir != normalizeAbsPath(o.defaultDataDir) &&
+		strings.TrimSpace(os.Getenv("GEMINI_WORKER_CONFIG")) == "" {
+		o.ConfigPath = ""
+	}
+	o.DataDir = resolvedDataDir
 	o.ConfigPath = normalizeAbsPath(ResolveConfigPath(o.ConfigPath, o.DataDir))
 	o.FlowHomeDir = normalizeAbsPath(ResolveFlowHomeDir(o.FlowHomeDir))
 	o.FlowSocketPath = normalizeAbsPath(ResolveFlowSocketPath(o.FlowSocketPath, o.FlowHomeDir))
@@ -295,6 +533,67 @@ func (o *Options) ValidateAndNormalize() error {
 	} else {
 		o.OrcaBinPath = ""
 	}
+
+	if !o.configFileApplied {
+		sec, err := loadFail2BanConfigFile(o.ConfigPath)
+		if err != nil {
+			return err
+		}
+		if sec != nil {
+			if sec.Window != nil && (o.Fail2BanWindow == 0 || o.Fail2BanWindow == security.DefaultFail2BanWindow) {
+				o.Fail2BanWindow = *sec.Window
+			}
+			if sec.MaxFailures != nil && (o.Fail2BanMaxFailures == 0 || o.Fail2BanMaxFailures == security.DefaultFail2BanMaxFailures) {
+				o.Fail2BanMaxFailures = *sec.MaxFailures
+			}
+			if sec.BanDuration != nil && (o.Fail2BanBanDuration == 0 || o.Fail2BanBanDuration == security.DefaultFail2BanBanDuration) {
+				o.Fail2BanBanDuration = *sec.BanDuration
+			}
+			if sec.MaxEntries != nil && (o.Fail2BanMaxEntries == 0 || o.Fail2BanMaxEntries == security.DefaultFail2BanMaxEntries) {
+				o.Fail2BanMaxEntries = *sec.MaxEntries
+			}
+			if sec.HasTrustedCIDRs && (len(o.Fail2BanTrustedCIDRs) == 0 || stringSlicesEqual(o.Fail2BanTrustedCIDRs, security.DefaultFail2BanTrustedCIDRs)) {
+				o.Fail2BanTrustedCIDRs = append([]string(nil), sec.TrustedCIDRs...)
+			}
+			if sec.AuthMissingMaxFailures != nil && o.Fail2BanAuthMissingMaxFailures == 0 {
+				o.Fail2BanAuthMissingMaxFailures = *sec.AuthMissingMaxFailures
+			}
+		}
+		o.configFileApplied = true
+	}
+
+	if o.Fail2BanWindow < 0 {
+		return fmt.Errorf("invalid fail2ban window %s: must be positive", o.Fail2BanWindow)
+	}
+	if o.Fail2BanWindow == 0 {
+		o.Fail2BanWindow = security.DefaultFail2BanWindow
+	}
+	if o.Fail2BanMaxFailures < 0 {
+		return fmt.Errorf("invalid fail2ban max_failures %d: must be positive", o.Fail2BanMaxFailures)
+	}
+	if o.Fail2BanMaxFailures == 0 {
+		o.Fail2BanMaxFailures = security.DefaultFail2BanMaxFailures
+	}
+	if o.Fail2BanBanDuration < 0 {
+		return fmt.Errorf("invalid fail2ban ban_duration %s: must be positive", o.Fail2BanBanDuration)
+	}
+	if o.Fail2BanBanDuration == 0 {
+		o.Fail2BanBanDuration = security.DefaultFail2BanBanDuration
+	}
+	if o.Fail2BanMaxEntries < 0 {
+		return fmt.Errorf("invalid fail2ban max_entries %d: must be positive", o.Fail2BanMaxEntries)
+	}
+	if o.Fail2BanMaxEntries == 0 {
+		o.Fail2BanMaxEntries = security.DefaultFail2BanMaxEntries
+	}
+	if o.Fail2BanAuthMissingMaxFailures < 0 {
+		return fmt.Errorf("invalid fail2ban auth_missing_max_failures %d: must be >= 0", o.Fail2BanAuthMissingMaxFailures)
+	}
+	mergedTrusted, err := security.MergeFail2BanTrustedCIDRs(o.Fail2BanTrustedCIDRs)
+	if err != nil {
+		return err
+	}
+	o.Fail2BanTrustedCIDRs = mergedTrusted
 
 	if o.AllowedOrigins == nil {
 		o.AllowedOrigins = map[string]struct{}{}
