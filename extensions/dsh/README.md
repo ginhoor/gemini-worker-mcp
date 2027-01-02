@@ -11,7 +11,7 @@ Connects **DeepSeek Harness (`dsh`)** to `/Applications/Gemini Worker.app` and t
     - Zero subprocess overhead when relay mode is off.
     - Automatically skips subagent sessions (`delegationDepth > 0`) so relay subagents never recurse.
     - When active, injects DSH-native HTTP-gateway delegation guidance (`subagent(name="gemini-worker-relay", ...)`, waking idle relay subagents via `send_message`, bounded long-poll `status --wait`, provenance badge `⟨Gemini·<mode>·<model>·job:<8-char>⟩`, and strict safety guardrails).
-  - `gateway-client.mjs` — Zero-dependency loopback-only (`127.0.0.1` / `::1`) HTTP client for `gemini-worker-gateway` (`submit`, `followup`, `status` with `?wait_seconds=...`, `cancel`, `recover`, `answer`, `list`, `healthz`) with fail-closed `0600` key loading (`~/.config/gemini-worker/local-gateway.key`) and zero-secret-leak redaction.
+  - `gateway-client.mjs` — Zero-dependency loopback-only (`127.0.0.1` / `::1`) HTTP client for `gemini-worker-gateway` (`submit`, `followup`, `status` with `?wait_seconds=...`, `cancel`, `recover`, `answer`, `list`, `healthz`) with fail-closed `0600` key loading (`~/.config/gemini-worker/local-gateway.key`), default `no_callback: true` when no explicit `callback` is supplied (compatible with `require_callback: true` gateway keys), and zero-secret-leak redaction.
 - **Filesystem Skills (`~/.dsh/skills/`)**:
   - `gemini-worker-relay` — skill-level relay configuration & local HTTP gateway delegation protocol (works immediately even before restarting a running DSH profile).
   - `gemini-worker-off` — disable relay mode for the current DSH session.

@@ -337,6 +337,21 @@ export function createGatewayClient(options = {}) {
     return request('GET', '/healthz', { auth: false, timeoutMs, signal });
   }
 
+  function applyCallbackFields(body, callback, noCallback) {
+    const hasCallback = callback !== undefined && callback !== null;
+    if (hasCallback && noCallback === true) {
+      throw new GatewayClientError(
+        'invalid_parameter',
+        'Parameters "callback" and "noCallback: true" are mutually exclusive.',
+      );
+    }
+    if (hasCallback) {
+      body.callback = callback;
+    } else if (noCallback !== false) {
+      body.no_callback = true;
+    }
+  }
+
   async function submitJob({
     mode = 'task',
     prompt,
@@ -346,6 +361,8 @@ export function createGatewayClient(options = {}) {
     requestId,
     timeout,
     dryRun = false,
+    callback,
+    noCallback,
     signal,
   } = {}) {
     const cleanedPrompt = typeof prompt === 'string' ? prompt.trim() : '';
@@ -362,13 +379,14 @@ export function createGatewayClient(options = {}) {
     if (typeof thinking === 'string' && thinking.trim()) body.thinking = thinking.trim();
     if (Number.isInteger(timeout) && timeout >= 30 && timeout <= 3600) body.timeout = timeout;
     if (dryRun) body.dry_run = true;
+    applyCallbackFields(body, callback, noCallback);
 
     return request('POST', '/v1/jobs', { body, timeoutMs: 30000, signal });
   }
 
   async function followupJob(
     parentJobId,
-    { prompt, requestId, timeout, dryRun = false, signal } = {},
+    { prompt, requestId, timeout, dryRun = false, callback, noCallback, signal } = {},
   ) {
     const parentId = typeof parentJobId === 'string' ? parentJobId.trim() : '';
     if (!parentId) {
@@ -384,6 +402,7 @@ export function createGatewayClient(options = {}) {
     };
     if (Number.isInteger(timeout) && timeout >= 30 && timeout <= 3600) body.timeout = timeout;
     if (dryRun) body.dry_run = true;
+    applyCallbackFields(body, callback, noCallback);
 
     return request('POST', `/v1/jobs/${encodeURIComponent(parentId)}/followup`, {
       body,
@@ -528,6 +547,8 @@ export function createGatewayClient(options = {}) {
     lastJobId = '',
     requestId,
     timeout,
+    callback,
+    noCallback,
     waitSeconds = 30,
     maxDurationMs = 600000,
     pollIntervalMs = 200,
@@ -535,8 +556,8 @@ export function createGatewayClient(options = {}) {
   } = {}) {
     const parentId = typeof lastJobId === 'string' ? lastJobId.trim() : '';
     const initial = parentId
-      ? await followupJob(parentId, { prompt, requestId, timeout, signal })
-      : await submitJob({ mode, prompt, project, model, thinking, requestId, timeout, signal });
+      ? await followupJob(parentId, { prompt, requestId, timeout, callback, noCallback, signal })
+      : await submitJob({ mode, prompt, project, model, thinking, requestId, timeout, callback, noCallback, signal });
 
     const jobId = initial?.job_id || '';
     const finalJob = shouldStopWaiting(initial)

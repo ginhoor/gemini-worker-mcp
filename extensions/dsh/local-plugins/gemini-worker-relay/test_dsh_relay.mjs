@@ -125,6 +125,9 @@ test('buildRelayRuntimeContext enforces exact session ID match with zero default
     assert.match(activeText, /last_job_id=job-dsh-42/);
     assert.match(activeText, /send_message\(agent='gemini-worker-relay'/);
     assert.match(activeText, /http:\/\/127\.0\.0\.1:18489\/v1\/jobs/);
+    assert.match(activeText, /\/opt\/gemini-worker-gateway" job submit --no-callback/);
+    assert.match(activeText, /\/opt\/gemini-worker-gateway" job followup <last_job_id> --no-callback/);
+    assert.match(activeText, /"no_callback": true/);
     assert.match(activeText, /\/opt\/gemini-worker-gateway" job status <job_id> --wait 30/);
     assert.match(activeText, /NEVER call clear_blocker/);
     assert.match(activeText, /POST \/v1\/jobs\/<job_id>\/recover/);
@@ -421,6 +424,10 @@ test('gateway client supports submit, bounded long-poll status, followup, cancel
     assert.equal(turn1.formatted_answer, '\u27e8Gemini\u00b7task\u00b7carbon\u00b7job:job12345\u27e9\nAudit complete: 0 regressions.');
     assert.equal(pollCount, 2);
 
+    const submitReq = requests.find((r) => r.method === 'POST' && r.path === '/v1/jobs');
+    assert.equal(submitReq?.body?.no_callback, true);
+    assert.equal(submitReq?.body?.callback, undefined);
+
     const statusReqs = requests.filter((r) => r.method === 'GET' && r.path === '/v1/jobs/job1234567890abcdef');
     assert.equal(statusReqs.length, 2);
     assert.match(statusReqs[0].search, /^\?wait_seconds=\d+$/);
@@ -436,6 +443,12 @@ test('gateway client supports submit, bounded long-poll status, followup, cancel
     assert.equal(turn2.job_id, 'job9988776655443322');
     assert.equal(turn2.badge, '\u27e8Gemini\u00b7task\u00b7carbon\u00b7job:job99887\u27e9');
     assert.match(turn2.formatted_answer, /^\u27e8Gemini\u00b7task\u00b7carbon\u00b7job:job99887\u27e9\nFollowup verified\.$/);
+
+    const followupReq = requests.find(
+      (r) => r.method === 'POST' && r.path === '/v1/jobs/job1234567890abcdef/followup',
+    );
+    assert.equal(followupReq?.body?.no_callback, true);
+    assert.equal(followupReq?.body?.callback, undefined);
 
     // Cancel & Answer
     const canceled = await client.cancelJob('job1234567890abcdef', { force: true });
@@ -599,6 +612,69 @@ test('gateway client handles errors, timeouts, redirects, and redacts secrets fr
       formatProvenanceBadge({ mode: 'chat', model: 'hydrogen', jobId: 'abcdefgh1234' }),
       '\u27e8Gemini\u00b7chat\u00b7hydrogen\u00b7job:abcdefgh\u27e9',
     );
+  } finally {
+    await mock.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('submitJob and followupJob default to no_callback: true and omit it when explicit callback is provided', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-relay-nocb-'));
+  const keyFile = createTempKeyFile(dir);
+  const recorded = [];
+
+  const mock = await startMockGateway((req, res, body) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    recorded.push({ method: req.method, path: url.pathname, body });
+    if (req.method === 'POST' && url.pathname === '/v1/jobs') {
+      return sendJson(res, 202, { job_id: 'job_parent_cb', mode: body.mode || 'task', state: 'done', answer: 'ok' });
+    }
+    if (req.method === 'POST' && url.pathname === '/v1/jobs/job_parent_cb/followup') {
+      return sendJson(res, 202, { job_id: 'job_child_cb', parent_job_id: 'job_parent_cb', mode: 'task', state: 'done', answer: 'ok' });
+    }
+    return sendJson(res, 404, { error: { code: 'not_found', message: 'Not found' } });
+  });
+
+  try {
+    const client = createGatewayClient({ gatewayUrl: mock.baseUrl, gatewayKeyFile: keyFile });
+    const explicitCallback = { to: 'bot:ops', type: 'handoff', chat: 'new' };
+
+    // 1. Default submitJob & followupJob send no_callback: true (no callback field)
+    await client.submitJob({ mode: 'chat', prompt: 'default submit' });
+    await client.followupJob('job_parent_cb', { prompt: 'default followup' });
+    assert.equal(recorded[0].body.no_callback, true);
+    assert.equal('callback' in recorded[0].body, false);
+    assert.equal(recorded[1].body.no_callback, true);
+    assert.equal('callback' in recorded[1].body, false);
+
+    // 2. Explicit callback on submitJob & followupJob omits no_callback
+    await client.submitJob({ mode: 'chat', prompt: 'cb submit', callback: explicitCallback });
+    await client.followupJob('job_parent_cb', { prompt: 'cb followup', callback: explicitCallback });
+    assert.deepEqual(recorded[2].body.callback, explicitCallback);
+    assert.equal('no_callback' in recorded[2].body, false);
+    assert.deepEqual(recorded[3].body.callback, explicitCallback);
+    assert.equal('no_callback' in recorded[3].body, false);
+
+    // 3. Explicit noCallback: false omits no_callback when no callback is provided
+    await client.submitJob({ mode: 'chat', prompt: 'opt-out false', noCallback: false });
+    assert.equal('no_callback' in recorded[4].body, false);
+    assert.equal('callback' in recorded[4].body, false);
+
+    // 4. Conflicting callback + noCallback: true fails fast client-side
+    await assert.rejects(
+      () => client.submitJob({ mode: 'chat', prompt: 'conflict', callback: explicitCallback, noCallback: true }),
+      (err) => err instanceof GatewayClientError && err.code === 'invalid_parameter',
+    );
+    await assert.rejects(
+      () => client.followupJob('job_parent_cb', { prompt: 'conflict', callback: explicitCallback, noCallback: true }),
+      (err) => err instanceof GatewayClientError && err.code === 'invalid_parameter',
+    );
+    assert.equal(recorded.length, 5);
+
+    // 5. runRelayTurn forwards explicit callback without setting no_callback: true
+    await client.runRelayTurn({ mode: 'chat', prompt: 'turn cb', callback: explicitCallback });
+    assert.deepEqual(recorded[5].body.callback, explicitCallback);
+    assert.equal('no_callback' in recorded[5].body, false);
   } finally {
     await mock.close();
     rmSync(dir, { recursive: true, force: true });
