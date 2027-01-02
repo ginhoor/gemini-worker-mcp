@@ -1260,6 +1260,354 @@ class NativeWorkerIntegrationTest(unittest.TestCase):
         self.assertTrue(rm["verified"])
 
 
+class ShellMCPIntegrationTests(unittest.TestCase):
+    _build_dir: tempfile.TemporaryDirectory | None = None
+    _bin_path: Path | None = None
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        env_bin = os.environ.get("GEMINI_WORKER_TEST_BIN")
+        if env_bin:
+            cls._bin_path = Path(env_bin)
+            return
+        if NativeWorkerIntegrationTest._bin_path is not None and NativeWorkerIntegrationTest._bin_path.is_file():
+            cls._bin_path = NativeWorkerIntegrationTest._bin_path
+            return
+        cls._build_dir = tempfile.TemporaryDirectory(prefix="gemini-worker-shell-mcp-app-")
+        subprocess.run(
+            [
+                "bash",
+                str(ROOT / "scripts/build.sh"),
+                "--ad-hoc",
+                "--out",
+                cls._build_dir.name,
+            ],
+            cwd=str(ROOT),
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        cls._bin_path = Path(cls._build_dir.name) / "Gemini Worker.app/Contents/MacOS/GeminiWorker"
+        assert cls._bin_path.is_file(), f"Missing built binary: {cls._bin_path}"
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if cls._build_dir is not None:
+            cls._build_dir.cleanup()
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="gemini-shell-mcp-case-")
+        self.addCleanup(self.tmp.cleanup)
+        self.data_dir = Path(self.tmp.name) / "data"
+        self.data_dir.mkdir(mode=0o700)
+        self.workspace = Path(self.tmp.name) / "workspace"
+        self.workspace.mkdir(mode=0o700)
+        self.config_file = self.data_dir / "settings.json"
+        self.config_file.write_text(
+            (ROOT / "settings.example.json").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+
+    def _env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        env["GEMINI_WORKER_DATA_DIR"] = str(self.data_dir)
+        env["GEMINI_WORKER_CONFIG"] = str(self.config_file)
+        env["GEMINI_WORKER_NO_LAUNCH"] = "1"
+        return env
+
+    def _send_rpc(self, proc: subprocess.Popen[str], msg: dict) -> dict:
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write(json.dumps(msg) + "\n")
+        proc.stdin.flush()
+        line = proc.stdout.readline()
+        self.assertTrue(line, "EOF waiting for JSON-RPC response")
+        return json.loads(line)
+
+    def test_shell_mcp_stdio_lifecycle_and_doctor(self) -> None:
+        assert self._bin_path is not None
+        proc = subprocess.Popen(
+            [str(self._bin_path), "shell-mcp"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=self._env(),
+        )
+        try:
+            # 0. Scalar valid JSON returns -32600 (Invalid Request), malformed JSON returns -32700 (Parse Error)
+            assert proc.stdin is not None and proc.stdout is not None
+            for raw_scalar in ["null", "1", '"x"', "true"]:
+                proc.stdin.write(raw_scalar + "\n")
+                proc.stdin.flush()
+                err_resp = json.loads(proc.stdout.readline())
+                self.assertEqual(err_resp["error"]["code"], -32600, f"Expected -32600 for {raw_scalar}")
+            proc.stdin.write("{bad\n")
+            proc.stdin.flush()
+            parse_resp = json.loads(proc.stdout.readline())
+            self.assertEqual(parse_resp["error"]["code"], -32700)
+
+            # 1. initialize + tools/list
+            init_resp = self._send_rpc(
+                proc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2025-11-25"},
+                },
+            )
+            self.assertEqual(init_resp["result"]["serverInfo"]["name"], "gemini_shell_mcp")
+
+            list_resp = self._send_rpc(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+            tools = list_resp["result"]["tools"]
+            self.assertEqual(
+                {t["name"] for t in tools},
+                {"host_exec", "read_log", "read_files", "edit_file", "rg_search"},
+            )
+            for t in tools:
+                schema = t["inputSchema"]
+                self.assertEqual(schema.get("additionalProperties"), False)
+                self.assertNotIn("oneOf", schema)
+                self.assertNotIn("anyOf", schema)
+
+            # 2. Default disabled state fails closed
+            disabled_resp = self._send_rpc(
+                proc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "host_exec",
+                        "arguments": {"command": "echo hi", "cwd": str(self.workspace)},
+                    },
+                },
+            )
+            self.assertTrue(disabled_resp["result"]["isError"])
+            self.assertIn("SHELL_MCP_DISABLED", disabled_resp["result"]["content"][0]["text"])
+
+            # 3. Hot-reload enabled settings.json and test all 5 tools end-to-end
+            cfg = json.loads(self.config_file.read_text(encoding="utf-8"))
+            cfg["shell_mcp"] = {
+                "enabled": True,
+                "allowed_roots": [str(self.workspace)],
+                "env_defaults": {},
+                "default_timeout_seconds": 15,
+                "max_timeout_seconds": 30,
+                "max_output_chars": 256,
+                "inject_routing_hint": False,
+            }
+            self.config_file.write_text(json.dumps(cfg), encoding="utf-8")
+
+            # host_exec + read_log
+            exec_resp = self._send_rpc(
+                proc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "host_exec",
+                        "arguments": {
+                            "command": "printf 'START_MARKER\\n'; i=0; while [ $i -lt 40 ]; do printf 'LINE-%02d: ok\\n' $i; i=$((i+1)); done",
+                            "cwd": str(self.workspace),
+                        },
+                    },
+                },
+            )
+            self.assertFalse(exec_resp["result"]["isError"])
+            exec_data = exec_resp["result"]["structuredContent"]
+            self.assertEqual(exec_data["exit_code"], 0)
+            self.assertTrue(exec_data["truncated"])
+            log_id = exec_data["log_id"]
+
+            log_resp = self._send_rpc(
+                proc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "read_log",
+                        "arguments": {"log_id": log_id, "offset": 0, "limit": 12},
+                    },
+                },
+            )
+            self.assertFalse(log_resp["result"]["isError"])
+            self.assertEqual(log_resp["result"]["structuredContent"]["output"], "START_MARKER")
+            self.assertEqual(log_resp["result"]["structuredContent"]["returned"], 12)
+
+            # edit_file (single + atomic multi-edit) & read_files
+            sample = self.workspace / "demo.swift"
+            sample.write_text("let token = CancelToken()\nlet a = 1\nlet b = 2\n", encoding="utf-8")
+
+            edit1 = self._send_rpc(
+                proc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "edit_file",
+                        "arguments": {"path": str(sample), "target": "let a = 1", "replacement": "let a = 10"},
+                    },
+                },
+            )
+            self.assertFalse(edit1["result"]["isError"])
+
+            edit2 = self._send_rpc(
+                proc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "edit_file",
+                        "arguments": {
+                            "path": str(sample),
+                            "edits_json": json.dumps([
+                                {"target": "let a = 10", "replacement": "let a = 100"},
+                                {"target": "let b = 2", "replacement": "let b = 200"},
+                            ]),
+                        },
+                    },
+                },
+            )
+            self.assertFalse(edit2["result"]["isError"])
+            self.assertEqual(edit2["result"]["structuredContent"]["edits_applied"], 2)
+
+            read_resp = self._send_rpc(
+                proc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 8,
+                    "method": "tools/call",
+                    "params": {"name": "read_files", "arguments": {"paths": [str(sample)]}},
+                },
+            )
+            self.assertFalse(read_resp["result"]["isError"])
+            read_out = read_resp["result"]["structuredContent"]["output"]
+            self.assertIn("let token = CancelToken()", read_out)
+            self.assertIn("let a = 100", read_out)
+            self.assertIn("let b = 200", read_out)
+
+            # rg_search
+            rg_resp = self._send_rpc(
+                proc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "rg_search",
+                        "arguments": {"pattern": "CancelToken", "cwd": str(self.workspace)},
+                    },
+                },
+            )
+            self.assertFalse(rg_resp["result"]["isError"])
+            self.assertGreaterEqual(rg_resp["result"]["structuredContent"]["matches"], 1)
+
+            # EOF clean exit within 2s
+            assert proc.stdin is not None
+            proc.stdin.close()
+            rc = proc.wait(timeout=2)
+            self.assertEqual(rc, 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None and not stream.closed:
+                    stream.close()
+
+        # 4. doctor includes shell_mcp section without leaking raw allowed_roots paths
+        doctor_proc = subprocess.run(
+            [str(self._bin_path), "doctor"],
+            env=self._env(),
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=True,
+        )
+        doc = json.loads(doctor_proc.stdout)
+        self.assertIn("shell_mcp", doc)
+        self.assertTrue(doc["shell_mcp"]["enabled"])
+        self.assertEqual(doc["shell_mcp"]["allowed_roots_count"], 1)
+        self.assertEqual(doc["shell_mcp"]["missing_allowed_roots_count"], 0)
+        self.assertTrue(doc["shell_mcp"]["log_dir_secure"])
+        self.assertNotIn(str(self.workspace), json.dumps(doc["shell_mcp"]))
+        shell_checks = [c for c in doc["checks"] if c["id"] == "shell_mcp"]
+        self.assertEqual(len(shell_checks), 1)
+        self.assertNotIn(str(self.workspace), shell_checks[0]["detail"])
+
+    def test_install_cli_creates_space_free_shell_mcp_wrapper(self) -> None:
+        assert self._bin_path is not None
+        fake_home = Path(self.tmp.name) / "isolated_home"
+        fake_home.mkdir(mode=0o700)
+        env = self._env()
+        env["HOME"] = str(fake_home)
+
+        install_proc = subprocess.run(
+            [str(self._bin_path), "install-cli"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=True,
+        )
+        info = json.loads(install_proc.stdout)
+        cli_link = Path(info["installed"])
+        wrapper = Path(info["shell_mcp_wrapper"])
+        self.assertEqual(cli_link, fake_home / ".local/bin/gemini-worker")
+        self.assertEqual(wrapper, fake_home / ".local/bin/gemini-worker-shell-mcp")
+        self.assertTrue(cli_link.is_symlink())
+        self.assertTrue(wrapper.is_file())
+        self.assertEqual(wrapper.stat().st_mode & 0o777, 0o755)
+        self.assertNotIn(" ", wrapper.name)
+
+        # Spawn the generated wrapper directly and verify initialize + tools/list + aligned descriptions
+        proc = subprocess.Popen(
+            [str(wrapper)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        try:
+            init_resp = self._send_rpc(
+                proc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2025-11-25"},
+                },
+            )
+            self.assertEqual(init_resp["result"]["serverInfo"]["name"], "gemini_shell_mcp")
+
+            list_resp = self._send_rpc(proc, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+            tools = list_resp["result"]["tools"]
+            host_exec = next(t for t in tools if t["name"] == "host_exec")
+            self.assertIn("/bin/zsh -f -o NO_EQUALS -c", host_exec["description"])
+            self.assertNotIn("/bin/zsh -lc", host_exec["description"])
+            cmd_desc = host_exec["inputSchema"]["properties"]["command"]["description"]
+            self.assertIn("/bin/zsh -f -o NO_EQUALS -c", cmd_desc)
+            self.assertNotIn("/bin/zsh -lc", cmd_desc)
+
+            assert proc.stdin is not None
+            proc.stdin.close()
+            self.assertEqual(proc.wait(timeout=2), 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None and not stream.closed:
+                    stream.close()
+
+
 from test_api_gateway import APIGatewayIntegrationTest  # noqa: E402,F401
 
 

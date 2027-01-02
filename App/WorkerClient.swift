@@ -418,13 +418,24 @@ struct WorkerClient {
     -> String
   {
     guard let project, !project.isEmpty else { return prompt }
+    let loadedSettings = try? loadSettings()
     let encodedProjectData = try JSONSerialization.data(
       withJSONObject: [project], options: [.withoutEscapingSlashes])
     let encodedArray = String(decoding: encodedProjectData, as: UTF8.self)
     // Strip surrounding "[" and "]" to obtain the JSON-quoted string literal.
     let quotedProject = String(encodedArray.dropFirst().dropLast())
     let resolvedLang = detectPromptLanguage(
-      prompt, configured: language ?? configuredLanguage(from: try? loadSettings()))
+      prompt, configured: language ?? configuredLanguage(from: loadedSettings))
+    let shellMCPCfg = ShellMCPConfig.fromJSONDictionary(loadedSettings?["shell_mcp"] as? [String: Any])
+    let routingHint: String
+    if shellMCPCfg.enabled && shellMCPCfg.injectRoutingHint {
+      routingHint =
+        resolvedLang == .zh
+        ? "如已挂载 shell-mcp，可按需使用其受限工具完成本地读写、搜索与命令执行。"
+        : "If shell-mcp is mounted, you may use its allowlisted tools for local file reads, edits, search, and commands."
+    } else {
+      routingHint = ""
+    }
     let context: String
     if resolvedLang == .zh {
       context =
@@ -432,6 +443,7 @@ struct WorkerClient {
         + "以此为工作起点，按项目目录解析相对路径，先遵循适用的 AGENTS.md。"
         + "关联目录是服务用户主目录或指定父目录，项目目录不缩小关联范围。"
         + "按本次派单范围访问相关项目，访问其他项目时遵循其适用规则。"
+        + (routingHint.isEmpty ? "" : routingHint)
         + "如需额外系统权限，或遇到路径/分支/范围需要确认，请勿弹出交互式提问卡片，直接以纯文本说明现状与可选方案并交回派单方。\n\n"
     } else {
       context =
@@ -439,6 +451,7 @@ struct WorkerClient {
         + "Use this as your working starting point, resolve relative paths from it, and follow any applicable AGENTS.md first. "
         + "The attached folder is the user's home or specified parent directory and is not narrowed by the project directory. "
         + "Access related projects as needed for this task while following their rules. "
+        + (routingHint.isEmpty ? "" : routingHint + " ")
         + "If additional macOS permissions are required or path/branch/scope choices need confirmation, do not open an interactive question card; reply in plain text with the status and options for the caller.\n\n"
     }
     guard context.count + prompt.count <= 24000 else {
@@ -2627,6 +2640,111 @@ struct WorkerClient {
     return synced
   }
 
+  static func posixSingleQuoted(_ value: String) -> String {
+    "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+  }
+
+  static func shellMCPWrapperScript(executablePath: String) -> String {
+    "#!/bin/sh\nexec \(posixSingleQuoted(executablePath)) shell-mcp \"$@\"\n"
+  }
+
+  private static func resolveInstalledExecutablePath() -> String {
+    let fm = FileManager.default
+    if Bundle.main.bundleURL.pathExtension == "app",
+      let bundleExe = Bundle.main.executableURL?.path
+    {
+      return bundleExe
+    } else if fm.isExecutableFile(atPath: WorkerPaths.defaultInstalledExecutablePath) {
+      return WorkerPaths.defaultInstalledExecutablePath
+    } else {
+      return URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().path
+    }
+  }
+
+  @discardableResult
+  static func installShellMCPWrapper(
+    targetDir: URL? = nil,
+    executablePath: String? = nil
+  ) throws -> String {
+    let fm = FileManager.default
+    let dir =
+      targetDir
+      ?? ClientIntegration.resolvedHomeDirectory().appendingPathComponent(".local/bin", isDirectory: true)
+    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+
+    var dirStat = stat()
+    guard Darwin.lstat(dir.path, &dirStat) == 0,
+      (dirStat.st_mode & S_IFMT) == S_IFDIR
+    else {
+      throw Problem("[INSTALL_CLI_REFUSED] Target bin directory is missing or is a symlink.")
+    }
+
+    let exePath = executablePath ?? resolveInstalledExecutablePath()
+    guard !exePath.isEmpty, !exePath.contains("\0"), !exePath.contains("\n"), !exePath.contains("\r") else {
+      throw Problem("[INSTALL_CLI_INVALID_PATH] Invalid executable path for shell-mcp wrapper.")
+    }
+
+    let dirFD = Darwin.open(dir.path, Darwin.O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    guard dirFD >= 0 else {
+      throw Problem("[INSTALL_CLI_REFUSED] Unable to open target bin directory safely.")
+    }
+    defer { Darwin.close(dirFD) }
+
+    let script = shellMCPWrapperScript(executablePath: exePath)
+    let data = Data(script.utf8)
+    let finalName = "gemini-worker-shell-mcp"
+    let tmpName = ".\(finalName).tmp-\(UUID().uuidString)"
+
+    let fd = Darwin.openat(
+      dirFD,
+      tmpName,
+      O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+      0o755
+    )
+    guard fd >= 0 else {
+      throw Problem("[INSTALL_CLI_FAILED] Unable to create temporary wrapper file.")
+    }
+    var renamed = false
+    defer {
+      if !renamed {
+        _ = Darwin.unlinkat(dirFD, tmpName, 0)
+      }
+    }
+    guard Darwin.fchmod(fd, 0o755) == 0 else {
+      _ = Darwin.close(fd)
+      throw Problem("[INSTALL_CLI_FAILED] Unable to set executable permissions on wrapper.")
+    }
+
+    var writeErr: Int32 = 0
+    data.withUnsafeBytes { rawBuf in
+      guard let base = rawBuf.baseAddress else { return }
+      var offset = 0
+      while offset < rawBuf.count {
+        let n = Darwin.write(fd, base.advanced(by: offset), rawBuf.count - offset)
+        if n > 0 {
+          offset += n
+        } else if n < 0 && errno == EINTR {
+          continue
+        } else {
+          writeErr = errno
+          break
+        }
+      }
+    }
+    if writeErr == 0 && Darwin.fsync(fd) != 0 {
+      writeErr = errno
+    }
+    _ = Darwin.close(fd)
+    guard writeErr == 0 else {
+      throw Problem("[INSTALL_CLI_FAILED] Failed writing shell-mcp wrapper (errno \(writeErr)).")
+    }
+    guard Darwin.renameat(dirFD, tmpName, dirFD, finalName) == 0 else {
+      throw Problem("[INSTALL_CLI_FAILED] Atomic rename of shell-mcp wrapper failed (errno \(errno)).")
+    }
+    renamed = true
+    return dir.appendingPathComponent(finalName).path
+  }
+
   static func installCLISymlink(targetDir: URL? = nil) throws -> String {
     let fm = FileManager.default
     let dir =
@@ -2634,20 +2752,12 @@ struct WorkerClient {
       ?? ClientIntegration.resolvedHomeDirectory().appendingPathComponent(".local/bin", isDirectory: true)
     try fm.createDirectory(at: dir, withIntermediateDirectories: true)
     let link = dir.appendingPathComponent("gemini-worker")
-    let exePath: String
-    if Bundle.main.bundleURL.pathExtension == "app",
-      let bundleExe = Bundle.main.executableURL?.path
-    {
-      exePath = bundleExe
-    } else if fm.isExecutableFile(atPath: WorkerPaths.defaultInstalledExecutablePath) {
-      exePath = WorkerPaths.defaultInstalledExecutablePath
-    } else {
-      exePath = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().path
-    }
+    let exePath = resolveInstalledExecutablePath()
     if fm.fileExists(atPath: link.path) || (try? fm.attributesOfItem(atPath: link.path)) != nil {
       try fm.removeItem(at: link)
     }
     try fm.createSymbolicLink(atPath: link.path, withDestinationPath: exePath)
+    _ = try installShellMCPWrapper(targetDir: dir, executablePath: exePath)
     return link.path
   }
 }
@@ -2686,6 +2796,9 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
   case "mcp":
     MCPServer(client: client).run()
     return 0
+  case "shell-mcp":
+    ShellMCPServer(configURL: client.configURL, dataDir: client.dataDir).run()
+    return 0
   case "serve":
     try client.ensureLaunched()
     return 0
@@ -2720,7 +2833,13 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
     return 0
   case "install-cli":
     let path = try WorkerClient.installCLISymlink()
-    try printResult(["installed": path])
+    let wrapperPath = URL(fileURLWithPath: path)
+      .deletingLastPathComponent()
+      .appendingPathComponent("gemini-worker-shell-mcp").path
+    try printResult([
+      "installed": path,
+      "shell_mcp_wrapper": wrapperPath,
+    ])
     return 0
   case "connect":
     var targetClient: String? = nil

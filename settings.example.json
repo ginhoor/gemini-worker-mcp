@@ -19,5 +19,14 @@
   "check_for_updates": true,
   "mcp_tools": {
     "generate_image": true
+  },
+  "shell_mcp": {
+    "enabled": false,
+    "allowed_roots": [],
+    "env_defaults": {},
+    "default_timeout_seconds": 180,
+    "max_timeout_seconds": 600,
+    "max_output_chars": 12000,
+    "inject_routing_hint": false
   }
 }
