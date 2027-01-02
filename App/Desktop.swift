@@ -262,43 +262,37 @@ struct BackgroundFocusGuard {
 }
 
 @discardableResult
+func restartGeminiAppGracefullyWithReport(
+  config: GeminiRestartConfig = .default
+) -> GeminiRestartResult {
+  let restarter = GeminiAppRestarter(driver: LiveGeminiRestartDriver(), config: config)
+  let result = restarter.restart()
+  if result.succeeded {
+    WorkerLogger.info(result.logSummary)
+  } else {
+    WorkerLogger.error(result.logSummary)
+  }
+  return result
+}
+
+@discardableResult
+func relaunchGeminiAppInBackgroundWithReport(
+  excludingPIDs: Set<pid_t> = [],
+  config: GeminiRestartConfig = .default
+) -> GeminiRestartResult {
+  let restarter = GeminiAppRestarter(driver: LiveGeminiRestartDriver(), config: config)
+  let result = restarter.relaunchOnly(excludingPIDs: excludingPIDs, maxAttempts: 1)
+  if result.succeeded {
+    WorkerLogger.info("Gemini.app 后续补拉成功：newPID=\(result.newPID.map(String.init) ?? "unknown")（总耗时 \(String(format: "%.1fs", result.totalDurationSeconds))）。")
+  } else {
+    WorkerLogger.error("Gemini.app 后续补拉失败：\(result.lastError ?? "unknown")。")
+  }
+  return result
+}
+
+@discardableResult
 func restartGeminiAppGracefully() -> Bool {
-  let focusGuard = BackgroundFocusGuard.capture()
-  defer { _ = focusGuard.restoreIfGeminiStoleFocus() }
-  guard
-    let running = NSRunningApplication.runningApplications(
-      withBundleIdentifier: "com.google.GeminiMacOS"
-    ).first
-  else { return false }
-  let oldPID = running.processIdentifier
-  guard running.terminate() else { return false }
-  let stopDeadline = now + 12.0
-  while now < stopDeadline && !running.isTerminated {
-    nap(0.25)
-  }
-  guard running.isTerminated else { return false }
-  let proc = Process()
-  proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-  proc.arguments = ["-g", "-b", "com.google.GeminiMacOS"]
-  do {
-    try proc.run()
-    proc.waitUntilExit()
-    guard proc.terminationStatus == 0 else { return false }
-  } catch {
-    return false
-  }
-  let startDeadline = now + 10.0
-  while now < startDeadline {
-    if let fresh = NSRunningApplication.runningApplications(
-      withBundleIdentifier: "com.google.GeminiMacOS"
-    ).first, fresh.processIdentifier != oldPID {
-      nap(0.5)
-      _ = focusGuard.restoreIfGeminiStoleFocus()
-      return true
-    }
-    nap(0.25)
-  }
-  return false
+  restartGeminiAppGracefullyWithReport().succeeded
 }
 struct ComposerTreeNode {
   let role: String

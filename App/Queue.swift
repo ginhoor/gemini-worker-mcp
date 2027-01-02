@@ -415,6 +415,7 @@ final class DesktopQueue {
   private var lastUsageAttempt = -1e9
   private var lastWindowAutoRecover = -1e9
   private var lastGeminiAutoRestart = -1e9
+  private var pendingGeminiRelaunch = PendingGeminiRelaunchTracker()
   private var lastComposerWaitLogAt = -1e9
   private var lastComposerWaitLogState: String?
   private var lastAutoPrune = -1e9
@@ -634,6 +635,7 @@ final class DesktopQueue {
       } else {
       livenessWatchdog.updatePhase("checkAX")
       let app = try checkAX()
+      pendingGeminiRelaunch.clear()
       resolvedAppAX = app
       let focusGuard = BackgroundFocusGuard.capture()
       defer { _ = focusGuard.restoreIfGeminiStoleFocus() }
@@ -688,6 +690,11 @@ final class DesktopQueue {
           }
           if limit == nil { snap.state = "config_error" }
           if !probe && maint == nil {
+            let isGeminiFrontmost =
+              (ax(app, "AXFrontmost") as? Bool) == true
+              || onMain {
+                NSWorkspace.shared.frontmostApplication?.bundleIdentifier == geminiBundleID
+              }
             if active.isEmpty && waiting.isEmpty && !paused,
               let rssMB = geminiResidentMemoryMB(),
               shouldAutoRestartGemini(
@@ -696,17 +703,28 @@ final class DesktopQueue {
                 activeCount: active.count,
                 queuedCount: waiting.count,
                 hasPendingRecoveryOrMaintenance: false,
-                isFrontmost: (ax(app, "AXFrontmost") as? Bool) == true,
+                isFrontmost: isGeminiFrontmost,
                 hasDraft: false,
                 cooldownElapsed: now - lastGeminiAutoRestart >= Self.geminiAutoRestartCooldown
               )
             {
               lastGeminiAutoRestart = now
+              livenessWatchdog.updatePhase("restart_gemini")
               log(
                 "Gemini.app RSS reached \(rssMB) MB (threshold \(restartThresholdMB) MB) while idle in background; restarting gracefully."
               )
-              if restartGeminiAppGracefully() {
+              let restartResult = restartGeminiAppGracefullyWithReport()
+              if restartResult.succeeded {
+                pendingGeminiRelaunch.clear()
                 snap.state = "starting"
+                DispatchQueue.main.async { [weak self] in self?.onRequestAXReconnect?() }
+              } else if restartResult.oldProcessExited {
+                pendingGeminiRelaunch.arm(
+                  oldPID: restartResult.oldPID, reason: "idle_rss_restart", now: now)
+                snap.state = "open_gemini"
+                WorkerLogger.notice(
+                  "Gemini.app 旧进程已退出但即时重拉未成功，已登记后台补拉计划（最多 \(pendingGeminiRelaunch.retryDelays.count) 次）。"
+                )
               }
             } else {
               livenessWatchdog.updatePhase("schedule")
@@ -791,6 +809,27 @@ final class DesktopQueue {
       }
     } catch { snap.state = "worker_error" }
     if paused { snap.state = "paused" }
+    if !paused && !probe && snap.state == "open_gemini" && pendingGeminiRelaunch.isDue(now: now),
+      let pendingState = pendingGeminiRelaunch.state
+    {
+      livenessWatchdog.updatePhase("relaunch_gemini_recovery")
+      let excluding: Set<pid_t> = pendingState.oldPID.map { [$0] } ?? []
+      let attemptNum = pendingState.attemptsMade + 1
+      log(
+        "检测到此前后台重启（\(pendingState.reason)）后 Gemini.app 仍未拉起，执行第 \(attemptNum)/\(pendingState.maxAttempts) 次后台补拉。"
+      )
+      let recoveryResult = relaunchGeminiAppInBackgroundWithReport(excludingPIDs: excluding)
+      let exhausted = pendingGeminiRelaunch.recordAttempt(
+        succeeded: recoveryResult.succeeded, now: now)
+      if recoveryResult.succeeded {
+        snap.state = "starting"
+        DispatchQueue.main.async { [weak self] in self?.onRequestAXReconnect?() }
+      } else if exhausted {
+        WorkerLogger.error(
+          "Gemini.app 后台补拉已耗尽全部 \(pendingState.maxAttempts) 次重试（原因：\(pendingState.reason)），请检查本机 Gemini.app 状态或手动启动。"
+        )
+      }
+    }
     if !paused && !probe, let jobs = db {
       livenessWatchdog.updatePhase("self_heal")
       runQueueSelfAuditAndHealIfNeeded(
@@ -1363,18 +1402,26 @@ final class DesktopQueue {
         }
       }
     case .runL3ControlledRestart(let reason):
+      livenessWatchdog.updatePhase("restart_gemini")
       log(
         "队列自愈 L3（\(reason)）：连续 L1/L2 自愈未恢复，且已核验无用户草稿/不在前台，正在后台优雅重启 Gemini.app（1 小时熔断上限 \(selfHeal.policy.l3MaxRestartsPerWindow) 次）。"
       )
-      let restarted = restartGeminiAppGracefully()
+      let restartResult = restartGeminiAppGracefullyWithReport()
+      let restarted = restartResult.succeeded
       selfHeal.recordAttempt(
         level: .l3ControlledRestart, now: now, succeeded: restarted, reason: reason)
       if restarted {
+        pendingGeminiRelaunch.clear()
         lastGeminiAutoRestart = now
         lastQueueProgressAt = now
         unexpectedUIStateSince = nil
         snap.state = "starting"
         DispatchQueue.main.async { [weak self] in self?.onRequestAXReconnect?() }
+      } else if restartResult.oldProcessExited {
+        lastGeminiAutoRestart = now
+        pendingGeminiRelaunch.arm(
+          oldPID: restartResult.oldPID, reason: "l3_self_heal(\(reason))", now: now)
+        snap.state = "open_gemini"
       }
     case .tripL4CircuitBreaker(let reason):
       let incidentPath = SelfHealIncidentRecorder.writeIncident(
