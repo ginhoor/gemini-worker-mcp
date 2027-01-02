@@ -30,12 +30,13 @@ type jobCommonFlags struct {
 }
 
 type jobCallbackFlags struct {
-	to      string
-	bot     string
-	chat    string
-	item    int
-	msgType string
-	subject string
+	to         string
+	bot        string
+	chat       string
+	item       int
+	msgType    string
+	subject    string
+	noCallback bool
 }
 
 func bindCommonJobFlags(fs *flag.FlagSet, c *jobCommonFlags) {
@@ -56,6 +57,7 @@ func bindCallbackJobFlags(fs *flag.FlagSet, cb *jobCallbackFlags) {
 	fs.IntVar(&cb.item, "callback-item", 0, "Orca bot item number (positive integer; mutually exclusive with --callback-chat)")
 	fs.StringVar(&cb.msgType, "callback-type", "", "Orca message type (handoff, question, status; default handoff)")
 	fs.StringVar(&cb.subject, "callback-subject", "", "Optional callback subject line")
+	fs.BoolVar(&cb.noCallback, "no-callback", false, "Explicitly disable callback registration (and skip parent callback inheritance on followup)")
 }
 
 func parseJobFlags(fs *flag.FlagSet, args []string, common *jobCommonFlags, stdout, stderr io.Writer) (map[string]bool, int, bool) {
@@ -83,6 +85,26 @@ func parseJobFlags(fs *flag.FlagSet, args []string, common *jobCommonFlags, stdo
 }
 
 func (cb jobCallbackFlags) toPayload(visited map[string]bool) (map[string]any, error) {
+	hasAnyCallbackFlag := visited["callback-to"] ||
+		visited["callback-bot"] ||
+		visited["callback-chat"] ||
+		visited["callback-item"] ||
+		visited["callback-type"] ||
+		visited["callback-subject"] ||
+		strings.TrimSpace(cb.to) != "" ||
+		strings.TrimSpace(cb.bot) != "" ||
+		strings.TrimSpace(cb.chat) != "" ||
+		cb.item != 0 ||
+		strings.TrimSpace(cb.msgType) != "" ||
+		strings.TrimSpace(cb.subject) != ""
+
+	if cb.noCallback {
+		if hasAnyCallbackFlag {
+			return nil, errors.New("--no-callback cannot be combined with any --callback-* flags")
+		}
+		return nil, nil
+	}
+
 	if visited["callback-item"] && (cb.item < 1 || cb.item > maxCallbackItemNum) {
 		return nil, fmt.Errorf("--callback-item must be an integer between 1 and %d", maxCallbackItemNum)
 	}
@@ -346,6 +368,9 @@ func runJobSubmit(args []string, stdout, stderr io.Writer) int {
 	if cbPayload != nil {
 		payload["callback"] = cbPayload
 	}
+	if cbFlags.noCallback {
+		payload["no_callback"] = true
+	}
 
 	return doJobHTTP(common, http.MethodPost, "/v1/jobs", payload, stdout, stderr)
 }
@@ -503,6 +528,9 @@ func runJobFollowup(args []string, stdout, stderr io.Writer) int {
 	}
 	if cbPayload != nil {
 		payload["callback"] = cbPayload
+	}
+	if cbFlags.noCallback {
+		payload["no_callback"] = true
 	}
 
 	return doJobHTTP(common, http.MethodPost, "/v1/jobs/"+url.PathEscape(jobID)+"/followup", payload, stdout, stderr)

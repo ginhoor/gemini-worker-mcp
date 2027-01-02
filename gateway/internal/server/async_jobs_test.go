@@ -1205,3 +1205,920 @@ func clearRecoveryRowForTest(t *testing.T, dataDir, jobID string) {
 		t.Fatalf("clear recovery row: %v", err)
 	}
 }
+
+func mintPolicyTestKey(t *testing.T, srv *Server, keyID string, scopes []string, cidrs []string, requireCallback bool) keystore.MintedKey {
+	t.Helper()
+	if len(cidrs) == 0 {
+		cidrs = []string{"127.0.0.1/32", "::1/128", "100.64.0.0/10"}
+	}
+	k, err := srv.KeyStore().CreateKey(keystore.CreateOptions{
+		KeyID:             keyID,
+		Label:             keyID,
+		Scopes:            scopes,
+		AllowedCIDRs:      cidrs,
+		RPMLimit:          500,
+		MaxConcurrentJobs: 10,
+		DailyJobQuota:     200,
+		RequireCallback:   requireCallback,
+	})
+	if err != nil {
+		t.Fatalf("mint policy key %s: %v", keyID, err)
+	}
+	return k
+}
+
+func TestFollowupCallbackInheritanceDeliveryOverrideAndOptOut(t *testing.T) {
+	t.Parallel()
+
+	dataDir := t.TempDir()
+	projDir := t.TempDir()
+	mockBin, logDir, _ := writeMockOrcaScript(t, t.TempDir())
+	ctx := context.Background()
+
+	opts := config.DefaultOptions()
+	opts.DataDir = dataDir
+	opts.ConfigPath = filepath.Join(dataDir, "settings.json")
+	opts.FlowHomeDir = filepath.Join(dataDir, "flow-home")
+	opts.FlowSocketPath = filepath.Join(opts.FlowHomeDir, "w.sock")
+	opts.OrcaBinPath = mockBin
+	opts.DisableFlowDiscovery = true
+	opts.CallbackPollInterval = 25 * time.Millisecond
+	opts.CallbackRetryBackoffs = []time.Duration{40 * time.Millisecond, 80 * time.Millisecond}
+	opts.Port = 0
+
+	srv, err := New(opts)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	env := &testEnv{srv: srv, dataDir: dataDir}
+	keyJobs := mintTestKey(t, srv, "inherit-owner", []string{"jobs", "usage:read"}, []string{"127.0.0.1/32", "::1/128"})
+
+	chatUUID := "11111111-2222-3333-4444-555555555555"
+
+	// 1. Submit parent job with explicit callback.
+	rParent := env.doReq(http.MethodPost, "/v1/jobs", keyJobs.APIKey, map[string]any{
+		"mode":    "task",
+		"project": projDir,
+		"prompt":  "Parent turn 1",
+		"callback": map[string]any{
+			"to":      "bot:ops",
+			"chat":    chatUUID,
+			"type":    "handoff",
+			"subject": "Followup Chain",
+		},
+	}, nil, "127.0.0.1:53001")
+	if rParent.Code != http.StatusAccepted {
+		t.Fatalf("parent submit failed: %d body=%s", rParent.Code, rParent.Body.String())
+	}
+	parentResp := decodeJSON(t, rParent)
+	if parentResp["callback_configured"] != true || parentResp["callback_inherited"] != false {
+		t.Fatalf("expected parent callback_configured=true callback_inherited=false, got %+v", parentResp)
+	}
+	parentID := parentResp["job_id"].(string)
+
+	// Finish parent job and wait for parent callback #1 to deliver.
+	_ = srv.QueueStore().UpdateJobForTest(ctx, parentID, "done", strPtr("Parent answer #1"), nil, strPtr("carbon"), strPtr("conv-inherit-1"), nil, nil, false)
+	srv.CallbackDispatcher().TriggerScan()
+
+	dl1 := time.Now().Add(4 * time.Second)
+	for time.Now().Before(dl1) {
+		rec, _ := srv.CallbackStore().Get(ctx, parentID)
+		if rec != nil && rec.Status == "delivered" && rec.TerminalDelivered {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	parentSnap, err := srv.CallbackStore().Get(ctx, parentID)
+	if err != nil || parentSnap == nil || parentSnap.Status != "delivered" || !parentSnap.TerminalDelivered {
+		t.Fatalf("expected parent callback delivered, got rec=%+v err=%v", parentSnap, err)
+	}
+
+	// 2. Followup dry_run without callback or no_callback reports callback_configured=true, callback_inherited=true.
+	rDryInherit := env.doReq(http.MethodPost, "/v1/jobs/"+parentID+"/followup", keyJobs.APIKey, map[string]any{
+		"prompt":  "Child turn 2",
+		"dry_run": true,
+	}, nil, "127.0.0.1:53002")
+	if rDryInherit.Code != http.StatusOK {
+		t.Fatalf("followup dry_run inherit failed: %d body=%s", rDryInherit.Code, rDryInherit.Body.String())
+	}
+	dryInheritResp := decodeJSON(t, rDryInherit)
+	if dryInheritResp["callback_configured"] != true || dryInheritResp["callback_inherited"] != true {
+		t.Fatalf("expected dry_run callback_configured=true callback_inherited=true, got %+v", dryInheritResp)
+	}
+
+	// 3. Real followup without callback inherits parent callback into a brand-new independent pending row.
+	rChild1 := env.doReq(http.MethodPost, "/v1/jobs/"+parentID+"/followup", keyJobs.APIKey, map[string]any{
+		"prompt":     "Child turn 2",
+		"request_id": "inh-child-1",
+	}, nil, "127.0.0.1:53003")
+	if rChild1.Code != http.StatusAccepted {
+		t.Fatalf("followup inherit failed: %d body=%s", rChild1.Code, rChild1.Body.String())
+	}
+	child1Resp := decodeJSON(t, rChild1)
+	if child1Resp["callback_configured"] != true || child1Resp["callback_inherited"] != true || child1Resp["callback_status"] != "pending" {
+		t.Fatalf("expected child1 callback_configured=true callback_inherited=true callback_status=pending, got %+v", child1Resp)
+	}
+	child1ID := child1Resp["job_id"].(string)
+
+	// Verify brand-new pending child record before completion AND parent record is untouched!
+	child1Before, err := srv.CallbackStore().Get(ctx, child1ID)
+	if err != nil || child1Before == nil {
+		t.Fatalf("expected child1 callback row registered, got err=%v", err)
+	}
+	if child1Before.Status != "pending" || child1Before.Attempts != 0 || child1Before.TerminalDelivered || child1Before.RetryRequestID != "" {
+		t.Fatalf("child1 callback row should start fresh from pending: %+v", child1Before)
+	}
+	if child1Before.Spec.To != "bot:ops" || child1Before.Spec.Chat != chatUUID || child1Before.Spec.Type != "handoff" || child1Before.Spec.Subject != "Followup Chain" {
+		t.Fatalf("child1 callback spec mismatch: %+v", child1Before.Spec)
+	}
+
+	// Complete child1 and wait for independent delivery #2.
+	_ = srv.QueueStore().UpdateJobForTest(ctx, child1ID, "done", strPtr("Child answer #2"), nil, strPtr("carbon"), strPtr("conv-inherit-1"), nil, nil, false)
+	srv.CallbackDispatcher().TriggerScan()
+
+	dl2 := time.Now().Add(4 * time.Second)
+	for time.Now().Before(dl2) {
+		rec, _ := srv.CallbackStore().Get(ctx, child1ID)
+		if rec != nil && rec.Status == "delivered" && rec.TerminalDelivered {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	child1After, _ := srv.CallbackStore().Get(ctx, child1ID)
+	if child1After == nil || child1After.Status != "delivered" || !child1After.TerminalDelivered || child1After.Attempts != 1 {
+		t.Fatalf("expected child1 callback delivered independently, got %+v", child1After)
+	}
+	if child1After.RetryRequestID == "" || child1After.RetryRequestID == parentSnap.RetryRequestID {
+		t.Fatalf("child1 must use distinct retry_request_id: parent=%q child=%q", parentSnap.RetryRequestID, child1After.RetryRequestID)
+	}
+	if child1After.ResultPath == "" || child1After.ResultPath == parentSnap.ResultPath {
+		t.Fatalf("child1 must use distinct result_path: parent=%q child=%q", parentSnap.ResultPath, child1After.ResultPath)
+	}
+
+	// Parent callback row MUST remain completely unaltered!
+	parentAfter, _ := srv.CallbackStore().Get(ctx, parentID)
+	if parentAfter == nil ||
+		parentAfter.Status != parentSnap.Status ||
+		parentAfter.Attempts != parentSnap.Attempts ||
+		parentAfter.RetryRequestID != parentSnap.RetryRequestID ||
+		parentAfter.ResultPath != parentSnap.ResultPath ||
+		parentAfter.UpdatedAt != parentSnap.UpdatedAt ||
+		!parentAfter.TerminalDelivered {
+		t.Fatalf("parent callback row was mutated! before=%+v after=%+v", parentSnap, parentAfter)
+	}
+
+	// Verify mock orca delivered call-2 with inherited --to bot:ops --chat <uuid>.
+	call2ArgsBytes, err := os.ReadFile(filepath.Join(logDir, "call-2.args"))
+	if err != nil {
+		t.Fatalf("read call-2.args: %v", err)
+	}
+	call2Args := string(call2ArgsBytes)
+	if extractFlagArg(call2Args, "--to") != "bot:ops" || extractFlagArg(call2Args, "--chat") != chatUUID {
+		t.Fatalf("call-2 args missing inherited target: %s", call2Args)
+	}
+
+	// 4. Followup on child1 with explicit NEW callback overrides parent (callback_configured=true, callback_inherited=false).
+	rChild2 := env.doReq(http.MethodPost, "/v1/jobs/"+child1ID+"/followup", keyJobs.APIKey, map[string]any{
+		"prompt": "Child turn 3 override",
+		"callback": map[string]any{
+			"to":      "bot:reviewer",
+			"item":    42,
+			"type":    "question",
+			"subject": "Override Target",
+		},
+	}, nil, "127.0.0.1:53004")
+	if rChild2.Code != http.StatusAccepted {
+		t.Fatalf("followup override failed: %d body=%s", rChild2.Code, rChild2.Body.String())
+	}
+	child2Resp := decodeJSON(t, rChild2)
+	if child2Resp["callback_configured"] != true || child2Resp["callback_inherited"] != false {
+		t.Fatalf("expected override callback_configured=true callback_inherited=false, got %+v", child2Resp)
+	}
+	child2ID := child2Resp["job_id"].(string)
+	child2Rec, _ := srv.CallbackStore().Get(ctx, child2ID)
+	if child2Rec == nil || child2Rec.Spec.To != "bot:reviewer" || child2Rec.Spec.Item != 42 || child2Rec.Spec.Chat != "" || child2Rec.Spec.Type != "question" {
+		t.Fatalf("expected child2 callback overridden, got %+v", child2Rec)
+	}
+
+	// Complete child2 so we can test explicit no_callback: true opt-out on child3.
+	_ = srv.QueueStore().UpdateJobForTest(ctx, child2ID, "done", strPtr("Child answer #3"), nil, strPtr("carbon"), strPtr("conv-inherit-1"), nil, nil, false)
+
+	// 5. Followup on child2 with explicit no_callback=true does NOT inherit callback.
+	rChild3 := env.doReq(http.MethodPost, "/v1/jobs/"+child2ID+"/followup", keyJobs.APIKey, map[string]any{
+		"prompt":      "Child turn 4 no callback",
+		"no_callback": true,
+	}, nil, "127.0.0.1:53005")
+	if rChild3.Code != http.StatusAccepted {
+		t.Fatalf("followup no_callback failed: %d body=%s", rChild3.Code, rChild3.Body.String())
+	}
+	child3Resp := decodeJSON(t, rChild3)
+	if child3Resp["callback_configured"] != false || child3Resp["callback_inherited"] != false || child3Resp["callback_status"] != nil {
+		t.Fatalf("expected child3 no_callback response, got %+v", child3Resp)
+	}
+	child3ID := child3Resp["job_id"].(string)
+	if rec, _ := srv.CallbackStore().Get(ctx, child3ID); rec != nil {
+		t.Fatalf("expected NO callback row for no_callback=true followup, got %+v", rec)
+	}
+}
+
+func TestCallbackPolicyGuardConflictsCrossKeyAndIdempotency(t *testing.T) {
+	t.Parallel()
+
+	env := newTestEnv(t, func(o *config.Options) {
+		o.TrustProxy = true
+	})
+	ctx := context.Background()
+	projDir := t.TempDir()
+
+	// Key 1: Policy-enabled key simulating orca-local-jobs (require_callback=true).
+	keyGuarded := mintPolicyTestKey(t, env.srv, "orca-local-jobs", []string{"jobs", "usage:read"}, []string{"127.0.0.1/32", "::1/128"}, true)
+	// Key 2: Standard non-policy jobs key (require_callback=false).
+	keyLegacy := mintPolicyTestKey(t, env.srv, "legacy-jobs", []string{"jobs", "chat", "usage:read"}, []string{"127.0.0.1/32", "::1/128", "100.64.0.0/10"}, false)
+	// Key 3: Separate tenant key (cannot cross-inherit keyGuarded's callbacks).
+	keyOther := mintPolicyTestKey(t, env.srv, "other-tenant", []string{"jobs", "usage:read"}, []string{"127.0.0.1/32", "::1/128"}, false)
+	// Key 4: Loopback jobs:admin key.
+	keyAdmin := mintPolicyTestKey(t, env.srv, "admin-cb", []string{"jobs:admin"}, []string{"127.0.0.1/32", "::1/128", "100.64.0.0/10"}, false)
+
+	validCB := map[string]any{"to": "bot:ops", "chat": "new", "type": "handoff"}
+
+	// 1. Conflicting callback + no_callback=true returns 400 on BOTH submit and followup!
+	rConflictSubmit := env.doReq(http.MethodPost, "/v1/jobs", keyGuarded.APIKey, map[string]any{
+		"mode":        "chat",
+		"prompt":      "conflict submit",
+		"callback":    validCB,
+		"no_callback": true,
+	}, nil, "127.0.0.1:54001")
+	if rConflictSubmit.Code != http.StatusBadRequest {
+		t.Fatalf("submit callback+no_callback expected 400, got %d body=%s", rConflictSubmit.Code, rConflictSubmit.Body.String())
+	}
+	if errObj := decodeJSON(t, rConflictSubmit)["error"].(map[string]any); errObj["param"] != "no_callback" {
+		t.Fatalf("expected param=no_callback, got %+v", errObj)
+	}
+
+	// Non-boolean no_callback returns 400 on submit.
+	rBadType := env.doReq(http.MethodPost, "/v1/jobs", keyGuarded.APIKey, map[string]any{
+		"mode":        "chat",
+		"prompt":      "bad type",
+		"no_callback": "true",
+	}, nil, "127.0.0.1:54002")
+	if rBadType.Code != http.StatusBadRequest {
+		t.Fatalf("non-bool no_callback expected 400, got %d body=%s", rBadType.Code, rBadType.Body.String())
+	}
+
+	// 2. Policy key (orca-local-jobs): submit without callback or no_callback=true returns 400 (both real & dry_run)!
+	for _, dry := range []bool{false, true} {
+		rMissing := env.doReq(http.MethodPost, "/v1/jobs", keyGuarded.APIKey, map[string]any{
+			"mode":    "task",
+			"project": projDir,
+			"prompt":  "missing cb",
+			"dry_run": dry,
+		}, nil, "127.0.0.1:54003")
+		if rMissing.Code != http.StatusBadRequest {
+			t.Fatalf("guarded submit (dry_run=%v) missing callback expected 400, got %d body=%s", dry, rMissing.Code, rMissing.Body.String())
+		}
+		errObj := decodeJSON(t, rMissing)["error"].(map[string]any)
+		msg, _ := errObj["message"].(string)
+		if errObj["code"] != "callback_required" || !strings.Contains(msg, "--callback-bot") || !strings.Contains(msg, "--no-callback") {
+			t.Fatalf("unexpected callback_required error payload: %+v", errObj)
+		}
+	}
+
+	// 3. Policy key: submit with explicit no_callback=true succeeds (both dry_run & real)!
+	rDryNoCB := env.doReq(http.MethodPost, "/v1/jobs", keyGuarded.APIKey, map[string]any{
+		"mode":        "chat",
+		"prompt":      "explicit opt-out submit",
+		"no_callback": true,
+		"dry_run":     true,
+		"request_id":  "guard-nocb-1",
+	}, nil, "127.0.0.1:54004")
+	if rDryNoCB.Code != http.StatusOK {
+		t.Fatalf("guarded submit dry_run no_callback expected 200, got %d body=%s", rDryNoCB.Code, rDryNoCB.Body.String())
+	}
+	if m := decodeJSON(t, rDryNoCB); m["callback_configured"] != false || m["callback_inherited"] != false {
+		t.Fatalf("unexpected dry_run no_callback response: %+v", m)
+	}
+
+	rParentNoCB := env.doReq(http.MethodPost, "/v1/jobs", keyGuarded.APIKey, map[string]any{
+		"mode":        "chat",
+		"prompt":      "explicit opt-out submit",
+		"no_callback": true,
+		"request_id":  "guard-nocb-1",
+	}, nil, "127.0.0.1:54005")
+	if rParentNoCB.Code != http.StatusAccepted {
+		t.Fatalf("guarded submit no_callback expected 202, got %d body=%s", rParentNoCB.Code, rParentNoCB.Body.String())
+	}
+	parentNoCBMap := decodeJSON(t, rParentNoCB)
+	if parentNoCBMap["callback_configured"] != false || parentNoCBMap["callback_inherited"] != false {
+		t.Fatalf("unexpected guarded no_callback submit response: %+v", parentNoCBMap)
+	}
+	parentNoCBID := parentNoCBMap["job_id"].(string)
+	_ = env.srv.QueueStore().UpdateJobForTest(ctx, parentNoCBID, "done", strPtr("done"), nil, strPtr("neon"), strPtr("conv-nocb-1"), nil, nil, false)
+
+	// 4. Submit idempotency conflict check: same request_id changing no_callback -> callback triggers 409 (both real & dry_run)!
+	for _, dry := range []bool{false, true} {
+		rIdemConflict := env.doReq(http.MethodPost, "/v1/jobs", keyGuarded.APIKey, map[string]any{
+			"mode":       "chat",
+			"prompt":     "explicit opt-out submit",
+			"callback":   validCB,
+			"request_id": "guard-nocb-1",
+			"dry_run":    dry,
+		}, nil, "127.0.0.1:54006")
+		if rIdemConflict.Code != http.StatusConflict {
+			t.Fatalf("submit idempotency conflict (dry_run=%v) expected 409, got %d body=%s", dry, rIdemConflict.Code, rIdemConflict.Body.String())
+		}
+		if errObj := decodeJSON(t, rIdemConflict)["error"].(map[string]any); errObj["code"] != "idempotency_key_conflict" {
+			t.Fatalf("expected idempotency_key_conflict, got %+v", errObj)
+		}
+	}
+
+	// 5. Policy key: followup on parent WITHOUT callback -> missing callback returns 400 (real & dry_run); no_callback=true passes!
+	for _, dry := range []bool{false, true} {
+		rFolMissing := env.doReq(http.MethodPost, "/v1/jobs/"+parentNoCBID+"/followup", keyGuarded.APIKey, map[string]any{
+			"prompt":  "followup without cb on no-cb parent",
+			"dry_run": dry,
+		}, nil, "127.0.0.1:54007")
+		if rFolMissing.Code != http.StatusBadRequest {
+			t.Fatalf("guarded followup on no-cb parent (dry_run=%v) expected 400, got %d body=%s", dry, rFolMissing.Code, rFolMissing.Body.String())
+		}
+		if errObj := decodeJSON(t, rFolMissing)["error"].(map[string]any); errObj["code"] != "callback_required" {
+			t.Fatalf("expected callback_required, got %+v", errObj)
+		}
+	}
+	// Followup conflicting callback + no_callback=true returns 400.
+	rConflictFol := env.doReq(http.MethodPost, "/v1/jobs/"+parentNoCBID+"/followup", keyGuarded.APIKey, map[string]any{
+		"prompt":      "conflict followup",
+		"callback":    validCB,
+		"no_callback": true,
+	}, nil, "127.0.0.1:54008")
+	if rConflictFol.Code != http.StatusBadRequest {
+		t.Fatalf("followup callback+no_callback expected 400, got %d body=%s", rConflictFol.Code, rConflictFol.Body.String())
+	}
+	// Followup with explicit no_callback=true succeeds!
+	rFolNoCB := env.doReq(http.MethodPost, "/v1/jobs/"+parentNoCBID+"/followup", keyGuarded.APIKey, map[string]any{
+		"prompt":      "followup explicit opt-out",
+		"no_callback": true,
+	}, nil, "127.0.0.1:54009")
+	if rFolNoCB.Code != http.StatusAccepted {
+		t.Fatalf("guarded followup with no_callback=true expected 202, got %d body=%s", rFolNoCB.Code, rFolNoCB.Body.String())
+	}
+
+	// 6. Policy key: submit parent WITH callback -> followup WITHOUT callback inherits parent callback and PASSES policy!
+	rParentCB := env.doReq(http.MethodPost, "/v1/jobs", keyGuarded.APIKey, map[string]any{
+		"mode":     "chat",
+		"prompt":   "parent with cb",
+		"callback": validCB,
+	}, nil, "127.0.0.1:54010")
+	if rParentCB.Code != http.StatusAccepted {
+		t.Fatalf("guarded submit with cb expected 202, got %d body=%s", rParentCB.Code, rParentCB.Body.String())
+	}
+	parentCBID := decodeJSON(t, rParentCB)["job_id"].(string)
+	_ = env.srv.QueueStore().UpdateJobForTest(ctx, parentCBID, "done", strPtr("done"), nil, strPtr("neon"), strPtr("conv-guard-cb-1"), nil, nil, false)
+
+	// dry_run followup inherits and passes policy.
+	rDryFolInherit := env.doReq(http.MethodPost, "/v1/jobs/"+parentCBID+"/followup", keyGuarded.APIKey, map[string]any{
+		"prompt":     "followup inherit under policy",
+		"request_id": "guard-fol-1",
+		"dry_run":    true,
+	}, nil, "127.0.0.1:54011")
+	if rDryFolInherit.Code != http.StatusOK {
+		t.Fatalf("guarded followup dry_run inherit expected 200, got %d body=%s", rDryFolInherit.Code, rDryFolInherit.Body.String())
+	}
+	if m := decodeJSON(t, rDryFolInherit); m["callback_configured"] != true || m["callback_inherited"] != true {
+		t.Fatalf("expected dry_run inherit true/true, got %+v", m)
+	}
+
+	// Real followup inherits and passes policy.
+	rFolInherit := env.doReq(http.MethodPost, "/v1/jobs/"+parentCBID+"/followup", keyGuarded.APIKey, map[string]any{
+		"prompt":     "followup inherit under policy",
+		"request_id": "guard-fol-1",
+	}, nil, "127.0.0.1:54012")
+	if rFolInherit.Code != http.StatusAccepted {
+		t.Fatalf("guarded followup inherit expected 202, got %d body=%s", rFolInherit.Code, rFolInherit.Body.String())
+	}
+	folInheritMap := decodeJSON(t, rFolInherit)
+	if folInheritMap["callback_configured"] != true || folInheritMap["callback_inherited"] != true || folInheritMap["replayed"] != false {
+		t.Fatalf("unexpected guarded followup inherit response: %+v", folInheritMap)
+	}
+	folInheritID := folInheritMap["job_id"].(string)
+
+	// 7. Followup idempotency replay & conflict consistency (both real & dry_run on already-branched parent!).
+	// Exact replay (real) -> replayed=true, same job_id, callback_configured=true, callback_inherited=true.
+	rFolReplay := env.doReq(http.MethodPost, "/v1/jobs/"+parentCBID+"/followup", keyGuarded.APIKey, map[string]any{
+		"prompt":     "followup inherit under policy",
+		"request_id": "guard-fol-1",
+	}, nil, "127.0.0.1:54013")
+	if rFolReplay.Code != http.StatusAccepted {
+		t.Fatalf("followup replay expected 202, got %d body=%s", rFolReplay.Code, rFolReplay.Body.String())
+	}
+	folReplayMap := decodeJSON(t, rFolReplay)
+	if folReplayMap["replayed"] != true || folReplayMap["job_id"] != folInheritID || folReplayMap["callback_configured"] != true || folReplayMap["callback_inherited"] != true {
+		t.Fatalf("unexpected followup replay response: %+v", folReplayMap)
+	}
+
+	// Exact replay (dry_run) -> 200, would_replay=true, dedup_existing_job_id=folInheritID!
+	rDryFolReplay := env.doReq(http.MethodPost, "/v1/jobs/"+parentCBID+"/followup", keyGuarded.APIKey, map[string]any{
+		"prompt":     "followup inherit under policy",
+		"request_id": "guard-fol-1",
+		"dry_run":    true,
+	}, nil, "127.0.0.1:54014")
+	if rDryFolReplay.Code != http.StatusOK {
+		t.Fatalf("followup dry_run replay expected 200, got %d body=%s", rDryFolReplay.Code, rDryFolReplay.Body.String())
+	}
+	dryReplayMap := decodeJSON(t, rDryFolReplay)
+	if dryReplayMap["would_replay"] != true || dryReplayMap["dedup_existing_job_id"] != folInheritID || dryReplayMap["callback_configured"] != true || dryReplayMap["callback_inherited"] != true {
+		t.Fatalf("unexpected followup dry_run replay response: %+v", dryReplayMap)
+	}
+
+	// Same request_id but changing to no_callback=true -> 409 idempotency_key_conflict (both real & dry_run)!
+	for _, dry := range []bool{false, true} {
+		rFolConflict := env.doReq(http.MethodPost, "/v1/jobs/"+parentCBID+"/followup", keyGuarded.APIKey, map[string]any{
+			"prompt":      "followup inherit under policy",
+			"request_id":  "guard-fol-1",
+			"no_callback": true,
+			"dry_run":     dry,
+		}, nil, "127.0.0.1:54015")
+		if rFolConflict.Code != http.StatusConflict {
+			t.Fatalf("followup no_callback conflict (dry_run=%v) expected 409, got %d body=%s", dry, rFolConflict.Code, rFolConflict.Body.String())
+		}
+		if errObj := decodeJSON(t, rFolConflict)["error"].(map[string]any); errObj["code"] != "idempotency_key_conflict" {
+			t.Fatalf("expected idempotency_key_conflict, got %+v", errObj)
+		}
+	}
+
+	// 8. Cross-key tenant isolation: keyOther CANNOT access or inherit keyGuarded's parent callback (returns 404).
+	rCross := env.doReq(http.MethodPost, "/v1/jobs/"+parentCBID+"/followup", keyOther.APIKey, map[string]any{
+		"prompt": "steal parent callback",
+	}, nil, "127.0.0.1:54016")
+	if rCross.Code != http.StatusNotFound {
+		t.Fatalf("cross-key followup expected 404, got %d body=%s", rCross.Code, rCross.Body.String())
+	}
+
+	// Defense-in-depth: even if a callback row in cbStore has mismatched owner_key_id on keyOther's own parent job,
+	// keyOther MUST NOT inherit a foreign owner's callback record!
+	rOtherParent := env.doReq(http.MethodPost, "/v1/jobs", keyOther.APIKey, map[string]any{
+		"mode":   "chat",
+		"prompt": "other tenant parent without cb",
+	}, nil, "127.0.0.1:54017")
+	if rOtherParent.Code != http.StatusAccepted {
+		t.Fatalf("other tenant parent expected 202, got %d body=%s", rOtherParent.Code, rOtherParent.Body.String())
+	}
+	otherParentID := decodeJSON(t, rOtherParent)["job_id"].(string)
+	_ = env.srv.QueueStore().UpdateJobForTest(ctx, otherParentID, "done", strPtr("done"), nil, strPtr("neon"), strPtr("conv-other-1"), nil, nil, false)
+	// Inject a foreign-owned callback row keyed to otherParentID to verify strict owner_key_id check.
+	if err := env.srv.CallbackStore().Register(ctx, otherParentID, "foreign-owner", callback.Spec{To: "bot:victim", Chat: "new", Type: "handoff"}, time.Now()); err != nil {
+		t.Fatalf("inject foreign callback row: %v", err)
+	}
+	rNoLeak := env.doReq(http.MethodPost, "/v1/jobs/"+otherParentID+"/followup", keyOther.APIKey, map[string]any{
+		"prompt": "must not inherit foreign owner callback",
+	}, nil, "127.0.0.1:54018")
+	if rNoLeak.Code != http.StatusAccepted {
+		t.Fatalf("other tenant followup expected 202, got %d body=%s", rNoLeak.Code, rNoLeak.Body.String())
+	}
+	noLeakMap := decodeJSON(t, rNoLeak)
+	if noLeakMap["callback_configured"] != false || noLeakMap["callback_inherited"] != false {
+		t.Fatalf("foreign owner callback leaked via inheritance! %+v", noLeakMap)
+	}
+	if rec, _ := env.srv.CallbackStore().Get(ctx, noLeakMap["job_id"].(string)); rec != nil {
+		t.Fatalf("expected no callback registered for foreign owner record, got %+v", rec)
+	}
+
+	// 9. Remote (X-Forwarded-For) followup on own chat parent WITH callback:
+	//    - without no_callback=true -> rejected 403 loopback_only (cannot trigger local callback remotely!)
+	//    - with no_callback=true -> succeeds 202 (callback_configured=false)!
+	rLegParent := env.doReq(http.MethodPost, "/v1/jobs", keyLegacy.APIKey, map[string]any{
+		"mode":     "chat",
+		"prompt":   "legacy chat with cb",
+		"callback": validCB,
+	}, nil, "127.0.0.1:54019")
+	legParentID := decodeJSON(t, rLegParent)["job_id"].(string)
+	_ = env.srv.QueueStore().UpdateJobForTest(ctx, legParentID, "done", strPtr("done"), nil, strPtr("neon"), strPtr("conv-leg-1"), nil, nil, false)
+
+	rRemInherit := env.doReq(http.MethodPost, "/v1/jobs/"+legParentID+"/followup", keyLegacy.APIKey, map[string]any{
+		"prompt": "remote inherit attempt",
+	}, map[string]string{"X-Forwarded-For": "100.64.10.22"}, "127.0.0.1:54020")
+	if rRemInherit.Code != http.StatusForbidden {
+		t.Fatalf("remote followup inheriting callback expected 403 loopback_only, got %d body=%s", rRemInherit.Code, rRemInherit.Body.String())
+	}
+	if errObj := decodeJSON(t, rRemInherit)["error"].(map[string]any); errObj["code"] != "loopback_only" {
+		t.Fatalf("expected loopback_only, got %+v", errObj)
+	}
+
+	rRemOptOut := env.doReq(http.MethodPost, "/v1/jobs/"+legParentID+"/followup", keyLegacy.APIKey, map[string]any{
+		"prompt":      "remote explicit opt-out",
+		"no_callback": true,
+	}, map[string]string{"X-Forwarded-For": "100.64.10.22"}, "127.0.0.1:54021")
+	if rRemOptOut.Code != http.StatusAccepted {
+		t.Fatalf("remote followup with no_callback=true expected 202, got %d body=%s", rRemOptOut.Code, rRemOptOut.Body.String())
+	}
+	if m := decodeJSON(t, rRemOptOut); m["callback_configured"] != false || m["callback_inherited"] != false {
+		t.Fatalf("expected remote opt-out callback_configured=false, got %+v", m)
+	}
+
+	// 10. Non-policy key preserves 100% original behavior: submit & followup without callback succeed;
+	//     same request_id changing omitted no_callback -> no_callback=true triggers 409 conflict.
+	rLegNoCB := env.doReq(http.MethodPost, "/v1/jobs", keyLegacy.APIKey, map[string]any{
+		"mode":       "chat",
+		"prompt":     "legacy no cb",
+		"request_id": "leg-nocb-1",
+	}, nil, "127.0.0.1:54022")
+	if rLegNoCB.Code != http.StatusAccepted {
+		t.Fatalf("legacy key submit without cb expected 202, got %d body=%s", rLegNoCB.Code, rLegNoCB.Body.String())
+	}
+	rLegConflict := env.doReq(http.MethodPost, "/v1/jobs", keyLegacy.APIKey, map[string]any{
+		"mode":        "chat",
+		"prompt":      "legacy no cb",
+		"request_id":  "leg-nocb-1",
+		"no_callback": true,
+	}, nil, "127.0.0.1:54023")
+	if rLegConflict.Code != http.StatusConflict {
+		t.Fatalf("legacy submit omitted vs no_callback=true expected 409, got %d body=%s", rLegConflict.Code, rLegConflict.Body.String())
+	}
+
+	// 11. Loopback jobs:admin CAN followup another key's completed job and inherit its callback,
+	//     while remote jobs:admin gets 404 (fail-closed).
+	_ = env.srv.QueueStore().UpdateJobForTest(ctx, folInheritID, "done", strPtr("done"), nil, strPtr("neon"), strPtr("conv-guard-cb-1"), nil, nil, false)
+	rAdminRemote := env.doReq(http.MethodPost, "/v1/jobs/"+folInheritID+"/followup", keyAdmin.APIKey, map[string]any{
+		"prompt": "remote admin followup",
+	}, map[string]string{"X-Forwarded-For": "100.64.0.9"}, "127.0.0.1:54024")
+	if rAdminRemote.Code != http.StatusNotFound {
+		t.Fatalf("remote jobs:admin foreign followup expected 404, got %d body=%s", rAdminRemote.Code, rAdminRemote.Body.String())
+	}
+	rAdminLocal := env.doReq(http.MethodPost, "/v1/jobs/"+folInheritID+"/followup", keyAdmin.APIKey, map[string]any{
+		"prompt": "loopback admin followup",
+	}, nil, "127.0.0.1:54025")
+	if rAdminLocal.Code != http.StatusAccepted {
+		t.Fatalf("loopback jobs:admin followup expected 202, got %d body=%s", rAdminLocal.Code, rAdminLocal.Body.String())
+	}
+	adminMap := decodeJSON(t, rAdminLocal)
+	if adminMap["callback_configured"] != true || adminMap["callback_inherited"] != true {
+		t.Fatalf("expected loopback admin followup to inherit callback, got %+v", adminMap)
+	}
+}
+
+func TestFollowupThreeHopCallbackInheritanceAndCBStoreFailClosed(t *testing.T) {
+	t.Parallel()
+
+	// Part A: 3-hop chain A (explicit) -> B (inherit from A) -> C (inherit from B),
+	// verifying independent delivery of C and zero mutation of A or B.
+	dataDir := t.TempDir()
+	projDir := t.TempDir()
+	mockBin, logDir, _ := writeMockOrcaScript(t, t.TempDir())
+	ctx := context.Background()
+
+	opts := config.DefaultOptions()
+	opts.DataDir = dataDir
+	opts.ConfigPath = filepath.Join(dataDir, "settings.json")
+	opts.FlowHomeDir = filepath.Join(dataDir, "flow-home")
+	opts.FlowSocketPath = filepath.Join(opts.FlowHomeDir, "w.sock")
+	opts.OrcaBinPath = mockBin
+	opts.DisableFlowDiscovery = true
+	opts.CallbackPollInterval = 25 * time.Millisecond
+	opts.CallbackRetryBackoffs = []time.Duration{40 * time.Millisecond}
+	opts.Port = 0
+
+	srv, err := New(opts)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	env := &testEnv{srv: srv, dataDir: dataDir}
+	keyJobs := mintPolicyTestKey(t, srv, "chain-owner", []string{"jobs", "usage:read"}, []string{"127.0.0.1/32", "::1/128"}, true)
+	chatUUID := "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+
+	waitDelivered := func(jobID string) *callback.Record {
+		t.Helper()
+		dl := time.Now().Add(4 * time.Second)
+		for time.Now().Before(dl) {
+			rec, _ := srv.CallbackStore().Get(ctx, jobID)
+			if rec != nil && rec.Status == "delivered" && rec.TerminalDelivered {
+				return rec
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		rec, _ := srv.CallbackStore().Get(ctx, jobID)
+		t.Fatalf("timed out waiting for callback delivery on %s: %+v", jobID, rec)
+		return nil
+	}
+
+	// Hop 1 (A): explicit callback.
+	rA := env.doReq(http.MethodPost, "/v1/jobs", keyJobs.APIKey, map[string]any{
+		"mode":    "task",
+		"project": projDir,
+		"prompt":  "Hop A",
+		"callback": map[string]any{
+			"to":      "bot:ops",
+			"chat":    chatUUID,
+			"type":    "handoff",
+			"subject": "Three Hop Chain",
+		},
+	}, nil, "127.0.0.1:55001")
+	if rA.Code != http.StatusAccepted {
+		t.Fatalf("Hop A submit failed: %d body=%s", rA.Code, rA.Body.String())
+	}
+	idA := decodeJSON(t, rA)["job_id"].(string)
+	_ = srv.QueueStore().UpdateJobForTest(ctx, idA, "done", strPtr("Answer A"), nil, strPtr("carbon"), strPtr("conv-3hop"), nil, nil, false)
+	srv.CallbackDispatcher().TriggerScan()
+	snapA := waitDelivered(idA)
+
+	// Hop 2 (B): inherits from A.
+	rB := env.doReq(http.MethodPost, "/v1/jobs/"+idA+"/followup", keyJobs.APIKey, map[string]any{
+		"prompt": "Hop B",
+	}, nil, "127.0.0.1:55002")
+	if rB.Code != http.StatusAccepted {
+		t.Fatalf("Hop B followup failed: %d body=%s", rB.Code, rB.Body.String())
+	}
+	bMap := decodeJSON(t, rB)
+	if bMap["callback_configured"] != true || bMap["callback_inherited"] != true {
+		t.Fatalf("Hop B expected inherited callback: %+v", bMap)
+	}
+	idB := bMap["job_id"].(string)
+	_ = srv.QueueStore().UpdateJobForTest(ctx, idB, "done", strPtr("Answer B"), nil, strPtr("carbon"), strPtr("conv-3hop"), nil, nil, false)
+	srv.CallbackDispatcher().TriggerScan()
+	snapB := waitDelivered(idB)
+
+	// Hop 3 (C): inherits from B (which itself inherited from A!).
+	rC := env.doReq(http.MethodPost, "/v1/jobs/"+idB+"/followup", keyJobs.APIKey, map[string]any{
+		"prompt": "Hop C",
+	}, nil, "127.0.0.1:55003")
+	if rC.Code != http.StatusAccepted {
+		t.Fatalf("Hop C followup failed: %d body=%s", rC.Code, rC.Body.String())
+	}
+	cMap := decodeJSON(t, rC)
+	if cMap["callback_configured"] != true || cMap["callback_inherited"] != true || cMap["callback_status"] != "pending" {
+		t.Fatalf("Hop C expected inherited pending callback: %+v", cMap)
+	}
+	idC := cMap["job_id"].(string)
+	_ = srv.QueueStore().UpdateJobForTest(ctx, idC, "done", strPtr("Answer C"), nil, strPtr("carbon"), strPtr("conv-3hop"), nil, nil, false)
+	srv.CallbackDispatcher().TriggerScan()
+	snapC := waitDelivered(idC)
+
+	// Verify C used distinct retry_request_id & result_path, inherited exact target, and A & B are untouched.
+	if snapC.Spec.To != "bot:ops" || snapC.Spec.Chat != chatUUID || snapC.Spec.Subject != "Three Hop Chain" {
+		t.Fatalf("Hop C spec mismatch: %+v", snapC.Spec)
+	}
+	if snapC.RetryRequestID == "" || snapC.RetryRequestID == snapA.RetryRequestID || snapC.RetryRequestID == snapB.RetryRequestID {
+		t.Fatalf("expected distinct retry_request_ids across A/B/C: %q / %q / %q", snapA.RetryRequestID, snapB.RetryRequestID, snapC.RetryRequestID)
+	}
+	if snapC.ResultPath == "" || snapC.ResultPath == snapA.ResultPath || snapC.ResultPath == snapB.ResultPath {
+		t.Fatalf("expected distinct result_paths across A/B/C: %q / %q / %q", snapA.ResultPath, snapB.ResultPath, snapC.ResultPath)
+	}
+	call3Args, err := os.ReadFile(filepath.Join(logDir, "call-3.args"))
+	if err != nil {
+		t.Fatalf("read call-3.args: %v", err)
+	}
+	if extractFlagArg(string(call3Args), "--to") != "bot:ops" || extractFlagArg(string(call3Args), "--chat") != chatUUID {
+		t.Fatalf("call-3 missing inherited routing target: %s", string(call3Args))
+	}
+	afterA, _ := srv.CallbackStore().Get(ctx, idA)
+	afterB, _ := srv.CallbackStore().Get(ctx, idB)
+	if afterA == nil || afterA.UpdatedAt != snapA.UpdatedAt || afterA.RetryRequestID != snapA.RetryRequestID {
+		t.Fatalf("Hop A record mutated after Hop C: before=%+v after=%+v", snapA, afterA)
+	}
+	if afterB == nil || afterB.UpdatedAt != snapB.UpdatedAt || afterB.RetryRequestID != snapB.RetryRequestID {
+		t.Fatalf("Hop B record mutated after Hop C: before=%+v after=%+v", snapB, afterB)
+	}
+
+	// Part B: cbStore.Get read error MUST fail closed with 500 (never silently drop callback or enqueue child)!
+	envErr := newTestEnv(t, nil)
+	keyErr := mintTestKey(t, envErr.srv, "cb-err-key", []string{"jobs", "usage:read"}, []string{"127.0.0.1/32"})
+	rSeed := envErr.doReq(http.MethodPost, "/v1/jobs", keyErr.APIKey, map[string]any{
+		"mode":     "chat",
+		"prompt":   "parent before cbStore error",
+		"callback": map[string]any{"to": "bot:ops", "chat": "new"},
+	}, nil, "127.0.0.1:55010")
+	if rSeed.Code != http.StatusAccepted {
+		t.Fatalf("seed parent failed: %d body=%s", rSeed.Code, rSeed.Body.String())
+	}
+	seedID := decodeJSON(t, rSeed)["job_id"].(string)
+	_ = envErr.srv.QueueStore().UpdateJobForTest(ctx, seedID, "done", strPtr("done"), nil, strPtr("neon"), strPtr("conv-cberr"), nil, nil, false)
+
+	// Force cbStore read failure by closing its sidecar SQLite handle.
+	if err := envErr.srv.CallbackStore().Close(); err != nil {
+		t.Fatalf("close cbStore to simulate read error: %v", err)
+	}
+
+	for _, dry := range []bool{false, true} {
+		rFail := envErr.doReq(http.MethodPost, "/v1/jobs/"+seedID+"/followup", keyErr.APIKey, map[string]any{
+			"prompt":  "must fail closed on cbStore error",
+			"dry_run": dry,
+		}, nil, "127.0.0.1:55011")
+		if rFail.Code != http.StatusInternalServerError {
+			t.Fatalf("cbStore.Get error (dry_run=%v) must return 500, got %d body=%s", dry, rFail.Code, rFail.Body.String())
+		}
+		if errObj := decodeJSON(t, rFail)["error"].(map[string]any); errObj["code"] != "internal_error" {
+			t.Fatalf("expected internal_error on cbStore read error, got %+v", errObj)
+		}
+	}
+	if rows, _ := envErr.srv.QueueStore().ListOwnedJobs(ctx, "cb-err-key", "", 10); len(rows) != 1 {
+		t.Fatalf("cbStore.Get error must not enqueue any child job, got %d rows", len(rows))
+	}
+}
+
+func TestHotReloadRequireCallbackAndIdempotentReplayPrecedence(t *testing.T) {
+	t.Parallel()
+
+	env := newTestEnv(t, nil)
+	ctx := context.Background()
+
+	// 1. Start with require_callback=false on key "hot-policy".
+	keyHot := mintPolicyTestKey(t, env.srv, "hot-policy", []string{"jobs", "usage:read"}, []string{"127.0.0.1/32", "::1/128"}, false)
+
+	// Pre-policy submit without callback (with request_id) succeeds.
+	rPreSub := env.doReq(http.MethodPost, "/v1/jobs", keyHot.APIKey, map[string]any{
+		"mode":       "chat",
+		"prompt":     "legacy pre-policy submit",
+		"request_id": "pre-sub-1",
+	}, nil, "127.0.0.1:56001")
+	if rPreSub.Code != http.StatusAccepted {
+		t.Fatalf("pre-policy submit expected 202, got %d body=%s", rPreSub.Code, rPreSub.Body.String())
+	}
+	preSubID := decodeJSON(t, rPreSub)["job_id"].(string)
+	_ = env.srv.QueueStore().UpdateJobForTest(ctx, preSubID, "done", strPtr("pre-sub done"), nil, strPtr("neon"), strPtr("conv-hot-1"), nil, nil, false)
+
+	// Pre-policy followup without callback (with request_id) succeeds.
+	rPreFol := env.doReq(http.MethodPost, "/v1/jobs/"+preSubID+"/followup", keyHot.APIKey, map[string]any{
+		"prompt":     "legacy pre-policy followup",
+		"request_id": "pre-fol-1",
+	}, nil, "127.0.0.1:56002")
+	if rPreFol.Code != http.StatusAccepted {
+		t.Fatalf("pre-policy followup expected 202, got %d body=%s", rPreFol.Code, rPreFol.Body.String())
+	}
+	preFolID := decodeJSON(t, rPreFol)["job_id"].(string)
+	_ = env.srv.QueueStore().UpdateJobForTest(ctx, preFolID, "done", strPtr("pre-fol done"), nil, strPtr("neon"), strPtr("conv-hot-1"), nil, nil, false)
+
+	// 2. Hot-reload api-keys.json at runtime (WITHOUT restarting server) to enable require_callback=true!
+	regPath := env.srv.KeyStore().RegistryPath()
+	rawBytes, err := os.ReadFile(regPath)
+	if err != nil {
+		t.Fatalf("read api-keys.json: %v", err)
+	}
+	var regDoc map[string]any
+	if err := json.Unmarshal(rawBytes, &regDoc); err != nil {
+		t.Fatalf("unmarshal api-keys.json: %v", err)
+	}
+	for _, item := range regDoc["keys"].([]any) {
+		km := item.(map[string]any)
+		if km["key_id"] == "hot-policy" {
+			km["require_callback"] = true
+		}
+	}
+	updatedBytes, err := json.MarshalIndent(regDoc, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal updated api-keys.json: %v", err)
+	}
+	tmpPath := regPath + ".hotreload.tmp"
+	if err := os.WriteFile(tmpPath, append(updatedBytes, '\n'), 0o600); err != nil {
+		t.Fatalf("write tmp api-keys.json: %v", err)
+	}
+	if err := os.Rename(tmpPath, regPath); err != nil {
+		t.Fatalf("atomic rename api-keys.json: %v", err)
+	}
+
+	// 3. Hot-reload immediately rejects brand-new submit & followup without callback (real & dry_run)!
+	for _, dry := range []bool{false, true} {
+		rNewSub := env.doReq(http.MethodPost, "/v1/jobs", keyHot.APIKey, map[string]any{
+			"mode":    "chat",
+			"prompt":  "brand new submit after hot reload",
+			"dry_run": dry,
+		}, nil, "127.0.0.1:56003")
+		if rNewSub.Code != http.StatusBadRequest {
+			t.Fatalf("hot-reloaded new submit (dry_run=%v) expected 400, got %d body=%s", dry, rNewSub.Code, rNewSub.Body.String())
+		}
+		if errObj := decodeJSON(t, rNewSub)["error"].(map[string]any); errObj["code"] != "callback_required" {
+			t.Fatalf("expected callback_required, got %+v", errObj)
+		}
+
+		rNewFol := env.doReq(http.MethodPost, "/v1/jobs/"+preFolID+"/followup", keyHot.APIKey, map[string]any{
+			"prompt":  "brand new followup after hot reload",
+			"dry_run": dry,
+		}, nil, "127.0.0.1:56004")
+		if rNewFol.Code != http.StatusBadRequest {
+			t.Fatalf("hot-reloaded new followup (dry_run=%v) expected 400, got %d body=%s", dry, rNewFol.Code, rNewFol.Body.String())
+		}
+		if errObj := decodeJSON(t, rNewFol)["error"].(map[string]any); errObj["code"] != "callback_required" {
+			t.Fatalf("expected callback_required on followup, got %+v", errObj)
+		}
+	}
+
+	// 4. P2-1 Case 1: Replaying pre-policy submit & followup with original request_id SUCCEEDS (real & dry_run)!
+	rReplaySub := env.doReq(http.MethodPost, "/v1/jobs", keyHot.APIKey, map[string]any{
+		"mode":       "chat",
+		"prompt":     "legacy pre-policy submit",
+		"request_id": "pre-sub-1",
+	}, nil, "127.0.0.1:56005")
+	if rReplaySub.Code != http.StatusOK {
+		t.Fatalf("replay of done pre-policy submit expected 200, got %d body=%s", rReplaySub.Code, rReplaySub.Body.String())
+	}
+	if m := decodeJSON(t, rReplaySub); m["replayed"] != true || m["job_id"] != preSubID {
+		t.Fatalf("unexpected pre-policy submit replay: %+v", m)
+	}
+
+	rReplaySubDry := env.doReq(http.MethodPost, "/v1/jobs", keyHot.APIKey, map[string]any{
+		"mode":       "chat",
+		"prompt":     "legacy pre-policy submit",
+		"request_id": "pre-sub-1",
+		"dry_run":    true,
+	}, nil, "127.0.0.1:56006")
+	if rReplaySubDry.Code != http.StatusOK {
+		t.Fatalf("dry_run replay of pre-policy submit expected 200, got %d body=%s", rReplaySubDry.Code, rReplaySubDry.Body.String())
+	}
+	if m := decodeJSON(t, rReplaySubDry); m["would_replay"] != true || m["dedup_existing_job_id"] != preSubID {
+		t.Fatalf("unexpected pre-policy submit dry_run replay: %+v", m)
+	}
+
+	rReplayFol := env.doReq(http.MethodPost, "/v1/jobs/"+preSubID+"/followup", keyHot.APIKey, map[string]any{
+		"prompt":     "legacy pre-policy followup",
+		"request_id": "pre-fol-1",
+	}, nil, "127.0.0.1:56007")
+	if rReplayFol.Code != http.StatusOK {
+		t.Fatalf("replay of done pre-policy followup expected 200, got %d body=%s", rReplayFol.Code, rReplayFol.Body.String())
+	}
+	if m := decodeJSON(t, rReplayFol); m["replayed"] != true || m["job_id"] != preFolID {
+		t.Fatalf("unexpected pre-policy followup replay: %+v", m)
+	}
+
+	rReplayFolDry := env.doReq(http.MethodPost, "/v1/jobs/"+preSubID+"/followup", keyHot.APIKey, map[string]any{
+		"prompt":     "legacy pre-policy followup",
+		"request_id": "pre-fol-1",
+		"dry_run":    true,
+	}, nil, "127.0.0.1:56008")
+	if rReplayFolDry.Code != http.StatusOK {
+		t.Fatalf("dry_run replay of pre-policy followup expected 200, got %d body=%s", rReplayFolDry.Code, rReplayFolDry.Body.String())
+	}
+	if m := decodeJSON(t, rReplayFolDry); m["would_replay"] != true || m["dedup_existing_job_id"] != preFolID {
+		t.Fatalf("unexpected pre-policy followup dry_run replay: %+v", m)
+	}
+
+	// 5. P2-1 Case 2: Same request_id changing no_callback=true -> omitted OR no_callback=false under require_callback=true
+	//    MUST return 409 idempotency_key_conflict (NOT 400 callback_required) on BOTH submit & followup (real & dry_run)!
+	rNoCBSub := env.doReq(http.MethodPost, "/v1/jobs", keyHot.APIKey, map[string]any{
+		"mode":        "chat",
+		"prompt":      "guarded opt-out submit",
+		"request_id":  "hot-nocb-sub",
+		"no_callback": true,
+	}, nil, "127.0.0.1:56009")
+	if rNoCBSub.Code != http.StatusAccepted {
+		t.Fatalf("guarded opt-out submit expected 202, got %d body=%s", rNoCBSub.Code, rNoCBSub.Body.String())
+	}
+	noCBSubID := decodeJSON(t, rNoCBSub)["job_id"].(string)
+	_ = env.srv.QueueStore().UpdateJobForTest(ctx, noCBSubID, "done", strPtr("done"), nil, strPtr("neon"), strPtr("conv-hot-2"), nil, nil, false)
+
+	for _, dry := range []bool{false, true} {
+		for _, explicitFalse := range []bool{false, true} {
+			body := map[string]any{
+				"mode":       "chat",
+				"prompt":     "guarded opt-out submit",
+				"request_id": "hot-nocb-sub",
+				"dry_run":    dry,
+			}
+			if explicitFalse {
+				body["no_callback"] = false
+			}
+			rConf := env.doReq(http.MethodPost, "/v1/jobs", keyHot.APIKey, body, nil, "127.0.0.1:56010")
+			if rConf.Code != http.StatusConflict {
+				t.Fatalf("submit no_callback->omitted/false (dry=%v explicitFalse=%v) expected 409, got %d body=%s", dry, explicitFalse, rConf.Code, rConf.Body.String())
+			}
+			if errObj := decodeJSON(t, rConf)["error"].(map[string]any); errObj["code"] != "idempotency_key_conflict" {
+				t.Fatalf("expected idempotency_key_conflict, got %+v", errObj)
+			}
+		}
+	}
+
+	rNoCBFol := env.doReq(http.MethodPost, "/v1/jobs/"+noCBSubID+"/followup", keyHot.APIKey, map[string]any{
+		"prompt":      "guarded opt-out followup",
+		"request_id":  "hot-nocb-fol",
+		"no_callback": true,
+	}, nil, "127.0.0.1:56011")
+	if rNoCBFol.Code != http.StatusAccepted {
+		t.Fatalf("guarded opt-out followup expected 202, got %d body=%s", rNoCBFol.Code, rNoCBFol.Body.String())
+	}
+
+	for _, dry := range []bool{false, true} {
+		for _, explicitFalse := range []bool{false, true} {
+			body := map[string]any{
+				"prompt":     "guarded opt-out followup",
+				"request_id": "hot-nocb-fol",
+				"dry_run":    dry,
+			}
+			if explicitFalse {
+				body["no_callback"] = false
+			}
+			rConf := env.doReq(http.MethodPost, "/v1/jobs/"+noCBSubID+"/followup", keyHot.APIKey, body, nil, "127.0.0.1:56012")
+			if rConf.Code != http.StatusConflict {
+				t.Fatalf("followup no_callback->omitted/false (dry=%v explicitFalse=%v) expected 409, got %d body=%s", dry, explicitFalse, rConf.Code, rConf.Body.String())
+			}
+			if errObj := decodeJSON(t, rConf)["error"].(map[string]any); errObj["code"] != "idempotency_key_conflict" {
+				t.Fatalf("expected idempotency_key_conflict, got %+v", errObj)
+			}
+		}
+	}
+}

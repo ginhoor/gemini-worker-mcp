@@ -3518,6 +3518,7 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
       var maxConc = APIKeyStore.defaultMaxConcurrentJobs
       var dailyQuota = APIKeyStore.defaultDailyJobQuota
       var dailyMediaQuota = APIKeyStore.defaultDailyMediaQuota
+      var requireCallback = false
       var expiresAt: Double? = nil
       var i = 0
       while i < subArgs.count {
@@ -3551,6 +3552,8 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
             throw CLIUsageError("Invalid \(a) value")
           }
           dailyMediaQuota = v
+        case "--require-callback":
+          requireCallback = true
         case "--ttl", "--expires-in":
           let ttl = try APIKeyStore.parseKeyTTLSeconds(try nextSub(&i, a))
           expiresAt = Date().timeIntervalSince1970 + ttl
@@ -3569,6 +3572,7 @@ func runWorkerCLI(_ args: [String]) throws -> Int32 {
         maxConcurrentJobs: maxConc,
         dailyJobQuota: dailyQuota,
         dailyMediaQuota: dailyMediaQuota,
+        requireCallback: requireCallback ? true : nil,
         expiresAt: expiresAt
       )
       try printResult([

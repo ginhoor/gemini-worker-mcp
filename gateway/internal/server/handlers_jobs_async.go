@@ -14,19 +14,46 @@ import (
 )
 
 type dryRunInput struct {
-	Mode          string
-	Kind          string
-	InternalModel string
-	OpenAIModel   string
-	Thinking      string
-	Project       string
-	ParentJobID   string
-	Conversation  string
-	ScopedDedup   string
-	PayloadHash   string
-	HasCallback   bool
-	AllowAdmin    bool
-	ExposeLocal   bool
+	Mode              string
+	Kind              string
+	InternalModel     string
+	OpenAIModel       string
+	Thinking          string
+	Project           string
+	ParentJobID       string
+	Conversation      string
+	ScopedDedup       string
+	PayloadHash       string
+	HasCallback       bool
+	CallbackInherited bool
+	AllowAdmin        bool
+	ExposeLocal       bool
+}
+
+func parseOptionalNoCallback(body map[string]any) (bool, *apiError) {
+	rawNoCB, exists := body["no_callback"]
+	if !exists || rawNoCB == nil {
+		return false, nil
+	}
+	b, ok := rawNoCB.(bool)
+	if !ok {
+		return false, errBadRequest("invalid_parameter", "no_callback", "Parameter 'no_callback' must be a boolean.")
+	}
+	return b, nil
+}
+
+func enforceCallbackPolicy(key keystore.Record, cbSpec *callback.Spec, noCallback bool) *apiError {
+	if !key.RequireCallback || cbSpec != nil || noCallback {
+		return nil
+	}
+	return errBadRequest(
+		"callback_required",
+		"callback",
+		fmt.Sprintf(
+			"API key '%s' requires a callback on /v1/jobs and followup: provide callback (CLI: --callback-bot <name> with --callback-chat <uuid|new> or --callback-item <n>, or --callback-to <target>), or explicitly opt out with no_callback=true (CLI: --no-callback).",
+			key.KeyID,
+		),
+	)
 }
 
 func (s *Server) respondJobDryRun(
@@ -262,6 +289,7 @@ func (s *Server) respondJobDryRun(
 		"max_concurrent_jobs":   key.MaxConcurrentJobs,
 		"quota_exhausted":       quotaExhausted,
 		"callback_configured":   in.HasCallback,
+		"callback_inherited":    in.CallbackInherited,
 		"dedup_existing_job_id": dedupExistingID,
 		"would_replay":          wouldReplay,
 	}
@@ -291,6 +319,11 @@ func (s *Server) handleFollowupJob(w http.ResponseWriter, r *http.Request, paren
 	}
 
 	hasCallback := body["callback"] != nil
+	noCallback, apiErr := parseOptionalNoCallback(body)
+	if apiErr != nil {
+		s.writeAPIError(w, apiErr)
+		return
+	}
 	if hasCallback {
 		if apiErr := s.requireDirectLoopbackAndJobsScope(r, key, clientIP, "job callback"); apiErr != nil {
 			s.writeAPIError(w, apiErr)
@@ -300,6 +333,10 @@ func (s *Server) handleFollowupJob(w http.ResponseWriter, r *http.Request, paren
 	if !key.HasScope("chat") && !key.HasLocalJobsScope() {
 		s.audit.Log("scope_denied ip=%s key=%s path=%s need=chat|jobs", clientIP, key.KeyID, r.URL.Path)
 		s.writeAPIError(w, errForbidden("insufficient_scope", fmt.Sprintf("API key '%s' lacks required scope 'chat' or 'jobs' for followup.", key.KeyID)))
+		return
+	}
+	if hasCallback && noCallback {
+		s.writeAPIError(w, errBadRequest("invalid_parameter", "no_callback", "Parameters 'callback' and 'no_callback: true' are mutually exclusive."))
 		return
 	}
 
@@ -406,6 +443,47 @@ func (s *Server) handleFollowupJob(w http.ResponseWriter, r *http.Request, paren
 		}
 	}
 
+	// Resolve parent callback inheritance when neither explicit callback nor no_callback=true was passed.
+	cbInherited := false
+	if cbSpec == nil && !noCallback && s.cbStore != nil {
+		parentCB, cbErr := s.cbStore.Get(r.Context(), parentJobID)
+		if cbErr != nil {
+			s.writeAPIError(w, errInternal("Failed to query parent job callback configuration."))
+			return
+		}
+		if parentCB != nil {
+			// Enforce strict tenant isolation: non-admin keys may only inherit callbacks owned by the same key;
+			// loopback jobs:admin may inherit only when the callback record belongs to the parent job's owner.
+			ownerAllowed := false
+			if isAdmin {
+				ownerAllowed = parentCB.OwnerKeyID == parent.OwnerKeyID
+			} else {
+				ownerAllowed = parent.OwnerKeyID == key.KeyID && parentCB.OwnerKeyID == key.KeyID
+			}
+			if ownerAllowed {
+				// Inheriting a callback registers a local Orca callback and therefore requires direct loopback + jobs scope.
+				if apiErr := s.requireDirectLoopbackAndJobsScope(r, key, clientIP, "inherited job callback"); apiErr != nil {
+					s.writeAPIError(w, apiErr)
+					return
+				}
+				inherited := callback.Spec{
+					To:      parentCB.Spec.To,
+					Chat:    parentCB.Spec.Chat,
+					Item:    parentCB.Spec.Item,
+					Type:    parentCB.Spec.Type,
+					Subject: parentCB.Spec.Subject,
+					From:    callback.FixedFromHandle,
+				}
+				if _, valErr := callback.ValidateAndNormalizeSpec(&inherited); valErr != nil {
+					s.writeAPIError(w, errInternal("Parent job has an invalid callback configuration."))
+					return
+				}
+				cbSpec = &inherited
+				cbInherited = true
+			}
+		}
+	}
+
 	canonicalObj := map[string]any{
 		"endpoint":        "jobs.followup",
 		"parent_job_id":   parentJobID,
@@ -414,6 +492,12 @@ func (s *Server) handleFollowupJob(w http.ResponseWriter, r *http.Request, paren
 	}
 	if cbSpec != nil {
 		canonicalObj["callback"] = cbSpec
+		if cbInherited {
+			canonicalObj["callback_inherited"] = true
+		}
+	}
+	if noCallback {
+		canonicalObj["no_callback"] = true
 	}
 	payloadHash, err := canonicalSHA256(canonicalObj)
 	if err != nil {
@@ -423,31 +507,58 @@ func (s *Server) handleFollowupJob(w http.ResponseWriter, r *http.Request, paren
 	dedup := scopedDedupKey(key.KeyID, "jobs.followup:"+parentJobID, idemKey)
 	exposeLocal := s.isDirectLoopback(r, clientIP) && key.HasLocalJobsScope()
 
-	if dryRun {
-		if parent.State != "done" || parent.Conversation == nil || strings.TrimSpace(*parent.Conversation) == "" || strings.HasPrefix(*parent.Conversation, "google-flow:") {
-			s.writeAPIError(w, errConflict("parent_job_not_ready", "parent_job_id", "Parent job must be in 'done' state with an active Gemini conversation."))
+	// Perform read-only idempotency lookup BEFORE enforcing callback policy so that:
+	// 1. Payload-mismatched retries on an existing request_id return 409 idempotency_key_conflict (not 400);
+	// 2. Exact zero-side-effect replays of pre-policy followups continue to succeed after require_callback is enabled.
+	var idempotentHit *queue.JobRow
+	if dedup != "" {
+		existing, lookupErr := s.queueStore.LookupIdempotent(r.Context(), dedup, key.KeyID, payloadHash)
+		if lookupErr != nil {
+			s.writeAPIError(w, s.mapEnqueueError(lookupErr, key, parentJobID, queue.ComputeUTCDayBounds(s.now())))
 			return
 		}
-		if _, branched, bErr := s.queueStore.HasChildJob(r.Context(), parentJobID); bErr != nil {
-			s.writeAPIError(w, errInternal("Failed to check follow-up branch state."))
+		idempotentHit = existing
+	}
+	if idempotentHit == nil {
+		if apiErr := enforceCallbackPolicy(key, cbSpec, noCallback); apiErr != nil {
+			s.writeAPIError(w, apiErr)
 			return
-		} else if branched {
-			s.writeAPIError(w, errConflict("conversation_already_branched", "parent_job_id", fmt.Sprintf("Parent job '%s' already has a follow-up turn; continue from the latest job ID.", parentJobID)))
-			return
+		}
+	}
+
+	if dryRun {
+		dryReplayMatch := idempotentHit != nil
+		if !dryReplayMatch {
+			if parent.State != "done" || parent.Conversation == nil || strings.TrimSpace(*parent.Conversation) == "" || strings.HasPrefix(*parent.Conversation, "google-flow:") {
+				s.writeAPIError(w, errConflict("parent_job_not_ready", "parent_job_id", "Parent job must be in 'done' state with an active Gemini conversation."))
+				return
+			}
+			if _, branched, bErr := s.queueStore.HasChildJob(r.Context(), parentJobID); bErr != nil {
+				s.writeAPIError(w, errInternal("Failed to check follow-up branch state."))
+				return
+			} else if branched {
+				s.writeAPIError(w, errConflict("conversation_already_branched", "parent_job_id", fmt.Sprintf("Parent job '%s' already has a follow-up turn; continue from the latest job ID.", parentJobID)))
+				return
+			}
+		}
+		dryConv := ""
+		if parent.Conversation != nil {
+			dryConv = strings.TrimSpace(*parent.Conversation)
 		}
 		s.respondJobDryRun(w, r, key, clientIP, dryRunInput{
-			Mode:          parentMode,
-			Kind:          "ask",
-			InternalModel: parentModel,
-			OpenAIModel:   parentReqModel,
-			Project:       parentProject,
-			ParentJobID:   parentJobID,
-			Conversation:  strings.TrimSpace(*parent.Conversation),
-			ScopedDedup:   dedup,
-			PayloadHash:   payloadHash,
-			HasCallback:   cbSpec != nil,
-			AllowAdmin:    isAdmin,
-			ExposeLocal:   exposeLocal,
+			Mode:              parentMode,
+			Kind:              "ask",
+			InternalModel:     parentModel,
+			OpenAIModel:       parentReqModel,
+			Project:           parentProject,
+			ParentJobID:       parentJobID,
+			Conversation:      dryConv,
+			ScopedDedup:       dedup,
+			PayloadHash:       payloadHash,
+			HasCallback:       cbSpec != nil,
+			CallbackInherited: cbInherited,
+			AllowAdmin:        isAdmin,
+			ExposeLocal:       exposeLocal,
 		})
 		return
 	}
@@ -461,10 +572,19 @@ func (s *Server) handleFollowupJob(w http.ResponseWriter, r *http.Request, paren
 	}
 
 	// Only permit task parent follow-ups here because direct-loopback + jobs scope was enforced above when parentMode == "task".
-	enqueued, apiErr := s.enqueueFollowupJob(r.Context(), key, dedup, payloadHash, parentJobID, reqPayload, isAdmin, parentMode == "task")
-	if apiErr != nil {
-		s.writeAPIError(w, apiErr)
-		return
+	var enqueued queue.EnqueueResult
+	if idempotentHit != nil {
+		enqueued = queue.EnqueueResult{
+			Row:      *idempotentHit,
+			Replayed: true,
+			UTCDay:   queue.ComputeUTCDayBounds(s.now()),
+		}
+	} else {
+		enqueued, apiErr = s.enqueueFollowupJob(r.Context(), key, dedup, payloadHash, parentJobID, reqPayload, isAdmin, parentMode == "task")
+		if apiErr != nil {
+			s.writeAPIError(w, apiErr)
+			return
+		}
 	}
 
 	if cbSpec != nil && !enqueued.Replayed && s.cbStore != nil {
@@ -485,8 +605,10 @@ func (s *Server) handleFollowupJob(w http.ResponseWriter, r *http.Request, paren
 		return
 	}
 	jobObj["replayed"] = enqueued.Replayed
+	jobObj["callback_configured"] = cbSpec != nil
+	jobObj["callback_inherited"] = cbInherited
 
-	s.audit.Log("job_followup_created ip=%s key=%s parent=%s job=%s mode=%s replayed=%v", clientIP, key.KeyID, parentJobID, enqueued.Row.ID, parentMode, enqueued.Replayed)
+	s.audit.Log("job_followup_created ip=%s key=%s parent=%s job=%s mode=%s cb=%v cb_inherited=%v replayed=%v", clientIP, key.KeyID, parentJobID, enqueued.Row.ID, parentMode, cbSpec != nil, cbInherited, enqueued.Replayed)
 	w.Header().Set("X-Gemini-Job-Id", enqueued.Row.ID)
 	if enqueued.Replayed {
 		w.Header().Set("X-Idempotent-Replayed", "true")

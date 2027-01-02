@@ -36,6 +36,7 @@ struct APIKeyRecord: Codable, Equatable {
   var max_concurrent_jobs: Int
   var daily_job_quota: Int
   var daily_media_quota: Int
+  var require_callback: Bool? = nil
   var enabled: Bool
   var created_at: Double
   var expires_at: Double?
@@ -75,6 +76,7 @@ struct APIKeyRecord: Codable, Equatable {
       "max_concurrent_jobs": max_concurrent_jobs,
       "daily_job_quota": daily_job_quota,
       "daily_media_quota": daily_media_quota,
+      "require_callback": require_callback ?? false,
       "enabled": enabled,
       "created_at": Int64(created_at),
       "expires_at": expires_at.map { Int64($0) } ?? NSNull(),
@@ -293,6 +295,7 @@ enum APIKeyStore {
     maxConcurrentJobs: Int = defaultMaxConcurrentJobs,
     dailyJobQuota: Int = defaultDailyJobQuota,
     dailyMediaQuota: Int = defaultDailyMediaQuota,
+    requireCallback: Bool? = nil,
     expiresAt: Double? = nil,
     nowTS: Double = Date().timeIntervalSince1970
   ) throws -> MintedAPIKey {
@@ -352,6 +355,7 @@ enum APIKeyStore {
         max_concurrent_jobs: maxConcurrentJobs,
         daily_job_quota: dailyJobQuota,
         daily_media_quota: dailyMediaQuota,
+        require_callback: requireCallback,
         enabled: true,
         created_at: nowTS,
         expires_at: expiresAt,

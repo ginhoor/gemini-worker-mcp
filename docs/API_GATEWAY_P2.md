@@ -35,7 +35,7 @@
     - `jobs:read` / `read`: job list/get/long-poll & own media download (`read` also grants `usage:read`)
     - `usage:read`: `GET /v1/usage`
     - A `chat`-only key calling `/v1/images/generations` or `/v1/videos/generations` is unconditionally denied with **`403 insufficient_scope`**.
-  - Enforces per-key `allowed_cidrs`, `rpm_limit`, `max_concurrent_jobs`, `daily_job_quota`, and atomic UTC `daily_media_quota` (`429 key_quota_exceeded` + `Retry-After`).
+  - Enforces per-key `allowed_cidrs`, `rpm_limit`, `max_concurrent_jobs`, `daily_job_quota`, atomic UTC `daily_media_quota` (`429 key_quota_exceeded` + `Retry-After`), and optional per-key `require_callback` (`true` rejects `/v1/jobs` and `/v1/jobs/{id}/followup` with `400 callback_required` unless an explicit/inherited `callback` or explicit `no_callback: true` is present; see [`deploy/api-keys.example.json`](../deploy/api-keys.example.json)).
 - **Zero-Existence-Side-Channel Tenant Isolation (`404`)**:
   - Every job query, list, long-poll, cancel, `X-Gemini-Parent-Job-Id` follow-up, and media download filters strictly on `owner_key_id`.
   - Cross-key access and local CLI/MCP jobs (`owner_key_id = 'local'`) always return **`404 job_not_found`** identically to nonexistent job IDs.
@@ -59,10 +59,10 @@
 - `GET /v1/models` — Lists `gemini-thinking`, `gemini-pro`, `gemini-fast`, `gemini-auto`, `gemini-image`, `gemini-video`, plus configured custom models.
 - `GET /v1/usage` — Per-key quota usage (`jobs_used_today`, `media_jobs_used_today`, etc.) + sanitized `usage.json` windows (`raw_texts` stripped).
 - `POST /v1/chat/completions` — Mode A stateless multi-turn transcript, Mode B `X-Gemini-Parent-Job-Id` continuation, optional inline Base64 vision inputs, and SSE (`stream: true`) with `12s` `: keepalive` heartbeats and disconnect cancellation.
-- `POST /v1/jobs` — Async job submission (`kind`: `ask`, `generate_image`, `generate_video`, or loopback `jobs`-scoped `mode`: `task` | `chat` with `project`, `thinking`, `request_id`, `timeout`, `dry_run`, and optional Orca `callback`) returning `202 Accepted` (or `200 OK` for `dry_run: true` / completed replay with `replayed: true`).
+- `POST /v1/jobs` — Async job submission (`kind`: `ask`, `generate_image`, `generate_video`, or loopback `jobs`-scoped `mode`: `task` | `chat` with `project`, `thinking`, `request_id`, `timeout`, `dry_run`, optional Orca `callback`, and optional `no_callback: true`) returning `202 Accepted` (or `200 OK` for `dry_run: true` / completed replay with `replayed: true`), including `callback_configured` and `callback_inherited`.
 - `GET /v1/jobs` — Tenant-isolated job listing (`?limit=1..100&state=...`; loopback `jobs:admin` supports `?all=true`).
 - `GET /v1/jobs/{job_id}` — Status/result with bounded long-polling (`?wait=0..45` or `?wait_seconds=0..45`), live runtime telemetry (`blocked_reason`, `awaiting_approval`, `awaiting_question`, `question_sha256`), `result_path` (loopback `jobs` scope only), `callback_status`, and sanitized relative `media` URLs.
-- `POST /v1/jobs/{job_id}/followup` — Same-conversation follow-up on a completed job (`prompt`, `request_id`, `timeout`, `dry_run`, optional `callback`; task follow-ups require direct loopback + `jobs` scope).
+- `POST /v1/jobs/{job_id}/followup` — Same-conversation follow-up on a completed job (`prompt`, `request_id`, `timeout`, `dry_run`, optional `callback`, optional `no_callback: true`; task follow-ups require direct loopback + `jobs` scope). When `callback` is omitted and `no_callback` is not `true`, automatically inherits the parent job's callback routing target into a brand-new independent `pending` callback record for the child job (`callback_configured: true`, `callback_inherited: true`, subject to tenant isolation and loopback + `jobs` scope). Passing both `callback` and `no_callback: true` returns `400 Bad Request`.
 - `DELETE /v1/jobs/{job_id}` & `POST /v1/jobs/{job_id}/cancel` — Tenant-isolated cancellation (`POST` accepts optional `{"force": true}` for direct loopback `jobs`-scoped keys).
 - `POST /v1/jobs/{job_id}/answer` — Direct loopback + `jobs`-scoped remote answer for an interactive Gemini question card (`choice` | `text` | `dismiss`, optional `expected_question_sha256`).
 - `POST /v1/jobs/{job_id}/recover` — Direct loopback + `jobs`-scoped read-only recovery for `unconfirmed` or `done` conversations (never resends prompts).
@@ -74,19 +74,23 @@
 - **Least-Privilege Local Key & Zero-MCP Client**:
   ```sh
   # Mint a loopback-only least-privilege key for local Orca / agent scripts
+  # Pass --require-callback to enforce explicit/inherited callback or --no-callback on /v1/jobs & followup
   ./gemini-worker-gateway key create \
     --key-id local-orca \
     --label "Local Orca Orchestrator" \
     --scopes "jobs,usage:read" \
     --cidr "127.0.0.1/32,::1/128" \
-    --daily-media-quota 0
+    --daily-media-quota 0 \
+    --require-callback
   # Save printed api_key to ~/.config/gemini-worker/local-gateway.key (chmod 600)
 
   # Zero-MCP CLI usage (outputs compact JSON; never puts API key in argv)
-  ./gemini-worker-gateway job submit --mode task --project /abs/path/to/repo --prompt "Audit module" --dry-run
+  ./gemini-worker-gateway job submit --mode task --project /abs/path/to/repo --prompt "Audit module" --dry-run --no-callback
   ./gemini-worker-gateway job submit --mode task --project /abs/path/to/repo --prompt "Audit module" \
     --request-id audit-001 --callback-bot ops --callback-item 42
   ./gemini-worker-gateway job status <job_id> --wait 30
+  # Followup automatically inherits the parent's callback (override with --callback-*, or opt out with --no-callback)
+  ./gemini-worker-gateway job followup <job_id> --prompt "Apply fix"
   ./gemini-worker-gateway job followup <job_id> --prompt "Apply fix" --callback-bot ops --callback-chat new
   ./gemini-worker-gateway job answer <job_id> --choice 1 --expected-question-sha256 <hash>
   ./gemini-worker-gateway job recover <job_id>
