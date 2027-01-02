@@ -269,12 +269,51 @@ func TestRequireCallbackPersistenceLegacyAndCorrupt(t *testing.T) {
 		t.Fatalf("expected guarded key RequireCallback=true on reload, got rec=%+v err=%v", recGuard, err)
 	}
 
-	// 3. Invalid non-boolean require_callback fails closed with ErrRegistryCorrupt.
-	badDir := t.TempDir()
-	badStore := NewStore(badDir)
+	// 3. Explicit null require_callback is accepted and defaults to false.
+	nullDir := t.TempDir()
+	nullStore := NewStore(nullDir)
 	salt := "0123456789abcdef0123456789abcdef"
-	digest := ComputeSecretDigest(salt, "TestSecretValue_0123456789abcdef")
-	badJSON := fmt.Sprintf(`{
+	secret := "TestSecretValue_0123456789abcdef"
+	digest := ComputeSecretDigest(salt, secret)
+	nullJSON := fmt.Sprintf(`{
+  "version": 1,
+  "keys": [
+    {
+      "key_id": "null-policy",
+      "label": "Null Policy",
+      "salt": %q,
+      "secret_sha256": %q,
+      "scopes": ["jobs"],
+      "allowed_cidrs": ["127.0.0.1/32"],
+      "require_callback": null,
+      "enabled": true,
+      "created_at": 1767000000
+    }
+  ]
+}`, salt, digest)
+	if err := os.WriteFile(nullStore.RegistryPath(), []byte(nullJSON), 0o600); err != nil {
+		t.Fatalf("write null-policy registry: %v", err)
+	}
+	nullReg, err := nullStore.LoadCached()
+	if err != nil {
+		t.Fatalf("expected null require_callback to load cleanly, got %v", err)
+	}
+	nullRec, err := Authenticate("gw_sk_null-policy_"+secret, nullReg, "127.0.0.1", time.Now())
+	if err != nil || nullRec.RequireCallback {
+		t.Fatalf("expected null require_callback to default to false, got rec=%+v err=%v", nullRec, err)
+	}
+
+	// 4. Invalid non-boolean require_callback ("yes" or integer 1) fails closed with ErrRegistryCorrupt.
+	for _, tc := range []struct {
+		name  string
+		value string
+	}{
+		{"string_yes", `"yes"`},
+		{"int_one", `1`},
+	} {
+		badDir := t.TempDir()
+		badStore := NewStore(badDir)
+		badJSON := fmt.Sprintf(`{
   "version": 1,
   "keys": [
     {
@@ -284,16 +323,17 @@ func TestRequireCallbackPersistenceLegacyAndCorrupt(t *testing.T) {
       "secret_sha256": %q,
       "scopes": ["jobs"],
       "allowed_cidrs": ["127.0.0.1/32"],
-      "require_callback": "yes",
+      "require_callback": %s,
       "enabled": true,
       "created_at": 1767000000
     }
   ]
-}`, salt, digest)
-	if err := os.WriteFile(badStore.RegistryPath(), []byte(badJSON), 0o600); err != nil {
-		t.Fatalf("write bad registry: %v", err)
-	}
-	if _, err := badStore.LoadCached(); !errors.Is(err, ErrRegistryCorrupt) {
-		t.Fatalf("expected ErrRegistryCorrupt for non-boolean require_callback, got %v", err)
+}`, salt, digest, tc.value)
+		if err := os.WriteFile(badStore.RegistryPath(), []byte(badJSON), 0o600); err != nil {
+			t.Fatalf("%s: write bad registry: %v", tc.name, err)
+		}
+		if _, err := badStore.LoadCached(); !errors.Is(err, ErrRegistryCorrupt) {
+			t.Fatalf("%s: expected ErrRegistryCorrupt for require_callback=%s, got %v", tc.name, tc.value, err)
+		}
 	}
 }

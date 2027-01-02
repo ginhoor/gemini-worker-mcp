@@ -484,11 +484,6 @@ func (s *Server) handleFollowupJob(w http.ResponseWriter, r *http.Request, paren
 		}
 	}
 
-	if apiErr := enforceCallbackPolicy(key, cbSpec, noCallback); apiErr != nil {
-		s.writeAPIError(w, apiErr)
-		return
-	}
-
 	canonicalObj := map[string]any{
 		"endpoint":        "jobs.followup",
 		"parent_job_id":   parentJobID,
@@ -512,16 +507,27 @@ func (s *Server) handleFollowupJob(w http.ResponseWriter, r *http.Request, paren
 	dedup := scopedDedupKey(key.KeyID, "jobs.followup:"+parentJobID, idemKey)
 	exposeLocal := s.isDirectLoopback(r, clientIP) && key.HasLocalJobsScope()
 
-	if dryRun {
-		dryReplayMatch := false
-		if dedup != "" {
-			existing, lookupErr := s.queueStore.LookupIdempotent(r.Context(), dedup, key.KeyID, payloadHash)
-			if lookupErr != nil {
-				s.writeAPIError(w, s.mapEnqueueError(lookupErr, key, parentJobID, queue.ComputeUTCDayBounds(s.now())))
-				return
-			}
-			dryReplayMatch = existing != nil
+	// Perform read-only idempotency lookup BEFORE enforcing callback policy so that:
+	// 1. Payload-mismatched retries on an existing request_id return 409 idempotency_key_conflict (not 400);
+	// 2. Exact zero-side-effect replays of pre-policy followups continue to succeed after require_callback is enabled.
+	var idempotentHit *queue.JobRow
+	if dedup != "" {
+		existing, lookupErr := s.queueStore.LookupIdempotent(r.Context(), dedup, key.KeyID, payloadHash)
+		if lookupErr != nil {
+			s.writeAPIError(w, s.mapEnqueueError(lookupErr, key, parentJobID, queue.ComputeUTCDayBounds(s.now())))
+			return
 		}
+		idempotentHit = existing
+	}
+	if idempotentHit == nil {
+		if apiErr := enforceCallbackPolicy(key, cbSpec, noCallback); apiErr != nil {
+			s.writeAPIError(w, apiErr)
+			return
+		}
+	}
+
+	if dryRun {
+		dryReplayMatch := idempotentHit != nil
 		if !dryReplayMatch {
 			if parent.State != "done" || parent.Conversation == nil || strings.TrimSpace(*parent.Conversation) == "" || strings.HasPrefix(*parent.Conversation, "google-flow:") {
 				s.writeAPIError(w, errConflict("parent_job_not_ready", "parent_job_id", "Parent job must be in 'done' state with an active Gemini conversation."))
@@ -566,10 +572,19 @@ func (s *Server) handleFollowupJob(w http.ResponseWriter, r *http.Request, paren
 	}
 
 	// Only permit task parent follow-ups here because direct-loopback + jobs scope was enforced above when parentMode == "task".
-	enqueued, apiErr := s.enqueueFollowupJob(r.Context(), key, dedup, payloadHash, parentJobID, reqPayload, isAdmin, parentMode == "task")
-	if apiErr != nil {
-		s.writeAPIError(w, apiErr)
-		return
+	var enqueued queue.EnqueueResult
+	if idempotentHit != nil {
+		enqueued = queue.EnqueueResult{
+			Row:      *idempotentHit,
+			Replayed: true,
+			UTCDay:   queue.ComputeUTCDayBounds(s.now()),
+		}
+	} else {
+		enqueued, apiErr = s.enqueueFollowupJob(r.Context(), key, dedup, payloadHash, parentJobID, reqPayload, isAdmin, parentMode == "task")
+		if apiErr != nil {
+			s.writeAPIError(w, apiErr)
+			return
+		}
 	}
 
 	if cbSpec != nil && !enqueued.Replayed && s.cbStore != nil {

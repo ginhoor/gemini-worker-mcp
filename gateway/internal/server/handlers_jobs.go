@@ -598,11 +598,6 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request, key key
 		return
 	}
 
-	if apiErr := enforceCallbackPolicy(key, cbSpec, noCallback); apiErr != nil {
-		s.writeAPIError(w, apiErr)
-		return
-	}
-
 	var (
 		reqPayload    map[string]any
 		canonicalObj  map[string]any
@@ -857,16 +852,27 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request, key key
 	dedup := scopedDedupKey(key.KeyID, "jobs.create", idemKey)
 	exposeLocal := s.isDirectLoopback(r, clientIP) && key.HasLocalJobsScope()
 
-	if dryRun {
-		dryReplayMatch := false
-		if dedup != "" {
-			existing, lookupErr := s.queueStore.LookupIdempotent(r.Context(), dedup, key.KeyID, payloadHash)
-			if lookupErr != nil {
-				s.writeAPIError(w, s.mapEnqueueError(lookupErr, key, parentJobID, queue.ComputeUTCDayBounds(s.now())))
-				return
-			}
-			dryReplayMatch = existing != nil
+	// Perform read-only idempotency lookup BEFORE enforcing callback policy so that:
+	// 1. Payload-mismatched retries on an existing request_id return 409 idempotency_key_conflict (not 400);
+	// 2. Exact zero-side-effect replays of pre-policy jobs continue to succeed after require_callback is enabled.
+	var idempotentHit *queue.JobRow
+	if dedup != "" {
+		existing, lookupErr := s.queueStore.LookupIdempotent(r.Context(), dedup, key.KeyID, payloadHash)
+		if lookupErr != nil {
+			s.writeAPIError(w, s.mapEnqueueError(lookupErr, key, parentJobID, queue.ComputeUTCDayBounds(s.now())))
+			return
 		}
+		idempotentHit = existing
+	}
+	if idempotentHit == nil {
+		if apiErr := enforceCallbackPolicy(key, cbSpec, noCallback); apiErr != nil {
+			s.writeAPIError(w, apiErr)
+			return
+		}
+	}
+
+	if dryRun {
+		dryReplayMatch := idempotentHit != nil
 		dryConv := ""
 		if parentJobID != "" {
 			parent, pErr := s.queueStore.GetOwnedJob(r.Context(), parentJobID, key.KeyID)
@@ -920,7 +926,13 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request, key key
 	}
 
 	var enqueued queue.EnqueueResult
-	if isMedia && useFlow {
+	if idempotentHit != nil {
+		enqueued = queue.EnqueueResult{
+			Row:      *idempotentHit,
+			Replayed: true,
+			UTCDay:   queue.ComputeUTCDayBounds(s.now()),
+		}
+	} else if isMedia && useFlow {
 		flowSpec.ScopedDedup = dedup
 		flowSpec.PayloadHash = payloadHash
 		flowSpec.BaseQueueReq = reqPayload

@@ -1528,4 +1528,103 @@ final class APIGatewayTests: XCTestCase {
       port: port, method: "GET", path: "/v1/models", apiKey: minted.apiKey)
     XCTAssertEqual(okAfterRepair.status, 200)
   }
+
+  func testAPIKeyRequireCallbackRoundTripPreservedAcrossCreateAndRevoke() throws {
+    let fx = try makeFixture()
+    let regURL = APIKeyStore.registryURL(in: fx.dataDir)
+
+    // Seed a Go-compatible api-keys.json containing a key with "require_callback": true
+    // and a legacy key omitting "require_callback".
+    let saltA = "0123456789abcdef0123456789abcdef"
+    let digestA = APIKeyStore.computeSecretDigest(salt: saltA, secret: "SecretValueAlpha0123456789")
+    let saltB = "fedcba9876543210fedcba9876543210"
+    let digestB = APIKeyStore.computeSecretDigest(salt: saltB, secret: "SecretValueBeta01234567890")
+    let seededJSON = """
+    {
+      "version": 1,
+      "keys": [
+        {
+          "key_id": "guarded-key",
+          "label": "Guarded Local Jobs",
+          "salt": "\(saltA)",
+          "secret_sha256": "\(digestA)",
+          "scopes": ["jobs", "usage:read"],
+          "allowed_cidrs": ["127.0.0.1/32", "::1/128"],
+          "rpm_limit": 20,
+          "max_concurrent_jobs": 15,
+          "daily_job_quota": 200,
+          "daily_media_quota": 0,
+          "require_callback": true,
+          "enabled": true,
+          "created_at": 1767225600,
+          "expires_at": null,
+          "revoked_at": null
+        },
+        {
+          "key_id": "legacy-key",
+          "label": "Legacy Key Without Field",
+          "salt": "\(saltB)",
+          "secret_sha256": "\(digestB)",
+          "scopes": ["chat"],
+          "allowed_cidrs": ["127.0.0.1/32"],
+          "rpm_limit": 20,
+          "max_concurrent_jobs": 3,
+          "daily_job_quota": 200,
+          "daily_media_quota": 30,
+          "enabled": true,
+          "created_at": 1767225600,
+          "expires_at": null,
+          "revoked_at": null
+        }
+      ]
+    }
+    """
+    try Data(seededJSON.utf8).write(to: regURL, options: .atomic)
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: regURL.path)
+
+    // 1. Verify initial decode + publicSummary.
+    let initial = try APIKeyStore.loadRegistry(in: fx.dataDir)
+    let guardedInit = try XCTUnwrap(initial.keys.first { $0.key_id == "guarded-key" })
+    let legacyInit = try XCTUnwrap(initial.keys.first { $0.key_id == "legacy-key" })
+    XCTAssertEqual(guardedInit.require_callback, true)
+    XCTAssertEqual(guardedInit.publicSummary["require_callback"] as? Bool, true)
+    XCTAssertNil(legacyInit.require_callback)
+    XCTAssertEqual(legacyInit.publicSummary["require_callback"] as? Bool, false)
+
+    // 2. Swift createKey (both default and requireCallback: true) and revokeKey write back api-keys.json.
+    let createdDefault = try APIKeyStore.createKey(in: fx.dataDir, keyID: "swift-default")
+    XCTAssertNil(createdDefault.record.require_callback)
+    XCTAssertEqual(createdDefault.record.publicSummary["require_callback"] as? Bool, false)
+
+    let createdGuarded = try APIKeyStore.createKey(
+      in: fx.dataDir,
+      keyID: "swift-guarded",
+      scopes: ["jobs"],
+      requireCallback: true
+    )
+    XCTAssertEqual(createdGuarded.record.require_callback, true)
+    XCTAssertEqual(createdGuarded.record.publicSummary["require_callback"] as? Bool, true)
+
+    let revoked = try APIKeyStore.revokeKey(keyID: "legacy-key", in: fx.dataDir)
+    XCTAssertNil(revoked.require_callback)
+
+    // 3. Re-load from disk and inspect raw JSON: guarded-key and swift-guarded MUST retain "require_callback": true!
+    let reloaded = try APIKeyStore.loadRegistry(in: fx.dataDir)
+    let guardedAfter = try XCTUnwrap(reloaded.keys.first { $0.key_id == "guarded-key" })
+    let swiftGuardedAfter = try XCTUnwrap(reloaded.keys.first { $0.key_id == "swift-guarded" })
+    let swiftDefaultAfter = try XCTUnwrap(reloaded.keys.first { $0.key_id == "swift-default" })
+    XCTAssertEqual(guardedAfter.require_callback, true)
+    XCTAssertEqual(swiftGuardedAfter.require_callback, true)
+    XCTAssertNil(swiftDefaultAfter.require_callback)
+
+    let rawData = try Data(contentsOf: regURL)
+    let rawRoot = try XCTUnwrap(try JSONSerialization.jsonObject(with: rawData) as? [String: Any])
+    let rawKeys = try XCTUnwrap(rawRoot["keys"] as? [[String: Any]])
+    let rawGuarded = try XCTUnwrap(rawKeys.first { ($0["key_id"] as? String) == "guarded-key" })
+    let rawSwiftGuarded = try XCTUnwrap(rawKeys.first { ($0["key_id"] as? String) == "swift-guarded" })
+    let rawSwiftDefault = try XCTUnwrap(rawKeys.first { ($0["key_id"] as? String) == "swift-default" })
+    XCTAssertEqual(rawGuarded["require_callback"] as? Bool, true)
+    XCTAssertEqual(rawSwiftGuarded["require_callback"] as? Bool, true)
+    XCTAssertNil(rawSwiftDefault["require_callback"])
+  }
 }
