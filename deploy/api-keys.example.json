@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "keys": [
+    {
+      "key_id": "local-orca",
+      "label": "Local Orca Async Jobs (Callback Guard Enabled)",
+      "salt": "00000000000000000000000000000000",
+      "secret_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "scopes": [
+        "jobs",
+        "usage:read"
+      ],
+      "allowed_cidrs": [
+        "127.0.0.1/32",
+        "::1/128"
+      ],
+      "rpm_limit": 20,
+      "max_concurrent_jobs": 15,
+      "daily_job_quota": 0,
+      "daily_media_quota": 0,
+      "require_callback": true,
+      "enabled": true,
+      "created_at": 1767225600,
+      "expires_at": null,
+      "revoked_at": null
+    },
+    {
+      "key_id": "dev-chat",
+      "label": "Standard Chat Key (Optional Callback)",
+      "salt": "11111111111111111111111111111111",
+      "secret_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "scopes": [
+        "chat",
+        "jobs:read",
+        "usage:read"
+      ],
+      "allowed_cidrs": [
+        "127.0.0.1/32",
+        "::1/128",
+        "100.64.0.0/10",
+        "fd7a:115c:a1e0::/48"
+      ],
+      "rpm_limit": 20,
+      "max_concurrent_jobs": 3,
+      "daily_job_quota": 200,
+      "daily_media_quota": 0,
+      "enabled": true,
+      "created_at": 1767225600,
+      "expires_at": null,
+      "revoked_at": null
+    }
+  ]
+}

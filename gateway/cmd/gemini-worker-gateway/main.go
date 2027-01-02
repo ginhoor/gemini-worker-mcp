@@ -86,18 +86,18 @@ Usage:
 
   gemini-worker-gateway key <create|list|revoke|rotate> [flags]
     create [--data-dir DIR] [--key-id ID] [--label NAME] [--scopes s1,s2] [--cidr c1,c2]
-           [--rpm N] [--max-concurrent N] [--daily-quota N] [--daily-media-quota N] [--ttl 30d]
+           [--rpm N] [--max-concurrent N] [--daily-quota N] [--daily-media-quota N] [--require-callback] [--ttl 30d]
     list   [--data-dir DIR]
     revoke [--data-dir DIR] <key_id>
     rotate [--data-dir DIR] [--re-enable] <key_id>
 
   gemini-worker-gateway job <submit|status|list|followup|cancel|answer|recover> [flags]
     submit   [--mode task|chat] [--project DIR] [--prompt TEXT|--prompt-file PATH] [--model M] [--thinking L]
-             [--request-id ID] [--timeout N] [--dry-run] [--callback-bot NAME|--callback-to TARGET]
+             [--request-id ID] [--timeout N] [--dry-run] [--no-callback] [--callback-bot NAME|--callback-to TARGET]
              [--callback-chat ID|new|--callback-item N] [--callback-type T] [--callback-subject S]
     status   <job_id> [--wait N]
     list     [--state S] [--limit N] [--all]
-    followup <job_id> [--prompt TEXT|--prompt-file PATH] [--request-id ID] [--timeout N] [--dry-run] [callback flags]
+    followup <job_id> [--prompt TEXT|--prompt-file PATH] [--request-id ID] [--timeout N] [--dry-run] [--no-callback] [callback flags]
     cancel   <job_id> [--force]
     answer   <job_id> [--choice N|--text TEXT|--dismiss] [--expected-question-sha256 HASH] [--wait N]
     recover  <job_id> [--current-only] [--wait N]
@@ -317,9 +317,10 @@ func runKeyCLI(args []string) int {
 			cidrs      multiStringFlag
 			rpm        int
 			maxConc    int
-			dailyJob   int
-			dailyMedia int
-			ttlStr     string
+			dailyJob        int
+			dailyMedia      int
+			requireCallback bool
+			ttlStr          string
 		)
 		fs.StringVar(&dataDir, "data-dir", "", "Gemini Worker data directory")
 		fs.StringVar(&keyID, "key-id", "", "Key identifier (2-24 lowercase alnum/hyphen)")
@@ -334,6 +335,7 @@ func runKeyCLI(args []string) int {
 		fs.IntVar(&maxConc, "max-concurrent", keystore.DefaultMaxConcurrentJob, "Max concurrent active jobs")
 		fs.IntVar(&dailyJob, "daily-quota", keystore.DefaultDailyJobQuota, "Daily total job quota (UTC)")
 		fs.IntVar(&dailyMedia, "daily-media-quota", keystore.DefaultDailyMediaQuota, "Daily media generation quota (UTC)")
+		fs.BoolVar(&requireCallback, "require-callback", false, "Require explicit/inherited callback or no_callback=true on /v1/jobs and followup")
 		fs.StringVar(&ttlStr, "ttl", "", "Optional key TTL (e.g. 24h, 30d)")
 		if err := fs.Parse(subArgs); err != nil {
 			return 2
@@ -361,6 +363,7 @@ func runKeyCLI(args []string) int {
 			MaxConcurrentJobs: maxConc,
 			DailyJobQuota:     dailyJob,
 			DailyMediaQuota:   &dm,
+			RequireCallback:   requireCallback,
 			ExpiresAt:         expiresAt,
 		})
 		if err != nil {

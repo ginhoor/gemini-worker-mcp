@@ -91,6 +91,7 @@ type Record struct {
 	MaxConcurrentJobs int      `json:"max_concurrent_jobs"`
 	DailyJobQuota     int      `json:"daily_job_quota"`
 	DailyMediaQuota   int      `json:"daily_media_quota"`
+	RequireCallback   bool     `json:"require_callback,omitempty"`
 	Enabled           bool     `json:"enabled"`
 	CreatedAt         float64  `json:"created_at"`
 	ExpiresAt         *float64 `json:"expires_at"`
@@ -111,6 +112,7 @@ func (r *Record) UnmarshalJSON(data []byte) error {
 		MaxConcurrentJobs *int     `json:"max_concurrent_jobs"`
 		DailyJobQuota     *int     `json:"daily_job_quota"`
 		DailyMediaQuota   *int     `json:"daily_media_quota"`
+		RequireCallback   *bool    `json:"require_callback"`
 		Enabled           *bool    `json:"enabled"`
 		CreatedAt         float64  `json:"created_at"`
 		ExpiresAt         *float64 `json:"expires_at"`
@@ -145,6 +147,11 @@ func (r *Record) UnmarshalJSON(data []byte) error {
 		r.DailyMediaQuota = *raw.DailyMediaQuota
 	} else {
 		r.DailyMediaQuota = DefaultDailyMediaQuota
+	}
+	if raw.RequireCallback != nil {
+		r.RequireCallback = *raw.RequireCallback
+	} else {
+		r.RequireCallback = false
 	}
 	if raw.Enabled != nil {
 		r.Enabled = *raw.Enabled
@@ -219,6 +226,7 @@ func (r Record) PublicSummary() map[string]any {
 		"max_concurrent_jobs": r.MaxConcurrentJobs,
 		"daily_job_quota":     r.DailyJobQuota,
 		"daily_media_quota":   r.DailyMediaQuota,
+		"require_callback":    r.RequireCallback,
 		"enabled":             r.Enabled,
 		"created_at":          int64(r.CreatedAt),
 		"created_at_iso":      time.Unix(int64(r.CreatedAt), 0).UTC().Format(time.RFC3339),
@@ -260,6 +268,7 @@ type CreateOptions struct {
 	MaxConcurrentJobs int
 	DailyJobQuota     int
 	DailyMediaQuota   *int // nil uses DefaultDailyMediaQuota; explicit 0 disables media generation.
+	RequireCallback   bool
 	ExpiresAt         *float64
 	Now               time.Time
 }
@@ -708,6 +717,7 @@ func (s *Store) CreateKey(opts CreateOptions) (MintedKey, error) {
 			MaxConcurrentJobs: maxConc,
 			DailyJobQuota:     dailyJob,
 			DailyMediaQuota:   dailyMedia,
+			RequireCallback:   opts.RequireCallback,
 			Enabled:           true,
 			CreatedAt:         nowTS,
 			ExpiresAt:         opts.ExpiresAt,

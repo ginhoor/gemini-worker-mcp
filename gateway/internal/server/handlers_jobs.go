@@ -384,6 +384,11 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request, key key
 	}
 
 	hasCallback := body["callback"] != nil
+	noCallback, apiErr := parseOptionalNoCallback(body)
+	if apiErr != nil {
+		s.writeAPIError(w, apiErr)
+		return
+	}
 
 	// Enforce Tier-A loopback + dedicated 'jobs' scope gate BEFORE touching the filesystem or queue DB.
 	if mode == "task" || hasCallback {
@@ -430,6 +435,11 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request, key key
 		return
 	}
 	_ = kindExplicit
+
+	if hasCallback && noCallback {
+		s.writeAPIError(w, errBadRequest("invalid_parameter", "no_callback", "Parameters 'callback' and 'no_callback: true' are mutually exclusive."))
+		return
+	}
 
 	var cbSpec *callback.Spec
 	if hasCallback {
@@ -588,6 +598,11 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request, key key
 		return
 	}
 
+	if apiErr := enforceCallbackPolicy(key, cbSpec, noCallback); apiErr != nil {
+		s.writeAPIError(w, apiErr)
+		return
+	}
+
 	var (
 		reqPayload    map[string]any
 		canonicalObj  map[string]any
@@ -676,9 +691,6 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request, key key
 		}
 		if thinkingVal != "" {
 			canonicalObj["thinking"] = thinkingVal
-		}
-		if cbSpec != nil {
-			canonicalObj["callback"] = cbSpec
 		}
 
 	case "generate_image":
@@ -829,8 +841,11 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request, key key
 		}
 		canonicalObj["reference_image_hashes"] = hashes
 	}
-	if cbSpec != nil && kind != "ask" {
+	if cbSpec != nil {
 		canonicalObj["callback"] = cbSpec
+	}
+	if noCallback {
+		canonicalObj["no_callback"] = true
 	}
 
 	payloadHash, err := canonicalSHA256(canonicalObj)
@@ -843,6 +858,15 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request, key key
 	exposeLocal := s.isDirectLoopback(r, clientIP) && key.HasLocalJobsScope()
 
 	if dryRun {
+		dryReplayMatch := false
+		if dedup != "" {
+			existing, lookupErr := s.queueStore.LookupIdempotent(r.Context(), dedup, key.KeyID, payloadHash)
+			if lookupErr != nil {
+				s.writeAPIError(w, s.mapEnqueueError(lookupErr, key, parentJobID, queue.ComputeUTCDayBounds(s.now())))
+				return
+			}
+			dryReplayMatch = existing != nil
+		}
 		dryConv := ""
 		if parentJobID != "" {
 			parent, pErr := s.queueStore.GetOwnedJob(r.Context(), parentJobID, key.KeyID)
@@ -859,33 +883,38 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request, key key
 				s.writeAPIError(w, errForbidden("task_parent_forbidden", "Follow-ups on mode='task' jobs are strictly restricted to POST /v1/jobs/{id}/followup over direct loopback with 'jobs' scope."))
 				return
 			}
-			if parent.State != "done" || parent.Conversation == nil || strings.TrimSpace(*parent.Conversation) == "" || strings.HasPrefix(*parent.Conversation, "google-flow:") {
-				s.writeAPIError(w, errConflict("parent_job_not_ready", "parent_job_id", "Parent job must be in 'done' state with an active Gemini chat conversation."))
-				return
+			if !dryReplayMatch {
+				if parent.State != "done" || parent.Conversation == nil || strings.TrimSpace(*parent.Conversation) == "" || strings.HasPrefix(*parent.Conversation, "google-flow:") {
+					s.writeAPIError(w, errConflict("parent_job_not_ready", "parent_job_id", "Parent job must be in 'done' state with an active Gemini chat conversation."))
+					return
+				}
+				if _, branched, bErr := s.queueStore.HasChildJob(r.Context(), parentJobID); bErr != nil {
+					s.writeAPIError(w, errInternal("Failed to check follow-up branch state."))
+					return
+				} else if branched {
+					s.writeAPIError(w, errConflict("conversation_already_branched", "parent_job_id", fmt.Sprintf("Parent job '%s' already has a follow-up turn; continue from the latest job ID.", parentJobID)))
+					return
+				}
 			}
-			if _, branched, bErr := s.queueStore.HasChildJob(r.Context(), parentJobID); bErr != nil {
-				s.writeAPIError(w, errInternal("Failed to check follow-up branch state."))
-				return
-			} else if branched {
-				s.writeAPIError(w, errConflict("conversation_already_branched", "parent_job_id", fmt.Sprintf("Parent job '%s' already has a follow-up turn; continue from the latest job ID.", parentJobID)))
-				return
+			if parent.Conversation != nil {
+				dryConv = strings.TrimSpace(*parent.Conversation)
 			}
-			dryConv = strings.TrimSpace(*parent.Conversation)
 		}
 		s.respondJobDryRun(w, r, key, clientIP, dryRunInput{
-			Mode:          mode,
-			Kind:          kind,
-			InternalModel: resolvedModel.InternalModel,
-			OpenAIModel:   resolvedModel.OpenAIID,
-			Thinking:      thinkingVal,
-			Project:       taskProject,
-			ParentJobID:   parentJobID,
-			Conversation:  dryConv,
-			ScopedDedup:   dedup,
-			PayloadHash:   payloadHash,
-			HasCallback:   cbSpec != nil,
-			AllowAdmin:    s.isLoopbackJobsAdmin(r, key, clientIP),
-			ExposeLocal:   exposeLocal,
+			Mode:              mode,
+			Kind:              kind,
+			InternalModel:     resolvedModel.InternalModel,
+			OpenAIModel:       resolvedModel.OpenAIID,
+			Thinking:          thinkingVal,
+			Project:           taskProject,
+			ParentJobID:       parentJobID,
+			Conversation:      dryConv,
+			ScopedDedup:       dedup,
+			PayloadHash:       payloadHash,
+			HasCallback:       cbSpec != nil,
+			CallbackInherited: false,
+			AllowAdmin:        s.isLoopbackJobsAdmin(r, key, clientIP),
+			ExposeLocal:       exposeLocal,
 		})
 		return
 	}
@@ -930,8 +959,10 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request, key key
 		return
 	}
 	jobObj["replayed"] = enqueued.Replayed
+	jobObj["callback_configured"] = cbSpec != nil
+	jobObj["callback_inherited"] = false
 
-	s.audit.Log("job_created ip=%s key=%s job=%s kind=%s mode=%s replayed=%v", clientIP, key.KeyID, enqueued.Row.ID, kind, mode, enqueued.Replayed)
+	s.audit.Log("job_created ip=%s key=%s job=%s kind=%s mode=%s cb=%v replayed=%v", clientIP, key.KeyID, enqueued.Row.ID, kind, mode, cbSpec != nil, enqueued.Replayed)
 	w.Header().Set("X-Gemini-Job-Id", enqueued.Row.ID)
 	if enqueued.Replayed {
 		w.Header().Set("X-Idempotent-Replayed", "true")

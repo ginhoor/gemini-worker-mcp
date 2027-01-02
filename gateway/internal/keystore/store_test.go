@@ -216,3 +216,84 @@ func TestConcurrentFlockCreateNoLostUpdates(t *testing.T) {
 		t.Fatalf("lost update detected under flock: expected %d keys, got %d", workers, len(keys))
 	}
 }
+
+func TestRequireCallbackPersistenceLegacyAndCorrupt(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	st := NewStore(dir)
+
+	// 1. Default key omits require_callback (false).
+	kDefault, err := st.CreateKey(CreateOptions{
+		KeyID:  "default-jobs",
+		Scopes: []string{"jobs"},
+	})
+	if err != nil {
+		t.Fatalf("CreateKey default: %v", err)
+	}
+	if kDefault.Record.RequireCallback {
+		t.Fatal("expected default RequireCallback=false")
+	}
+	if summary := kDefault.Record.PublicSummary(); summary["require_callback"] != false {
+		t.Fatalf("expected PublicSummary require_callback=false, got %#v", summary["require_callback"])
+	}
+
+	// 2. Policy key persists require_callback=true and survives reload.
+	kGuard, err := st.CreateKey(CreateOptions{
+		KeyID:           "guarded-jobs",
+		Label:           "Guarded Jobs",
+		Scopes:          []string{"jobs", "usage:read"},
+		AllowedCIDRs:    []string{"127.0.0.1/32", "::1/128"},
+		RequireCallback: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateKey guarded: %v", err)
+	}
+	if !kGuard.Record.RequireCallback {
+		t.Fatal("expected guarded RequireCallback=true")
+	}
+	if summary := kGuard.Record.PublicSummary(); summary["require_callback"] != true {
+		t.Fatalf("expected PublicSummary require_callback=true, got %#v", summary["require_callback"])
+	}
+
+	reg, err := st.LoadCached()
+	if err != nil {
+		t.Fatalf("LoadCached: %v", err)
+	}
+	recDefault, err := Authenticate(kDefault.APIKey, reg, "127.0.0.1", time.Now())
+	if err != nil || recDefault.RequireCallback {
+		t.Fatalf("expected default key RequireCallback=false on reload, got rec=%+v err=%v", recDefault, err)
+	}
+	recGuard, err := Authenticate(kGuard.APIKey, reg, "127.0.0.1", time.Now())
+	if err != nil || !recGuard.RequireCallback {
+		t.Fatalf("expected guarded key RequireCallback=true on reload, got rec=%+v err=%v", recGuard, err)
+	}
+
+	// 3. Invalid non-boolean require_callback fails closed with ErrRegistryCorrupt.
+	badDir := t.TempDir()
+	badStore := NewStore(badDir)
+	salt := "0123456789abcdef0123456789abcdef"
+	digest := ComputeSecretDigest(salt, "TestSecretValue_0123456789abcdef")
+	badJSON := fmt.Sprintf(`{
+  "version": 1,
+  "keys": [
+    {
+      "key_id": "bad-policy",
+      "label": "Bad Policy",
+      "salt": %q,
+      "secret_sha256": %q,
+      "scopes": ["jobs"],
+      "allowed_cidrs": ["127.0.0.1/32"],
+      "require_callback": "yes",
+      "enabled": true,
+      "created_at": 1767000000
+    }
+  ]
+}`, salt, digest)
+	if err := os.WriteFile(badStore.RegistryPath(), []byte(badJSON), 0o600); err != nil {
+		t.Fatalf("write bad registry: %v", err)
+	}
+	if _, err := badStore.LoadCached(); !errors.Is(err, ErrRegistryCorrupt) {
+		t.Fatalf("expected ErrRegistryCorrupt for non-boolean require_callback, got %v", err)
+	}
+}
