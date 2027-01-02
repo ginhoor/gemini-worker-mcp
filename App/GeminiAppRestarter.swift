@@ -2,10 +2,43 @@ import AppKit
 import Darwin
 import Foundation
 
-/// Snapshot of a running Gemini.app instance observed via AppKit/LaunchServices.
+/// Kernel process start timestamp (`pbi_start_tvsec` / `pbi_start_tvusec`) used to detect PID reuse.
+struct ProcessStartToken: Equatable, Hashable {
+  let sec: UInt64
+  let usec: UInt64
+}
+
+/// Snapshot of a process's BSD status and start timestamp from `proc_pidinfo(PROC_PIDTBSDINFO)`.
+struct ProcessBSDStatus: Equatable {
+  let status: UInt32
+  let startToken: ProcessStartToken
+
+  var isZombie: Bool { status == UInt32(SZOMB) }
+}
+
+func queryProcessBSDStatus(pid: pid_t) -> ProcessBSDStatus? {
+  guard pid > 0 else { return nil }
+  var info = proc_bsdinfo()
+  let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+  let rc = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)
+  guard rc == size else { return nil }
+  return ProcessBSDStatus(
+    status: info.pbi_status,
+    startToken: ProcessStartToken(sec: info.pbi_start_tvsec, usec: info.pbi_start_tvusec)
+  )
+}
+
+/// Snapshot of a running Gemini.app instance observed via AppKit/LaunchServices + BSD proc info.
 struct GeminiRunningInstance: Equatable {
   let pid: pid_t
   let isTerminated: Bool
+  let startToken: ProcessStartToken?
+
+  init(pid: pid_t, isTerminated: Bool, startToken: ProcessStartToken? = nil) {
+    self.pid = pid
+    self.isTerminated = isTerminated
+    self.startToken = startToken
+  }
 }
 
 /// Outcome of a single non-activating background launch invocation (`/usr/bin/open -g -b`).
@@ -15,13 +48,142 @@ struct GeminiLaunchOutcome: Equatable {
   let detail: String?
 }
 
+/// Runs a subprocess with a hard wall-clock timeout and concurrent bounded stdout/stderr draining
+/// so >64 KB pipe output can never deadlock `waitUntilExit()` and a hung child cannot freeze a
+/// serial dispatch queue.
+func runBoundedSubprocess(
+  executableURL: URL,
+  arguments: [String],
+  timeoutSeconds: Double,
+  maxCaptureBytes: Int = 8192
+) -> GeminiLaunchOutcome {
+  let proc = Process()
+  proc.executableURL = executableURL
+  proc.arguments = arguments
+  let outPipe = Pipe()
+  let errPipe = Pipe()
+  proc.standardOutput = outPipe
+  proc.standardError = errPipe
+
+  let bufferLock = NSLock()
+  var outData = Data()
+  var errData = Data()
+
+  func appendBounded(_ dst: inout Data, chunk: Data) {
+    guard !chunk.isEmpty, dst.count < maxCaptureBytes else { return }
+    let remaining = maxCaptureBytes - dst.count
+    dst.append(chunk.prefix(remaining))
+  }
+
+  let outReader = outPipe.fileHandleForReading
+  let errReader = errPipe.fileHandleForReading
+  outReader.readabilityHandler = { handle in
+    let chunk = handle.availableData
+    if chunk.isEmpty {
+      handle.readabilityHandler = nil
+      return
+    }
+    bufferLock.lock()
+    appendBounded(&outData, chunk: chunk)
+    bufferLock.unlock()
+  }
+  errReader.readabilityHandler = { handle in
+    let chunk = handle.availableData
+    if chunk.isEmpty {
+      handle.readabilityHandler = nil
+      return
+    }
+    bufferLock.lock()
+    appendBounded(&errData, chunk: chunk)
+    bufferLock.unlock()
+  }
+
+  let done = DispatchSemaphore(value: 0)
+  proc.terminationHandler = { _ in
+    done.signal()
+  }
+
+  defer {
+    outReader.readabilityHandler = nil
+    errReader.readabilityHandler = nil
+    try? outReader.close()
+    try? errReader.close()
+    try? outPipe.fileHandleForWriting.close()
+    try? errPipe.fileHandleForWriting.close()
+  }
+
+  do {
+    try proc.run()
+  } catch {
+    return GeminiLaunchOutcome(
+      succeeded: false,
+      exitCode: -1,
+      detail: error.localizedDescription
+    )
+  }
+
+  // Close parent's write ends immediately after launch so EOF propagates cleanly on child exit.
+  try? outPipe.fileHandleForWriting.close()
+  try? errPipe.fileHandleForWriting.close()
+
+  let effectiveTimeout = max(0.05, timeoutSeconds)
+  let waited = done.wait(timeout: .now() + effectiveTimeout)
+  var timedOut = false
+  if waited == .timedOut {
+    timedOut = true
+    if proc.isRunning {
+      proc.terminate()
+      if done.wait(timeout: .now() + 0.3) == .timedOut, proc.isRunning {
+        _ = Darwin.kill(proc.processIdentifier, SIGKILL)
+        _ = done.wait(timeout: .now() + 0.2)
+      }
+    }
+  }
+
+  // Drain any remaining buffered bytes after child exit (non-blocking once write ends are closed).
+  outReader.readabilityHandler = nil
+  errReader.readabilityHandler = nil
+  if !timedOut {
+    let tailOut = outReader.availableData
+    let tailErr = errReader.availableData
+    bufferLock.lock()
+    appendBounded(&outData, chunk: tailOut)
+    appendBounded(&errData, chunk: tailErr)
+    bufferLock.unlock()
+  }
+
+  bufferLock.lock()
+  let errText =
+    String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+  let outText =
+    String(data: outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+  bufferLock.unlock()
+  let combined = [errText, outText].filter { !$0.isEmpty }.joined(separator: " | ")
+
+  if timedOut {
+    let base = "command timed out after \(String(format: "%.1fs", effectiveTimeout))"
+    return GeminiLaunchOutcome(
+      succeeded: false,
+      exitCode: -2,
+      detail: combined.isEmpty ? base : "\(base): \(combined)"
+    )
+  }
+
+  return GeminiLaunchOutcome(
+    succeeded: proc.terminationStatus == 0,
+    exitCode: proc.terminationStatus,
+    detail: combined.isEmpty ? nil : combined
+  )
+}
+
 /// Dependency seam for deterministic unit testing of Gemini.app graceful restart & relaunch.
 protocol GeminiRestartDriver {
   func runningInstances() -> [GeminiRunningInstance]
-  func isProcessAlive(pid: pid_t) -> Bool
-  func terminateGracefully(pid: pid_t) -> Bool
-  func forceTerminate(pid: pid_t) -> Bool
-  func launchInBackground() -> GeminiLaunchOutcome
+  func isProcessAlive(pid: pid_t, expectedStart: ProcessStartToken?) -> Bool
+  func terminateGracefully(pid: pid_t, expectedStart: ProcessStartToken?) -> Bool
+  func forceTerminate(pid: pid_t, expectedStart: ProcessStartToken?) -> Bool
+  func refreshFocusGuard()
+  func launchInBackground(timeoutSeconds: Double) -> GeminiLaunchOutcome
   func restoreFocusIfNeeded() -> Bool
   func currentUptime() -> Double
   func sleep(_ seconds: Double)
@@ -33,23 +195,27 @@ struct GeminiRestartConfig: Equatable {
   let forceExitTimeout: Double
   let postExitSettleSeconds: Double
   let maxLaunchAttempts: Int
+  let launchCommandTimeout: Double
   let launchConfirmTimeout: Double
   let postLaunchSettleSeconds: Double
   let retryBackoffSeconds: [Double]
   let pollInterval: Double
+  /// Hard wall-clock ceiling for a single synchronous `restart()` call so `tick()` always retains
+  /// >= 15s headroom below `SerialQueueWatchdog`'s 45s freeze threshold.
+  let overallBudgetSeconds: Double
 
-  /// Keeps worst-case synchronous runtime under `SerialQueueWatchdog`'s 45s freeze threshold
-  /// while giving bloated 3–15 GB Gemini.app processes ample time to flush and exit cleanly.
   static let `default` = GeminiRestartConfig(
     gracefulExitTimeout: 15.0,
     forceTerminateOnTimeout: true,
     forceExitTimeout: 4.0,
     postExitSettleSeconds: 0.8,
     maxLaunchAttempts: 3,
+    launchCommandTimeout: 5.0,
     launchConfirmTimeout: 5.0,
     postLaunchSettleSeconds: 0.6,
     retryBackoffSeconds: [1.0, 2.0],
-    pollInterval: 0.25
+    pollInterval: 0.25,
+    overallBudgetSeconds: 30.0
   )
 
   func backoff(forFailedAttempt attempt: Int) -> Double {
@@ -93,8 +259,9 @@ struct GeminiRestartResult: Equatable {
 }
 
 /// Deterministic state machine for terminating an idle background Gemini.app instance,
-/// verifying OS-level PID exit, waiting for LaunchServices unregister settle, and relaunching
-/// in the background without stealing focus, with new-PID liveness verification and bounded retries.
+/// verifying OS-level PID exit (zombie & PID-reuse safe), waiting for LaunchServices unregister
+/// settle, and relaunching in the background without stealing focus, with new-PID liveness
+/// verification, bounded retries, and an overall wall-clock budget.
 struct GeminiAppRestarter {
   let driver: GeminiRestartDriver
   let config: GeminiRestartConfig
@@ -106,10 +273,12 @@ struct GeminiAppRestarter {
 
   func restart() -> GeminiRestartResult {
     let startedAt = driver.currentUptime()
+    let overallDeadline =
+      config.overallBudgetSeconds > 0 ? startedAt + config.overallBudgetSeconds : Double.infinity
     defer { _ = driver.restoreFocusIfNeeded() }
 
     let initialInstances = driver.runningInstances().filter {
-      !$0.isTerminated && driver.isProcessAlive(pid: $0.pid)
+      !$0.isTerminated && driver.isProcessAlive(pid: $0.pid, expectedStart: $0.startToken)
     }
     guard let primary = initialInstances.first else {
       return GeminiRestartResult(
@@ -127,26 +296,31 @@ struct GeminiAppRestarter {
     }
 
     let oldPID = primary.pid
-    let oldPIDs = Set(initialInstances.map(\.pid))
+    var oldTargets: [(pid: pid_t, startToken: ProcessStartToken?)] = []
+    var seenPIDs = Set<pid_t>()
+    for inst in initialInstances where !seenPIDs.contains(inst.pid) {
+      seenPIDs.insert(inst.pid)
+      oldTargets.append((pid: inst.pid, startToken: inst.startToken))
+    }
     let exitStartedAt = driver.currentUptime()
 
     // Phase 1: Send graceful terminate to every live Gemini.app instance.
     var terminateRequestedAny = false
-    for pid in oldPIDs {
-      if driver.terminateGracefully(pid: pid) {
+    for target in oldTargets {
+      if driver.terminateGracefully(pid: target.pid, expectedStart: target.startToken) {
         terminateRequestedAny = true
       }
     }
 
     var usedForce = false
-    if !terminateRequestedAny && anyPIDAlive(oldPIDs) {
-      // If AppleEvent quit was rejected while still alive, fall back to forceTerminate if enabled.
+    if !terminateRequestedAny && anyTargetAlive(oldTargets) {
       if config.forceTerminateOnTimeout {
         usedForce = true
-        for pid in oldPIDs where driver.isProcessAlive(pid: pid) {
-          _ = driver.forceTerminate(pid: pid)
+        for target in oldTargets
+        where driver.isProcessAlive(pid: target.pid, expectedStart: target.startToken) {
+          _ = driver.forceTerminate(pid: target.pid, expectedStart: target.startToken)
         }
-        let exitedAfterForce = waitUntilAllExited(oldPIDs, timeout: config.forceExitTimeout)
+        let exitedAfterForce = waitUntilAllExited(oldTargets, timeout: config.forceExitTimeout)
         let exitElapsed = max(0, driver.currentUptime() - exitStartedAt)
         if !exitedAfterForce {
           return GeminiRestartResult(
@@ -177,14 +351,15 @@ struct GeminiAppRestarter {
         )
       }
     } else {
-      // Phase 2: Wait for OS-level exit of all old PIDs (`!isProcessAlive`).
-      var allExited = waitUntilAllExited(oldPIDs, timeout: config.gracefulExitTimeout)
+      // Phase 2: Wait for OS-level exit of all old PIDs (zombie & PID-reuse safe).
+      var allExited = waitUntilAllExited(oldTargets, timeout: config.gracefulExitTimeout)
       if !allExited && config.forceTerminateOnTimeout {
         usedForce = true
-        for pid in oldPIDs where driver.isProcessAlive(pid: pid) {
-          _ = driver.forceTerminate(pid: pid)
+        for target in oldTargets
+        where driver.isProcessAlive(pid: target.pid, expectedStart: target.startToken) {
+          _ = driver.forceTerminate(pid: target.pid, expectedStart: target.startToken)
         }
-        allExited = waitUntilAllExited(oldPIDs, timeout: config.forceExitTimeout)
+        allExited = waitUntilAllExited(oldTargets, timeout: config.forceExitTimeout)
       }
       let exitElapsed = max(0, driver.currentUptime() - exitStartedAt)
       if !allExited {
@@ -211,11 +386,13 @@ struct GeminiAppRestarter {
       driver.sleep(config.postExitSettleSeconds)
     }
 
-    // Phase 4: Background relaunch with new-PID liveness verification and bounded backoff retries.
+    // Phase 4: Background relaunch with fresh focus guard, new-PID liveness verification,
+    // bounded retries, and wall-clock budget enforcement.
     return performRelaunchAttempts(
       oldPID: oldPID,
-      excludingPIDs: oldPIDs,
+      excludingPIDs: seenPIDs,
       startedAt: startedAt,
+      overallDeadline: overallDeadline,
       exitDurationSeconds: exitElapsed,
       usedForceTerminate: usedForce,
       maxAttempts: max(1, config.maxLaunchAttempts)
@@ -226,57 +403,70 @@ struct GeminiAppRestarter {
   /// recovery after a transient LaunchServices failure during restart).
   func relaunchOnly(excludingPIDs: Set<pid_t>, maxAttempts: Int = 1) -> GeminiRestartResult {
     let startedAt = driver.currentUptime()
+    let overallDeadline =
+      config.overallBudgetSeconds > 0 ? startedAt + config.overallBudgetSeconds : Double.infinity
     defer { _ = driver.restoreFocusIfNeeded() }
     return performRelaunchAttempts(
       oldPID: excludingPIDs.first,
       excludingPIDs: excludingPIDs,
       startedAt: startedAt,
+      overallDeadline: overallDeadline,
       exitDurationSeconds: 0,
       usedForceTerminate: false,
       maxAttempts: max(1, maxAttempts)
     )
   }
 
-  private func anyPIDAlive(_ pids: Set<pid_t>) -> Bool {
-    pids.contains { driver.isProcessAlive(pid: $0) }
+  private func anyTargetAlive(_ targets: [(pid: pid_t, startToken: ProcessStartToken?)]) -> Bool {
+    targets.contains { driver.isProcessAlive(pid: $0.pid, expectedStart: $0.startToken) }
   }
 
-  private func waitUntilAllExited(_ pids: Set<pid_t>, timeout: Double) -> Bool {
-    if !anyPIDAlive(pids) { return true }
+  private func waitUntilAllExited(
+    _ targets: [(pid: pid_t, startToken: ProcessStartToken?)],
+    timeout: Double
+  ) -> Bool {
+    if !anyTargetAlive(targets) { return true }
     let deadline = driver.currentUptime() + max(0, timeout)
     while driver.currentUptime() < deadline {
       driver.sleep(config.pollInterval)
-      if !anyPIDAlive(pids) { return true }
+      if !anyTargetAlive(targets) { return true }
     }
-    return !anyPIDAlive(pids)
+    return !anyTargetAlive(targets)
   }
 
-  private func findLiveNewPID(excludingPIDs: Set<pid_t>) -> pid_t? {
+  private func findLiveNewInstance(excludingPIDs: Set<pid_t>) -> GeminiRunningInstance? {
     for inst in driver.runningInstances() {
       if excludingPIDs.contains(inst.pid) { continue }
-      if !inst.isTerminated && driver.isProcessAlive(pid: inst.pid) {
-        return inst.pid
+      if !inst.isTerminated && driver.isProcessAlive(pid: inst.pid, expectedStart: inst.startToken)
+      {
+        return inst
       }
     }
     return nil
   }
 
-  private func confirmPIDRemainsAlive(_ pid: pid_t) -> Bool {
+  private func confirmInstanceRemainsAlive(_ inst: GeminiRunningInstance) -> Bool {
     if config.postLaunchSettleSeconds > 0 {
       driver.sleep(config.postLaunchSettleSeconds)
     }
     _ = driver.restoreFocusIfNeeded()
-    guard driver.isProcessAlive(pid: pid) else { return false }
-    if let inst = driver.runningInstances().first(where: { $0.pid == pid }), inst.isTerminated {
+    guard driver.isProcessAlive(pid: inst.pid, expectedStart: inst.startToken) else {
       return false
     }
-    return true
+    // Require the new PID to remain present and non-terminated in AppKit/LaunchServices.
+    return driver.runningInstances().contains { current in
+      current.pid == inst.pid
+        && !current.isTerminated
+        && (inst.startToken == nil || current.startToken == nil
+          || current.startToken == inst.startToken)
+    }
   }
 
   private func performRelaunchAttempts(
     oldPID: pid_t?,
     excludingPIDs: Set<pid_t>,
     startedAt: Double,
+    overallDeadline: Double,
     exitDurationSeconds: Double,
     usedForceTerminate: Bool,
     maxAttempts: Int
@@ -285,17 +475,19 @@ struct GeminiAppRestarter {
     var attemptsUsed = 0
 
     for attempt in 1...maxAttempts {
-      attemptsUsed = attempt
+      // Refresh focus guard right before checking/launching so user activity during exit wait
+      // never causes stale focus restoration.
+      driver.refreshFocusGuard()
 
       // Before invoking `open`, check if a fresh live instance is already up.
-      if let alreadyUp = findLiveNewPID(excludingPIDs: excludingPIDs),
-        confirmPIDRemainsAlive(alreadyUp)
+      if let alreadyUp = findLiveNewInstance(excludingPIDs: excludingPIDs),
+        confirmInstanceRemainsAlive(alreadyUp)
       {
         return GeminiRestartResult(
           succeeded: true,
           phase: .succeeded,
           oldPID: oldPID,
-          newPID: alreadyUp,
+          newPID: alreadyUp.pid,
           oldProcessExited: true,
           usedForceTerminate: usedForceTerminate,
           exitDurationSeconds: exitDurationSeconds,
@@ -305,26 +497,46 @@ struct GeminiAppRestarter {
         )
       }
 
-      let outcome = driver.launchInBackground()
+      // Enforce overall wall-clock budget before starting another launch attempt.
+      let remainingBudget = overallDeadline - driver.currentUptime()
+      if remainingBudget < 0.5 {
+        let budgetNote =
+          "overall restart budget (\(String(format: "%.1fs", config.overallBudgetSeconds))) exhausted before attempt \(attempt)/\(maxAttempts)"
+        if let prev = lastError {
+          lastError = "\(prev); \(budgetNote)"
+        } else {
+          lastError = budgetNote
+        }
+        break
+      }
+
+      attemptsUsed = attempt
+      let cmdTimeout = min(config.launchCommandTimeout, max(0.5, remainingBudget))
+      let outcome = driver.launchInBackground(timeoutSeconds: cmdTimeout)
       _ = driver.restoreFocusIfNeeded()
 
       if !outcome.succeeded {
         let detail = outcome.detail ?? "no stderr"
-        lastError = "attempt \(attempt)/\(maxAttempts) launch failed (exit=\(outcome.exitCode)): \(detail)"
+        lastError =
+          "attempt \(attempt)/\(maxAttempts) launch failed (exit=\(outcome.exitCode)): \(detail)"
       } else {
-        let confirmDeadline = driver.currentUptime() + max(0, config.launchConfirmTimeout)
-        var candidatePID: pid_t? = findLiveNewPID(excludingPIDs: excludingPIDs)
-        while candidatePID == nil && driver.currentUptime() < confirmDeadline {
+        let confirmWait = min(
+          max(0, config.launchConfirmTimeout),
+          max(0, overallDeadline - driver.currentUptime())
+        )
+        let confirmDeadline = driver.currentUptime() + confirmWait
+        var candidate = findLiveNewInstance(excludingPIDs: excludingPIDs)
+        while candidate == nil && driver.currentUptime() < confirmDeadline {
           driver.sleep(config.pollInterval)
-          candidatePID = findLiveNewPID(excludingPIDs: excludingPIDs)
+          candidate = findLiveNewInstance(excludingPIDs: excludingPIDs)
         }
-        if let pid = candidatePID {
-          if confirmPIDRemainsAlive(pid) {
+        if let inst = candidate {
+          if confirmInstanceRemainsAlive(inst) {
             return GeminiRestartResult(
               succeeded: true,
               phase: .succeeded,
               oldPID: oldPID,
-              newPID: pid,
+              newPID: inst.pid,
               oldProcessExited: true,
               usedForceTerminate: usedForceTerminate,
               exitDurationSeconds: exitDurationSeconds,
@@ -334,15 +546,21 @@ struct GeminiAppRestarter {
             )
           }
           lastError =
-            "attempt \(attempt)/\(maxAttempts) launched PID \(pid) exited immediately during settle"
+            "attempt \(attempt)/\(maxAttempts) launched PID \(inst.pid) exited immediately during settle"
         } else {
           lastError =
-            "attempt \(attempt)/\(maxAttempts) launch exited 0 but no live new PID appeared within \(String(format: "%.1fs", config.launchConfirmTimeout))"
+            "attempt \(attempt)/\(maxAttempts) launch exited 0 but no live new PID appeared within \(String(format: "%.1fs", confirmWait))"
         }
       }
 
       if attempt < maxAttempts {
         let delay = config.backoff(forFailedAttempt: attempt)
+        let remainingAfter = overallDeadline - driver.currentUptime()
+        if remainingAfter <= delay + 0.5 {
+          lastError =
+            "\(lastError ?? "attempt failed"); overall restart budget (\(String(format: "%.1fs", config.overallBudgetSeconds))) exhausted before retry \(attempt + 1)/\(maxAttempts)"
+          break
+        }
         if delay > 0 { driver.sleep(delay) }
       }
     }
@@ -364,12 +582,13 @@ struct GeminiAppRestarter {
 
 /// Bounded follow-up relaunch tracker used by `QueueRunner` when a Worker-initiated restart
 /// exited the old Gemini.app process but the synchronous relaunch attempts did not succeed.
-/// Never triggers unless Gemini Worker itself just terminated Gemini.app, and disarms immediately
-/// once Gemini.app is observed running or bounded retries are exhausted.
+/// Never triggers unless Gemini Worker itself just terminated Gemini.app, enforces a hard TTL
+/// (`maxAgeSeconds`), and disarms immediately once Gemini.app is observed running or retries/TTL expire.
 struct PendingGeminiRelaunchTracker: Equatable {
   struct State: Equatable {
     let oldPID: pid_t?
     let reason: String
+    let armedAt: Double
     var attemptsMade: Int
     let maxAttempts: Int
     var nextAttemptAt: Double
@@ -377,9 +596,11 @@ struct PendingGeminiRelaunchTracker: Equatable {
 
   private(set) var state: State?
   let retryDelays: [Double]
+  let maxAgeSeconds: Double
 
-  init(retryDelays: [Double] = [10.0, 20.0, 40.0]) {
+  init(retryDelays: [Double] = [10.0, 20.0, 40.0], maxAgeSeconds: Double = 180.0) {
     self.retryDelays = retryDelays
+    self.maxAgeSeconds = max(1.0, maxAgeSeconds)
   }
 
   var isArmed: Bool { state != nil }
@@ -389,6 +610,7 @@ struct PendingGeminiRelaunchTracker: Equatable {
     state = State(
       oldPID: oldPID,
       reason: reason,
+      armedAt: now,
       attemptsMade: 0,
       maxAttempts: max(1, retryDelays.count),
       nextAttemptAt: now + firstDelay
@@ -399,12 +621,24 @@ struct PendingGeminiRelaunchTracker: Equatable {
     state = nil
   }
 
+  /// Clears state if TTL (`maxAgeSeconds`) has elapsed. Returns `true` if expired and cleared.
+  @discardableResult
+  mutating func expireIfStale(now: Double) -> Bool {
+    guard let s = state else { return false }
+    if now - s.armedAt >= maxAgeSeconds {
+      state = nil
+      return true
+    }
+    return false
+  }
+
   func isDue(now: Double) -> Bool {
     guard let s = state else { return false }
+    guard now - s.armedAt < maxAgeSeconds else { return false }
     return s.attemptsMade < s.maxAttempts && now >= s.nextAttemptAt
   }
 
-  /// Records a follow-up relaunch outcome. Returns `true` if retries are now exhausted.
+  /// Records a follow-up relaunch outcome. Returns `true` if retries are now exhausted or TTL expired.
   @discardableResult
   mutating func recordAttempt(succeeded: Bool, now: Double) -> Bool {
     guard var s = state else { return false }
@@ -413,22 +647,26 @@ struct PendingGeminiRelaunchTracker: Equatable {
       return false
     }
     s.attemptsMade += 1
-    if s.attemptsMade >= s.maxAttempts {
+    if s.attemptsMade >= s.maxAttempts || now - s.armedAt >= maxAgeSeconds {
       state = nil
       return true
     }
     let nextDelay = retryDelays[min(s.attemptsMade, retryDelays.count - 1)]
     s.nextAttemptAt = now + nextDelay
+    if s.nextAttemptAt - s.armedAt >= maxAgeSeconds {
+      state = nil
+      return true
+    }
     state = s
     return false
   }
 }
 
-/// Live macOS implementation backed by `NSRunningApplication`, POSIX `kill(pid, 0)`,
-/// `/usr/bin/open -g -b`, and `BackgroundFocusGuard`.
+/// Live macOS implementation backed by `NSRunningApplication`, `proc_pidinfo(PROC_PIDTBSDINFO)`,
+/// bounded `/usr/bin/open -g -b`, and freshly captured `BackgroundFocusGuard`.
 final class LiveGeminiRestartDriver: GeminiRestartDriver {
   private let bundleID: String
-  private let focusGuard: BackgroundFocusGuard
+  private var focusGuard: BackgroundFocusGuard
 
   init(bundleID: String = geminiBundleID, focusGuard: BackgroundFocusGuard = .capture()) {
     self.bundleID = bundleID
@@ -436,60 +674,61 @@ final class LiveGeminiRestartDriver: GeminiRestartDriver {
   }
 
   func runningInstances() -> [GeminiRunningInstance] {
-    NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).map {
-      GeminiRunningInstance(pid: $0.processIdentifier, isTerminated: $0.isTerminated)
+    NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).map { app in
+      let pid = app.processIdentifier
+      let bsd = queryProcessBSDStatus(pid: pid)
+      let terminated = app.isTerminated || bsd == nil || (bsd?.isZombie ?? true)
+      return GeminiRunningInstance(
+        pid: pid,
+        isTerminated: terminated,
+        startToken: bsd?.startToken
+      )
     }
   }
 
-  func isProcessAlive(pid: pid_t) -> Bool {
-    guard pid > 0 else { return false }
-    if Darwin.kill(pid, 0) == 0 { return true }
-    return errno == EPERM
+  func isProcessAlive(pid: pid_t, expectedStart: ProcessStartToken?) -> Bool {
+    guard let bsd = queryProcessBSDStatus(pid: pid) else { return false }
+    if bsd.isZombie { return false }
+    if let expectedStart, bsd.startToken != expectedStart { return false }
+    return true
   }
 
-  func terminateGracefully(pid: pid_t) -> Bool {
-    guard let app = NSRunningApplication(processIdentifier: pid) else { return false }
+  private func matchesTargetIdentity(pid: pid_t, expectedStart: ProcessStartToken?) -> NSRunningApplication? {
+    guard isProcessAlive(pid: pid, expectedStart: expectedStart) else { return nil }
+    guard let app = NSRunningApplication(processIdentifier: pid),
+      app.bundleIdentifier == bundleID,
+      !app.isTerminated
+    else { return nil }
+    return app
+  }
+
+  func terminateGracefully(pid: pid_t, expectedStart: ProcessStartToken?) -> Bool {
+    guard let app = matchesTargetIdentity(pid: pid, expectedStart: expectedStart) else {
+      return false
+    }
     return app.terminate()
   }
 
-  func forceTerminate(pid: pid_t) -> Bool {
-    guard let app = NSRunningApplication(processIdentifier: pid) else {
-      return Darwin.kill(pid, SIGKILL) == 0
+  func forceTerminate(pid: pid_t, expectedStart: ProcessStartToken?) -> Bool {
+    guard let app = matchesTargetIdentity(pid: pid, expectedStart: expectedStart) else {
+      return false
     }
     if app.forceTerminate() { return true }
+    // Re-verify identity immediately before SIGKILL so a recycled PID can never be killed.
+    guard isProcessAlive(pid: pid, expectedStart: expectedStart) else { return false }
     return Darwin.kill(pid, SIGKILL) == 0
   }
 
-  func launchInBackground() -> GeminiLaunchOutcome {
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-    proc.arguments = ["-g", "-b", bundleID]
-    let errPipe = Pipe()
-    let outPipe = Pipe()
-    proc.standardError = errPipe
-    proc.standardOutput = outPipe
-    do {
-      try proc.run()
-      proc.waitUntilExit()
-      let errText =
-        String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-      let outText =
-        String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-      let combined = [errText, outText].filter { !$0.isEmpty }.joined(separator: " | ")
-      return GeminiLaunchOutcome(
-        succeeded: proc.terminationStatus == 0,
-        exitCode: proc.terminationStatus,
-        detail: combined.isEmpty ? nil : combined
-      )
-    } catch {
-      return GeminiLaunchOutcome(
-        succeeded: false,
-        exitCode: -1,
-        detail: error.localizedDescription
-      )
-    }
+  func refreshFocusGuard() {
+    focusGuard = BackgroundFocusGuard.capture()
+  }
+
+  func launchInBackground(timeoutSeconds: Double) -> GeminiLaunchOutcome {
+    runBoundedSubprocess(
+      executableURL: URL(fileURLWithPath: "/usr/bin/open"),
+      arguments: ["-g", "-b", bundleID],
+      timeoutSeconds: timeoutSeconds
+    )
   }
 
   func restoreFocusIfNeeded() -> Bool {

@@ -635,7 +635,11 @@ final class DesktopQueue {
       } else {
       livenessWatchdog.updatePhase("checkAX")
       let app = try checkAX()
-      pendingGeminiRelaunch.clear()
+      var axPID: pid_t = 0
+      AXUIElementGetPid(app, &axPID)
+      if pendingGeminiRelaunch.state?.oldPID != axPID {
+        pendingGeminiRelaunch.clear()
+      }
       resolvedAppAX = app
       let focusGuard = BackgroundFocusGuard.capture()
       defer { _ = focusGuard.restoreIfGeminiStoleFocus() }
@@ -690,11 +694,7 @@ final class DesktopQueue {
           }
           if limit == nil { snap.state = "config_error" }
           if !probe && maint == nil {
-            let isGeminiFrontmost =
-              (ax(app, "AXFrontmost") as? Bool) == true
-              || onMain {
-                NSWorkspace.shared.frontmostApplication?.bundleIdentifier == geminiBundleID
-              }
+            let frontmost = isGeminiFrontmost(appAX: app)
             if active.isEmpty && waiting.isEmpty && !paused,
               let rssMB = geminiResidentMemoryMB(),
               shouldAutoRestartGemini(
@@ -703,7 +703,7 @@ final class DesktopQueue {
                 activeCount: active.count,
                 queuedCount: waiting.count,
                 hasPendingRecoveryOrMaintenance: false,
-                isFrontmost: isGeminiFrontmost,
+                isFrontmost: frontmost,
                 hasDraft: false,
                 cooldownElapsed: now - lastGeminiAutoRestart >= Self.geminiAutoRestartCooldown
               )
@@ -809,6 +809,9 @@ final class DesktopQueue {
       }
     } catch { snap.state = "worker_error" }
     if paused { snap.state = "paused" }
+    if pendingGeminiRelaunch.expireIfStale(now: now) {
+      WorkerLogger.notice("Gemini.app 后台补拉计划已超过最大生存期（TTL），自动清理以避免过期误拉。")
+    }
     if !paused && !probe && snap.state == "open_gemini" && pendingGeminiRelaunch.isDue(now: now),
       let pendingState = pendingGeminiRelaunch.state
     {
@@ -1316,7 +1319,7 @@ final class DesktopQueue {
     )
 
     let anomalies = detectQueueAnomalies(auditInput, policy: selfHeal.policy)
-    let isFrontmost = appAX.map { (ax($0, "AXFrontmost") as? Bool) == true } ?? false
+    let isFrontmost = isGeminiFrontmost(appAX: appAX)
     let canSafelyRestartGemini =
       appAX != nil
       && !isFrontmost

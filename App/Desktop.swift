@@ -104,11 +104,25 @@ struct Request: Decodable {
 func checkAX() throws -> AX {
   try require(AXIsProcessTrusted(), "accessibility_required")
   let p = try need(
-    NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.GeminiMacOS").first,
+    NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.GeminiMacOS")
+      .first(where: { app in
+        guard !app.isTerminated else { return false }
+        guard let bsd = queryProcessBSDStatus(pid: app.processIdentifier) else { return false }
+        return !bsd.isZombie
+      }),
     "open_gemini")
   let a = AXUIElementCreateApplication(p.processIdentifier)
   AXUIElementSetMessagingTimeout(a, 1.5)
   return a
+}
+
+func isGeminiFrontmost(appAX: AX?) -> Bool {
+  if let appAX, (ax(appAX, "AXFrontmost") as? Bool) == true {
+    return true
+  }
+  return onMain {
+    NSWorkspace.shared.frontmostApplication?.bundleIdentifier == geminiBundleID
+  }
 }
 
 func processResidentMemoryMB(pid: pid_t) -> Int? {
