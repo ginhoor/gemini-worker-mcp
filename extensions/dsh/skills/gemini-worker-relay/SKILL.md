@@ -36,7 +36,7 @@ When relay mode is enabled for the current DSH session:
 3. **Subagent Prompt Requirements (Direct Loopback HTTP Gateway)**:
    - Pass `host_session_key`, `mode` (`chat` or `task`), optional `model`/`thinking`, `last_job_id` (if continuing the active Gemini thread), current workspace path (for `task` mode), and the user's request.
    - Instruct the subagent to talk directly to the local loopback HTTP gateway (`http://127.0.0.1:18489/v1/jobs`, auth key `0600` `~/.config/gemini-worker/local-gateway.key`) via `gemini-worker-gateway job` (or `gateway-client.mjs`):
-     - Generate a unique `--request-id` and call `gemini-worker-gateway job submit` (or `gemini-worker-gateway job followup <last_job_id>` when continuing an active thread).
+     - Generate a unique `--request-id` and call `gemini-worker-gateway job submit --no-callback` (or `gemini-worker-gateway job followup <last_job_id> --no-callback` when continuing an active thread). Always pass `--no-callback` (or `"no_callback": true` in HTTP JSON, which `gateway-client.mjs` sets by default when no explicit `callback` is provided) so shared gateway keys with `require_callback: true` do not fail with `400 callback_required`.
      - Wait using bounded long-polling: `gemini-worker-gateway job status <job_id> --wait 30` (`GET /v1/jobs/<job_id>?wait_seconds=30`) until terminal state, question card, or blocker.
      - Use `gemini-worker-gateway job answer <job_id>` for interactive questions or `gemini-worker-gateway job cancel <job_id>` when cancellation is requested.
      - Persist `last_job_id` and `subagent_id` (`gemini-worker-relay`) via `relay-state set` on `done`.
